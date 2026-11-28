@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.3.9 - Unreleased
+## 0.3.10 - Unreleased
+
+- Time zone handling no longer uses the unmaintained `chrono` and `chrono-tz`
+  libraries.
+- The `timezone` setting accepts zone names in any letter case.
+- A zone name in the container's `TZ` variable now applies when `timezone` is not
+  set. The image could not look names up before and used UTC.
+- Updates the `url` library for RUSTSEC-2026-0592, the bundled TLS root
+  certificates, and other dependencies.
+
+## 0.3.9 - 2026-11-17
 
 - The Windows packaging script reads only Cargo's standard output as package
   metadata, so a release tag build no longer stops when Cargo or rustup prints a
