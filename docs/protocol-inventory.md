@@ -91,8 +91,10 @@ fixed `persisted-query-not-found` class and retains only the operation name.
 ## Remote endpoints and client identity
 
 GQL requests run at most eight at a time and start at least 50 ms apart, including
-retries. Response bodies have fixed limits: 8 MiB for GQL, 16 MiB for the homepage
-and settings script, and 1 MiB for playlists. A larger body fails the request.
+retries. Every HTTP client asks for gzip. Response bodies have fixed limits, counted
+after decompression: 8 MiB for GQL, 16 MiB for the homepage and settings script, and
+1 MiB for playlists. A larger body fails the request. Auth and Helix responses have
+no size limit.
 
 Every request target that Twitch supplies inside a document rather than one the
 miner compiles in is checked before use: the settings script, playback master
@@ -172,6 +174,14 @@ The playback-token request sends the audited persisted hash alone. Only an exact
 other failures do not change the request shape. A hash rotation can therefore
 self-heal while a schema change or raw-query rejection still fails strict health
 and requires a release.
+
+A channel's stream metadata is refreshed once it is two minutes old. With Drops on,
+a refresh pass reads the whole Drops inventory once, so every online channel whose
+metadata is at least a minute old joins the pass, and the channels settle into one
+inventory read every two minutes. A channel whose refresh keeps failing is retried
+every pass, with an inventory read each time, and after a minute the others stop
+joining it. A Drop that Twitch announces as ready is claimed right away from its own
+inventory read.
 
 The watch-selection metadata refresh has one bounded raw read-only GraphQL
 query, `ResolveLoginById`, used only after a selected channel is still live by

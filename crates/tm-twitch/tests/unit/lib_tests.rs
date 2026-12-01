@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tm_domain::{CommunityGoal, Stream};
+use tm_net::NetworkPolicy;
 
 #[test]
 fn debug_redacts_client_credentials() {
@@ -2981,6 +2982,96 @@ async fn oversized_gql_response_is_rejected_without_being_buffered() {
         Err(TwitchClientError::ResponseTooLarge)
     ));
     server.join().unwrap();
+}
+
+/// Answers each request in order with a gzip body. The thread returns the
+/// requests and the number of compressed bytes.
+fn spawn_gzip_server(
+    bodies: Vec<String>,
+) -> (TwitchEndpoints, thread::JoinHandle<(Vec<String>, usize)>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        let mut sent = 0;
+        for body in bodies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0_u8; 8192];
+            let read = stream.read(&mut buffer).unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(body.as_bytes()).unwrap();
+            let compressed = encoder.finish().unwrap();
+            sent += compressed.len();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        compressed.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let _ = stream.write_all(&compressed);
+        }
+        (requests, sent)
+    });
+    (
+        TwitchEndpoints {
+            twitch_url: base_url.clone(),
+            gql_url: format!("{base_url}/gql"),
+            ..TwitchEndpoints::default()
+        },
+        server,
+    )
+}
+
+const GZIP_HOMEPAGE: &str =
+    "<script>window.__twilightBuildID = \"ef928475-9403-42f2-8a34-55784bd08e16\"</script>";
+
+fn policy_client(endpoints: TwitchEndpoints) -> TwitchClient {
+    let network = NetworkPolicy::direct();
+    let client = network
+        .http_client_builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    TwitchClient::with_network(client, "token", "ua", None, endpoints, &network)
+}
+
+#[tokio::test]
+async fn responses_are_requested_and_read_compressed() {
+    let (endpoints, server) = spawn_gzip_server(vec![
+        GZIP_HOMEPAGE.to_string(),
+        String::from(r#"{"data":{"user":{"id":"42"}}}"#),
+    ]);
+    let id = policy_client(endpoints)
+        .fetch_channel_id("tester")
+        .await
+        .unwrap();
+    assert_eq!(id, "42");
+    let (requests, _) = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("accept-encoding: gzip\r\n"));
+    }
+}
+
+#[tokio::test]
+async fn the_gql_body_limit_applies_to_decompressed_bytes() {
+    let (endpoints, server) = spawn_gzip_server(vec![
+        GZIP_HOMEPAGE.to_string(),
+        " ".repeat(8 * 1024 * 1024 + 1),
+    ]);
+    assert!(matches!(
+        policy_client(endpoints).fetch_channel_id("tester").await,
+        Err(TwitchClientError::ResponseTooLarge)
+    ));
+    let (_, sent) = server.join().unwrap();
+    assert!(sent < 64 * 1024, "the body was not compressed: {sent}");
 }
 
 #[tokio::test]
