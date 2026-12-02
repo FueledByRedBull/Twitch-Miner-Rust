@@ -11,7 +11,10 @@ use crate::runtime_effects::{
 use crate::status::HealthTracker;
 use crate::utilities::time_now;
 
-const EVENTSUB_RECONNECT_BASE_SECONDS: u64 = 5;
+// Attempts after a drop start at 0, 10, 30, 70 and 150 s, so an outage of up
+// to about two minutes costs four failures rather than the five that mark the
+// task unhealthy.
+const EVENTSUB_RECONNECT_BASE_SECONDS: u64 = 10;
 const EVENTSUB_RECONNECT_MAX_SECONDS: u64 = 5 * 60;
 const PRESENCE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const PRESENCE_POLL_CONCURRENCY: usize = 4;
@@ -605,8 +608,19 @@ mod tests {
 
     #[test]
     fn reconnect_backoff_is_bounded() {
-        assert_eq!(eventsub_reconnect_delay(1).as_secs(), 5);
+        assert_eq!(eventsub_reconnect_delay(1).as_secs(), 10);
         assert_eq!(eventsub_reconnect_delay(20).as_secs(), 300);
+    }
+
+    #[test]
+    fn a_ninety_second_outage_costs_fewer_than_five_failures() {
+        let mut attempt_at = Duration::ZERO;
+        let mut failures = 0;
+        while attempt_at < Duration::from_secs(90) {
+            failures += 1;
+            attempt_at += eventsub_reconnect_delay(failures);
+        }
+        assert_eq!(failures, 4);
     }
 
     #[test]
