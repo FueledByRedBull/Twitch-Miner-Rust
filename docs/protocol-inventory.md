@@ -93,8 +93,8 @@ fixed `persisted-query-not-found` class and retains only the operation name.
 GQL requests run at most eight at a time and start at least 50 ms apart, including
 retries. Every HTTP client asks for gzip. Response bodies have fixed limits, counted
 after decompression: 8 MiB for GQL, 16 MiB for the homepage and settings script, and
-1 MiB for playlists. A larger body fails the request. Auth and Helix responses have
-no size limit.
+1 MiB for playlists, and 2 MiB for login, token and Helix answers. A larger body
+fails the request.
 
 Every request target that Twitch supplies inside a document rather than one the
 miner compiles in is checked before use: the settings script, playback master

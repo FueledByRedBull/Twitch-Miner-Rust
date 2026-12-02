@@ -11,10 +11,12 @@
 //! [`NetworkPolicy`] and do not open sockets themselves. A source scan in this
 //! crate's tests enforces that.
 
+mod body;
 mod policy;
 mod proxy;
 mod tunnel;
 
+pub use body::{read_body_limited, BodyError, MAX_API_BODY_BYTES};
 pub use policy::NetworkPolicy;
 pub use proxy::{ProxyConfig, ProxyParseError, ProxyScheme};
 pub use tunnel::ProxyFailure;
@@ -26,3 +28,7 @@ mod proxy_tests;
 #[cfg(test)]
 #[path = "../tests/unit/policy_tests.rs"]
 mod policy_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/body_tests.rs"]
+mod body_tests;

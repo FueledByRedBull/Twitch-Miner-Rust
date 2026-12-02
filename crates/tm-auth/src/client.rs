@@ -102,6 +102,10 @@ pub enum AuthClientError {
         status: StatusCode,
         context: &'static str,
     },
+    #[error("response body is larger than {limit} bytes")]
+    ResponseTooLarge { limit: usize },
+    #[error("response is not the expected JSON: {0}")]
+    Decode(serde_json::Error),
     #[error("oauth token missing from response")]
     MissingAccessToken,
     #[error("login missing from validation response")]
@@ -197,10 +201,7 @@ impl TwitchAuthClient {
             });
         }
         let state = DeviceFlowState::from(
-            response
-                .json::<crate::device_flow::DeviceCodeResponse>()
-                .await
-                .map_err(AuthClientError::Http)?,
+            read_json::<crate::device_flow::DeviceCodeResponse>(response).await?,
         );
         Ok(DeviceCodePrompt {
             device_code: state.device_code,
@@ -235,10 +236,7 @@ impl TwitchAuthClient {
         }
 
         if status == StatusCode::BAD_REQUEST {
-            let body = response
-                .json::<TokenPollResponse>()
-                .await
-                .map_err(AuthClientError::Http)?;
+            let body = read_json::<TokenPollResponse>(response).await?;
             match body.error.as_deref().or(body.message.as_deref()) {
                 Some("authorization_pending") => return Ok(TokenPollOutcome::Pending),
                 Some("slow_down") => return Ok(TokenPollOutcome::SlowDown),
@@ -299,10 +297,7 @@ impl TwitchAuthClient {
                 context: "validate login",
             });
         }
-        let payload = response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(AuthClientError::Http)?;
+        let payload = read_json::<serde_json::Value>(response).await?;
         login_validation_from_payload(&payload, username)
     }
 }
@@ -388,11 +383,20 @@ fn headers_from_pairs(
     Ok(headers)
 }
 
-async fn issued_tokens(response: reqwest::Response) -> Result<IssuedTokens, AuthClientError> {
-    let body = response
-        .json::<TokenPollResponse>()
+async fn read_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, AuthClientError> {
+    let body = tm_net::read_body_limited(response, tm_net::MAX_API_BODY_BYTES)
         .await
-        .map_err(AuthClientError::Http)?;
+        .map_err(|error| match error {
+            tm_net::BodyError::Http(error) => AuthClientError::Http(error),
+            tm_net::BodyError::TooLarge { limit } => AuthClientError::ResponseTooLarge { limit },
+        })?;
+    serde_json::from_slice(&body).map_err(AuthClientError::Decode)
+}
+
+async fn issued_tokens(response: reqwest::Response) -> Result<IssuedTokens, AuthClientError> {
+    let body = read_json::<TokenPollResponse>(response).await?;
     let access_token = body
         .access_token
         .filter(|token| !token.is_empty())
@@ -406,6 +410,48 @@ async fn issued_tokens(response: reqwest::Response) -> Result<IssuedTokens, Auth
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn serve_once(body_len: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&vec![b' '; body_len]).await;
+        });
+        format!("http://{addr}/validate")
+    }
+
+    #[tokio::test]
+    async fn an_oversized_validation_answer_is_rejected() {
+        let endpoints = AuthEndpoints {
+            validate_url: serve_once(tm_net::MAX_API_BODY_BYTES + 1).await,
+            ..AuthEndpoints::default()
+        };
+        let client = TwitchAuthClient::with_client_and_endpoints(
+            NetworkPolicy::direct()
+                .http_client_builder()
+                .build()
+                .unwrap(),
+            endpoints,
+        );
+        let error = client
+            .validate_login_details("token", "device", "tester", "agent")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthClientError::ResponseTooLarge { limit } if limit == tm_net::MAX_API_BODY_BYTES
+        ));
+    }
 
     #[test]
     fn auth_client_constructs() {

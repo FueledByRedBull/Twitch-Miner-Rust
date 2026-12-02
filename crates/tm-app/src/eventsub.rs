@@ -507,9 +507,10 @@ fn classify_eventsub_error(error: &EventSubError) -> &'static str {
         EventSubError::KeepaliveTimeout => "keepalive-timeout",
         EventSubError::Revoked { .. } => "revoked",
         EventSubError::ReconnectRequested { .. } => "reconnect",
-        EventSubError::Json(_) | EventSubError::Protocol(_) | EventSubError::Timestamp => {
-            "protocol"
-        }
+        EventSubError::Json(_)
+        | EventSubError::ResponseTooLarge { .. }
+        | EventSubError::Protocol(_)
+        | EventSubError::Timestamp => "protocol",
         EventSubError::NoSubscriptions => "no-subscriptions",
     }
 }

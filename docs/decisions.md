@@ -12,9 +12,9 @@ points responses are most of the miner's download and are repetitive JSON.
 - Runner-up: `zstd`, which GQL also offers. It compressed a sample GQL answer
   slightly less than gzip and adds a C library to the static build. GQL does not
   offer `br`.
-- GQL, page and playlist limits count decompressed bytes, so a small compressed
-  body cannot expand past them. Auth and Helix reads had no limit before and
-  still have none.
+- Every response limit counts decompressed bytes, so a small compressed body
+  cannot expand past it. Login, token and Helix answers share a 2 MiB limit in
+  `tm-net`.
 
 ## Drops inventory reads: one per metadata interval
 

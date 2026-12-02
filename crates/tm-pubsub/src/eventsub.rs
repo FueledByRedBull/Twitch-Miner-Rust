@@ -125,6 +125,8 @@ pub enum EventSubError {
     Protocol(&'static str),
     #[error("eventsub frame is not valid JSON")]
     Json(#[from] serde_json::Error),
+    #[error("eventsub response body is larger than {limit} bytes")]
+    ResponseTooLarge { limit: usize },
     #[error("eventsub timestamp is invalid")]
     Timestamp,
     #[error("eventsub subscription was revoked: {reason}")]
@@ -838,7 +840,7 @@ impl EventSubClient {
                 context: "create eventsub subscription",
             });
         }
-        let response: SubscriptionCreateResponse = response.json().await?;
+        let response: SubscriptionCreateResponse = read_json(response).await?;
         let [subscription] = response.data.as_slice() else {
             return Err(EventSubError::Protocol(
                 "create subscription response must contain exactly one entry",
@@ -908,7 +910,7 @@ impl EventSubClient {
                 .map_err(|_| EventSubError::Timeout(EventSubTimeoutStage::ListSubscriptions))??;
             let status = response.status();
             if status.is_success() {
-                return response.json().await.map_err(EventSubError::from);
+                return read_json(response).await;
             }
             if attempt + 1 == EVENTSUB_MAX_READ_ATTEMPTS
                 || !(status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
@@ -1056,15 +1058,28 @@ fn subscription_failure_class(error: &EventSubError) -> &'static str {
         EventSubError::HttpStatus { .. } => "http-status",
         EventSubError::Timeout(stage) => stage.failure_class(),
         EventSubError::Http(_) => "http-error",
-        EventSubError::Json(_) | EventSubError::Protocol(_) | EventSubError::Timestamp => {
-            "protocol"
-        }
+        EventSubError::Json(_)
+        | EventSubError::ResponseTooLarge { .. }
+        | EventSubError::Protocol(_)
+        | EventSubError::Timestamp => "protocol",
         EventSubError::WebSocket(_)
         | EventSubError::KeepaliveTimeout
         | EventSubError::Revoked { .. }
         | EventSubError::NoSubscriptions
         | EventSubError::ReconnectRequested { .. } => "transport",
     }
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, EventSubError> {
+    let body = tm_net::read_body_limited(response, tm_net::MAX_API_BODY_BYTES)
+        .await
+        .map_err(|error| match error {
+            tm_net::BodyError::Http(error) => EventSubError::Http(error),
+            tm_net::BodyError::TooLarge { limit } => EventSubError::ResponseTooLarge { limit },
+        })?;
+    Ok(serde_json::from_slice(&body)?)
 }
 
 fn subscription_matches(entry: &SubscriptionResponseEntry, request: &SubscriptionRequest) -> bool {
