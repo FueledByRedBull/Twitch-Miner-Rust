@@ -7,7 +7,7 @@
   came due at different times could cause a read on every 20-second pass. Drops
   that Twitch announces as ready are still claimed at once.
 
-## 0.3.10 - Unreleased
+## 0.3.10 - 2026-12-02
 
 - Time zone handling no longer uses the unmaintained `chrono` and `chrono-tz`
   libraries.
