@@ -269,12 +269,19 @@ async fn check_game_directories(
             .fetch_drops_enabled_channels_typed(CANARY_DIRECTORY_GAME, 1)
             .await,
     )?;
-    let _ = canary_step(
+    let live = canary_step(
         "directory-live",
         twitch
             .fetch_live_channels_typed(CANARY_DIRECTORY_GAME, 1)
             .await,
     )?;
+    // This directory is never empty, so an empty answer means the query broke.
+    if live.is_empty() {
+        return Err(CanaryCheckError::new(
+            "directory-live",
+            anyhow!("no live channels in {CANARY_DIRECTORY_GAME}"),
+        ));
+    }
     Ok(())
 }
 
