@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use time::OffsetDateTime;
 
+const STREAM_UPDATE_INTERVAL: time::Duration = time::Duration::seconds(120);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FollowersOrder {
     #[default]
@@ -302,10 +304,31 @@ impl Stream {
 
     #[must_use]
     pub fn update_required_at(&self, now: OffsetDateTime) -> bool {
-        match self.last_update {
-            Some(last_update) => now - last_update >= time::Duration::seconds(120),
-            None => true,
-        }
+        self.update_age_at(now)
+            .is_none_or(|age| age >= STREAM_UPDATE_INTERVAL)
+    }
+
+    /// Old enough to be refreshed together with a channel that requires it.
+    /// At half the interval, channels that started out of step share one
+    /// refresh after a single round.
+    #[must_use]
+    pub fn update_joinable_at(&self, now: OffsetDateTime) -> bool {
+        self.update_age_at(now)
+            .is_none_or(|age| age >= STREAM_UPDATE_INTERVAL / 2)
+    }
+
+    /// Whether other channels should join this one's refresh. One that has
+    /// failed past this point retries alone, or it would double the refreshes
+    /// of every healthy channel.
+    #[must_use]
+    pub fn update_leads_others_at(&self, now: OffsetDateTime) -> bool {
+        self.update_age_at(now).is_some_and(|age| {
+            (STREAM_UPDATE_INTERVAL..STREAM_UPDATE_INTERVAL * 3 / 2).contains(&age)
+        })
+    }
+
+    fn update_age_at(&self, now: OffsetDateTime) -> Option<time::Duration> {
+        self.last_update.map(|last_update| now - last_update)
     }
 
     pub fn update_minute_watched(&mut self, now: OffsetDateTime, maximum_continuous_seconds: i64) {
@@ -723,6 +746,30 @@ mod tests {
         assert_eq!(stream.broadcast_id, "id");
         assert!(stream.drops_tags);
         assert!(!stream.update_required_at(now));
+    }
+
+    #[test]
+    fn stream_updates_join_at_one_minute_and_are_required_at_two() {
+        let now = datetime!(2026-03-27 06:00 UTC);
+        let ages = |seconds| {
+            let stream = Stream {
+                last_update: Some(now - time::Duration::seconds(seconds)),
+                ..Stream::default()
+            };
+            (
+                stream.update_joinable_at(now),
+                stream.update_required_at(now),
+                stream.update_leads_others_at(now),
+            )
+        };
+        assert_eq!(ages(59), (false, false, false));
+        assert_eq!(ages(60), (true, false, false));
+        assert_eq!(ages(119), (true, false, false));
+        assert_eq!(ages(120), (true, true, true));
+        assert_eq!(ages(179), (true, true, true));
+        assert_eq!(ages(180), (true, true, false));
+        assert!(Stream::default().update_joinable_at(now));
+        assert!(!Stream::default().update_leads_others_at(now));
     }
 
     #[test]

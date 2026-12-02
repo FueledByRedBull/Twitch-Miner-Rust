@@ -907,6 +907,31 @@ pub(crate) async fn refresh_watch_selection_metadata(
     .await
 }
 
+/// Channels to refresh in this pass. With Drops on, a pass with work reads the
+/// whole Drops inventory, so when one channel comes due the others join it instead
+/// of coming due one pass later and paying for another inventory read.
+pub(crate) fn due_metadata_refreshes(
+    streamers: &[Streamer],
+    now: tm_runtime::RuntimeTime,
+) -> Vec<&Streamer> {
+    let refreshable: Vec<&Streamer> = streamers
+        .iter()
+        .filter(|streamer| streamer.is_online && !streamer.channel_id.trim().is_empty())
+        .collect();
+    let others_join = refreshable
+        .iter()
+        .filter_map(|streamer| streamer.stream.as_ref())
+        .any(|stream| stream.update_leads_others_at(now));
+    refreshable
+        .into_iter()
+        .filter(|streamer| {
+            streamer.stream.as_ref().is_none_or(|stream| {
+                stream.update_required_at(now) || (others_join && stream.update_joinable_at(now))
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)]
 async fn refresh_watch_selection_metadata_inner(
     runtime: &tm_runtime::RuntimeHandle,
@@ -925,15 +950,12 @@ async fn refresh_watch_selection_metadata_inner(
     // `None` when the inventory read failed: eligibility then keeps its
     // previous value, because a failed read is not evidence of no rewards.
     let mut inventory_drops = None;
+    let due = due_metadata_refreshes(streamers, now);
     let excluded_campaign_ids = Arc::new(
-        if streamers.iter().any(|streamer| {
-            streamer.is_online
-                && (streamer.settings.farm_drops || should_claim_drops)
-                && streamer
-                    .stream
-                    .as_ref()
-                    .is_none_or(|stream| stream.update_required_at(now))
-        }) {
+        if due
+            .iter()
+            .any(|streamer| streamer.settings.farm_drops || should_claim_drops)
+        {
             match twitch.fetch_inventory_snapshot_typed().await {
                 Ok(snapshot) => {
                     if !should_claim_drops {
@@ -990,14 +1012,7 @@ async fn refresh_watch_selection_metadata_inner(
         },
     );
     let inventory_drops = Arc::new(inventory_drops);
-    for streamer in streamers.iter().filter(|streamer| {
-        streamer.is_online
-            && !streamer.channel_id.trim().is_empty()
-            && streamer
-                .stream
-                .as_ref()
-                .is_none_or(|stream| stream.update_required_at(now))
-    }) {
+    for streamer in due {
         while refreshes.len() >= WATCH_SELECTION_REFRESH_CONCURRENCY {
             if let Some(result) = refreshes.join_next().await {
                 failures += usize::from(log_watch_selection_refresh_result(result));

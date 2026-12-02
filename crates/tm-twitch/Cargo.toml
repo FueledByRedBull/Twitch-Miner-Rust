@@ -14,8 +14,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
-tm-domain = { path = "../tm-domain", version = "0.3.10" }
-tm-net = { path = "../tm-net", version = "0.3.10" }
+tm-domain = { path = "../tm-domain", version = "0.3.11" }
+tm-net = { path = "../tm-net", version = "0.3.11" }
+
+[dev-dependencies]
+flate2 = "1.1.5"
 
 [lints]
 workspace = true

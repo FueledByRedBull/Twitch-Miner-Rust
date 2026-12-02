@@ -55,6 +55,10 @@ Streak prioritization, watch rotation, and campaign selection follow Twitch's
 current platform rules rather than parent-miner lineage; they are specified in
 the [protocol inventory](protocol-inventory.md#watch-selection).
 
+Online channels share one metadata refresh, so with Drops on Rust reads the Drops
+inventory about every two minutes; the timing is specified in the
+[protocol inventory](protocol-inventory.md#watching-and-playback).
+
 Live configuration reload, the earnings ledger and its alarms, channel scoring,
 streak discovery, `points_limit`, device login notifications, `--auth-status`,
 session encryption, and the `proxy` setting are additions outside this

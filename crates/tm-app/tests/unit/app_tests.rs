@@ -28,10 +28,11 @@ mod tests {
         drop_is_claimable, DropClaimCoordinator,
     };
     use crate::minute_watcher::{
-        available_watch_logins, build_minute_watched_event, handle_minute_watched_info_error,
-        record_watch_attempt, refresh_watch_selection_metadata, released_watch_channel_ids,
-        resolve_spade_url, send_minute_watched_for_streamer, send_minute_watched_with_spade_cache,
-        watch_metadata_defect, watch_progress_resets, WatchAttemptOutcome, WatchFailureState,
+        available_watch_logins, build_minute_watched_event, due_metadata_refreshes,
+        handle_minute_watched_info_error, record_watch_attempt, refresh_watch_selection_metadata,
+        released_watch_channel_ids, resolve_spade_url, send_minute_watched_for_streamer,
+        send_minute_watched_with_spade_cache, watch_metadata_defect, watch_progress_resets,
+        WatchAttemptOutcome, WatchFailureState,
     };
     use crate::observability::{
         format_resume_gap, streamer_game_name, AppObservability, AppObservabilitySettings,
@@ -2673,6 +2674,86 @@ mod tests {
             .iter()
             .any(|request| request
                 .contains(r#""operationName":"DropsHighlightService_AvailableDrops""#)));
+    }
+
+    #[test]
+    fn metadata_refreshes_settle_into_one_pass_per_interval() {
+        let channel = |id: &str, updated: i64| Streamer {
+            username: id.to_string(),
+            channel_id: id.to_string(),
+            is_online: true,
+            stream: Some(tm_domain::Stream {
+                last_update: Some(ts(updated)),
+                ..tm_domain::Stream::default()
+            }),
+            ..Streamer::default()
+        };
+        // Four channels come due on four consecutive 20-second passes.
+        let mut streamers: Vec<Streamer> = ["a", "b", "c", "d"]
+            .iter()
+            .zip([0, 20, 40, 60])
+            .map(|(id, updated)| channel(id, updated))
+            .collect();
+        let offline = Streamer {
+            is_online: false,
+            ..channel("offline", 0)
+        };
+        let unidentified = Streamer {
+            channel_id: String::new(),
+            ..channel("unidentified", 0)
+        };
+        streamers.extend([offline, unidentified]);
+
+        assert_eq!(
+            simulate_metadata_passes(&mut streamers, None),
+            [120, 240, 360, 480, 600].map(|now| (now, String::from("a,b,c,d")))
+        );
+    }
+
+    #[test]
+    fn a_channel_that_keeps_failing_does_not_refresh_the_others_early() {
+        let mut streamers: Vec<Streamer> = ["healthy", "failing"]
+            .iter()
+            .map(|id| Streamer {
+                username: (*id).to_string(),
+                channel_id: (*id).to_string(),
+                is_online: true,
+                stream: Some(tm_domain::Stream {
+                    last_update: Some(ts(0)),
+                    ..tm_domain::Stream::default()
+                }),
+                ..Streamer::default()
+            })
+            .collect();
+        let healthy: Vec<i64> = simulate_metadata_passes(&mut streamers, Some("failing"))
+            .into_iter()
+            .filter(|(_, due)| due.contains("healthy"))
+            .map(|(now, _)| now)
+            .collect();
+        assert_eq!(healthy, [120, 240, 360, 480, 600]);
+    }
+
+    fn simulate_metadata_passes(
+        streamers: &mut [Streamer],
+        failing: Option<&str>,
+    ) -> Vec<(i64, String)> {
+        let mut passes = Vec::new();
+        for now in (80..=600).step_by(20) {
+            let due: Vec<String> = due_metadata_refreshes(streamers, ts(now))
+                .iter()
+                .map(|streamer| streamer.username.clone())
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            for streamer in streamers.iter_mut() {
+                if due.contains(&streamer.username) && failing != Some(streamer.username.as_str()) {
+                    streamer.stream.as_mut().unwrap().last_update = Some(ts(now));
+                }
+            }
+            passes.push((now, due.join(",")));
+        }
+        passes
     }
 
     #[test]
