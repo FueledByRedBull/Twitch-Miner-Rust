@@ -29,6 +29,17 @@ that pass.
 - Trade-off: a Drop whose PubSub ready event is lost waits up to two minutes for
   its claim, where out-of-step channels could notice it on the next pass.
 
+## Background tasks: no new supervised tasks by default
+
+The runtime has 13 supervised tasks. New periodic work joins an existing task
+whose cadence fits instead of adding a 14th.
+
+- Why: each task adds a health timeout, a shutdown slot, a status row and an
+  entry in the deploy script's readiness check, which pins task names.
+- Runner-up: merging the low-frequency tasks (`session-watch`, `streak-cache`,
+  `earnings-watch`) into one maintenance loop. Not done, because it changes the
+  status output and deploy checks without changing what the miner does.
+
 ## Time zones: jiff
 
 `tm-observability` uses `jiff` for log timestamps, the configured `timezone`, and

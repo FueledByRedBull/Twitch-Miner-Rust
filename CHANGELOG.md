@@ -6,6 +6,14 @@
 - The Drops inventory is normally read every two minutes. Before, channels that
   came due at different times could cause a read on every 20-second pass. Drops
   that Twitch announces as ready are still claimed at once.
+- A normal stop no longer waits for an in-flight watch request, so the minute
+  task stops within the shutdown grace period instead of being cut off.
+- Login, token and Helix responses are limited to 2 MiB, like the other
+  responses.
+- EventSub waits 10 seconds instead of 5 before its first reconnect, so an
+  outage of up to about two minutes no longer marks it unhealthy.
+- `--canary` also subscribes through Hermes, the fallback for PubSub, and reads
+  the two game directory views that channel discovery uses.
 
 ## 0.3.10 - 2026-12-02
 
