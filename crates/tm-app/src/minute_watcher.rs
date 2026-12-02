@@ -12,7 +12,7 @@ use tm_twitch::TwitchClient;
 use crate::channel_yield::YieldTiers;
 use crate::observability::{streamer_game_name, AppObservability};
 use crate::status::HealthTracker;
-use crate::utilities::{sleep_or_stop, time_now};
+use crate::utilities::{run_until_stopped, sleep_or_stop, time_now};
 use crate::watching::{
     minute_watcher_resume_gap, CachedSpadeUrl, SpadeCacheEntry, StreakCandidate, WatchRotation,
 };
@@ -772,10 +772,8 @@ async fn watch_streamer_login(
         context.health.watch_slot_activity(slot);
         return (WatchAction::Continue, None);
     }
-    let outcome = record_minute_watch_result(
-        context,
-        &streamer,
-        slot,
+    let Some(result) = run_until_stopped(
+        stop,
         tokio::time::timeout(
             MINUTE_WATCHER_REQUEST_TIMEOUT,
             send_minute_watched_for_streamer(
@@ -786,22 +784,33 @@ async fn watch_streamer_login(
                 &context.user_id,
                 &context.observability,
             ),
+        ),
+    )
+    .await
+    else {
+        return (WatchAction::Stop, None);
+    };
+    let outcome = record_minute_watch_result(context, &streamer, slot, result);
+    if matches!(outcome, WatchAttemptOutcome::Success)
+        && streamer.can_watch_drop_campaign()
+        && run_until_stopped(
+            stop,
+            crate::drops::check_drop_stall(
+                &context.runtime,
+                &context.twitch,
+                &context.claim_coordinator,
+                &context.observability,
+                &streamer,
+                streamer
+                    .stream
+                    .as_ref()
+                    .map_or("", |stream| stream.broadcast_id.as_str()),
+            ),
         )
-        .await,
-    );
-    if matches!(outcome, WatchAttemptOutcome::Success) && streamer.can_watch_drop_campaign() {
-        crate::drops::check_drop_stall(
-            &context.runtime,
-            &context.twitch,
-            &context.claim_coordinator,
-            &context.observability,
-            &streamer,
-            streamer
-                .stream
-                .as_ref()
-                .map_or("", |stream| stream.broadcast_id.as_str()),
-        )
-        .await;
+        .await
+        .is_none()
+    {
+        return (WatchAction::Stop, Some(outcome));
     }
     context
         .health

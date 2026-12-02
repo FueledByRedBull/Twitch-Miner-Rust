@@ -5131,4 +5131,40 @@ mod tests {
             assert!(!warnings[0].contains(SESSION_KEY_HEX));
         }
     }
+
+    #[tokio::test]
+    async fn work_in_progress_ends_when_shutdown_is_requested() {
+        let (stop_sender, mut stop) = tokio::sync::watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop_sender.send(true).unwrap();
+            stop_sender
+        });
+        let output =
+            crate::utilities::run_until_stopped(&mut stop, std::future::pending::<()>()).await;
+        assert!(output.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(stopper.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn work_finishes_normally_without_shutdown() {
+        let (_stop_sender, mut stop) = tokio::sync::watch::channel(false);
+        let output = crate::utilities::run_until_stopped(&mut stop, async { 7 }).await;
+        assert_eq!(output, Some(7));
+    }
+
+    #[tokio::test]
+    async fn work_does_not_start_after_shutdown_was_requested() {
+        let (stop_sender, mut stop) = tokio::sync::watch::channel(false);
+        stop_sender.send(true).unwrap();
+        let started = AtomicBool::new(false);
+        let output = crate::utilities::run_until_stopped(&mut stop, async {
+            started.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert!(output.is_none());
+        assert!(!started.load(Ordering::SeqCst));
+    }
 }
