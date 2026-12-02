@@ -22,6 +22,10 @@ pub use proxy::{ProxyConfig, ProxyParseError, ProxyScheme};
 pub use tunnel::ProxyFailure;
 
 #[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 #[path = "../tests/unit/proxy_tests.rs"]
 mod proxy_tests;
 

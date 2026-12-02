@@ -7,10 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{NetworkPolicy, ProxyConfig, ProxyFailure};
 
-#[path = "../support/mod.rs"]
-mod support;
-
-use support::{
+use crate::support::{
     refused_address, spawn_http_proxy, spawn_http_target, spawn_socks, spawn_ws_target,
     HttpProxyOptions, SocksOptions, SocksTarget,
 };

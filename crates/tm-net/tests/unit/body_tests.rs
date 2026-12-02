@@ -1,9 +1,5 @@
 use super::{read_body_limited, BodyError, NetworkPolicy};
-
-#[path = "../support/mod.rs"]
-mod support;
-
-use support::spawn_http_target;
+use crate::support::spawn_http_target;
 
 async fn fetch(body: &'static str, limit: usize) -> Result<Vec<u8>, BodyError> {
     let target = spawn_http_target(body).await;
