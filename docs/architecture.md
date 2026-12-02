@@ -77,7 +77,9 @@ The largest crates are decomposed behind stable crate facades:
 - `tm-app` keeps `main.rs` as the executable entrypoint and splits orchestration
   into startup, shutdown, drops, independently supervised EventSub/PubSub tasks,
   presence fallback polling, runtime effects, context refresh, minute watching,
-  chat, config reload, and shared utilities.
+  chat, config reload, and shared utilities. `minute_watcher/mod.rs` owns slot
+  selection, the watchdog, and the scheduler loop; `metadata.rs` owns the
+  background metadata refresh and `watch.rs` owns watch request execution.
 - `tm-config` keeps the stable flat schema and atomic persistence in `lib.rs`;
   `settings.rs` owns typed base/override composition and `reload.rs` owns the
   live-or-restart classification of changed settings.

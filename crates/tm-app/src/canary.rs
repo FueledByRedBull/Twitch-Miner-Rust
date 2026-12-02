@@ -70,9 +70,9 @@ async fn run_read_only_canary_inner(
 
     tracing::info!(
         read_operations = if read_checks.stream_info_checked {
-            15
+            17
         } else {
-            13
+            15
         },
         stream_info_applicable = read_checks.stream_info_checked,
         playback_preflight_applicable = read_checks.playback_checked,
@@ -251,10 +251,38 @@ async fn run_canary_read_checks(
             .fetch_user_points_contribution_typed(&context.target)
             .await,
     )?;
+    check_game_directories(&context.twitch).await?;
     Ok(CanaryReadChecks {
         stream_info_checked,
         playback_checked,
     })
+}
+
+// Both directory filters back discovery (Drops games and streak games). An
+// empty list is a valid answer; only the contract is checked.
+async fn check_game_directories(
+    twitch: &TwitchClient,
+) -> std::result::Result<(), CanaryCheckError> {
+    let _ = canary_step(
+        "directory-drops",
+        twitch
+            .fetch_drops_enabled_channels_typed(CANARY_DIRECTORY_GAME, 1)
+            .await,
+    )?;
+    let live = canary_step(
+        "directory-live",
+        twitch
+            .fetch_live_channels_typed(CANARY_DIRECTORY_GAME, 1)
+            .await,
+    )?;
+    // This directory is never empty, so an empty answer means the query broke.
+    if live.is_empty() {
+        return Err(CanaryCheckError::new(
+            "directory-live",
+            anyhow!("no live channels in {CANARY_DIRECTORY_GAME}"),
+        ));
+    }
+    Ok(())
 }
 
 // Twitch decides per session whether to show the catalog, so a withheld one says
@@ -286,9 +314,44 @@ async fn run_canary_transport_checks(
     )?;
     canary_step(
         "pubsub",
-        run_pubsub_canary(&context.twitch, &context.own_channel_id, &context.tracked).await,
+        run_pubsub_canary(
+            &context.twitch,
+            &context.own_channel_id,
+            &context.tracked,
+            CanaryTransport::PubSub,
+        )
+        .await,
+    )?;
+    canary_step(
+        "hermes",
+        run_pubsub_canary(
+            &context.twitch,
+            &context.own_channel_id,
+            &context.tracked,
+            CanaryTransport::Hermes,
+        )
+        .await,
     )?;
     Ok(())
+}
+
+/// A popular category, so the directory checks exercise a real result page.
+const CANARY_DIRECTORY_GAME: &str = "just-chatting";
+
+#[derive(Clone, Copy)]
+enum CanaryTransport {
+    PubSub,
+    /// The fallback the runtime moves to when `PubSub` keeps failing.
+    Hermes,
+}
+
+impl CanaryTransport {
+    fn name(self) -> &'static str {
+        match self {
+            Self::PubSub => "PubSub",
+            Self::Hermes => "Hermes",
+        }
+    }
 }
 
 fn prediction_eventsub_authorized(session: &tm_auth::AuthSession) -> bool {
@@ -438,10 +501,12 @@ async fn run_pubsub_canary(
     twitch: &TwitchClient,
     user_id: &str,
     tracked: &[Streamer],
+    transport: CanaryTransport,
 ) -> Result<()> {
+    let name = transport.name();
     let topic_batches = build_topic_batches(user_id, tracked)?;
     if topic_batches.is_empty() {
-        return Err(anyhow!("PubSub canary has no configured topics"));
+        return Err(anyhow!("{name} canary has no configured topics"));
     }
 
     let expected_acknowledgements = topic_batches.iter().map(Vec::len).sum::<usize>();
@@ -454,9 +519,28 @@ async fn run_pubsub_canary(
         let tracked = tracked.to_vec();
         let network = twitch.network().clone();
         tasks.spawn(async move {
-            PubSubClient::with_network(network)
-                .connect_topics_and_listen(&topics, &auth_token, None, &tracked, sender)
-                .await
+            match transport {
+                CanaryTransport::PubSub => {
+                    PubSubClient::with_network(network)
+                        .connect_topics_and_listen(&topics, &auth_token, None, &tracked, sender)
+                        .await
+                }
+                CanaryTransport::Hermes => {
+                    tm_pubsub::connect_hermes_topics_and_listen(
+                        &network,
+                        &format!(
+                            "{}?clientId={}",
+                            tm_pubsub::HERMES_WEBSOCKET_URL,
+                            tm_twitch::CLIENT_ID
+                        ),
+                        &topics,
+                        &auth_token,
+                        &tracked,
+                        sender,
+                    )
+                    .await
+                }
+            }
         });
     }
     drop(sender);
@@ -472,17 +556,17 @@ async fn run_pubsub_canary(
                         }
                     }
                     Some(PubSubConnectionEvent::ResponseError { .. }) => {
-                        return Err(anyhow!("PubSub LISTEN rejected"));
+                        return Err(anyhow!("{name} LISTEN rejected"));
                     }
                     Some(PubSubConnectionEvent::Heartbeat | PubSubConnectionEvent::Event(_)) => {}
-                    None => return Err(anyhow!("PubSub closed before LISTEN confirmation")),
+                    None => return Err(anyhow!("{name} closed before LISTEN confirmation")),
                 },
                 result = tasks.join_next() => {
                     return match result {
-                        Some(Ok(Ok(()))) => Err(anyhow!("PubSub closed before LISTEN confirmation")),
-                        Some(Ok(Err(_))) => Err(anyhow!("PubSub connection failed")),
-                        Some(Err(_)) => Err(anyhow!("PubSub connection task failed")),
-                        None => Err(anyhow!("PubSub connections ended before LISTEN confirmation")),
+                        Some(Ok(Ok(()))) => Err(anyhow!("{name} closed before LISTEN confirmation")),
+                        Some(Ok(Err(_))) => Err(anyhow!("{name} connection failed")),
+                        Some(Err(_)) => Err(anyhow!("{name} connection task failed")),
+                        None => Err(anyhow!("{name} connections ended before LISTEN confirmation")),
                     };
                 }
             }
@@ -493,7 +577,7 @@ async fn run_pubsub_canary(
     while tasks.join_next().await.is_some() {}
     match result {
         Ok(result) => result,
-        Err(_) => Err(anyhow!("PubSub LISTEN timeout")),
+        Err(_) => Err(anyhow!("{name} LISTEN timeout")),
     }
 }
 

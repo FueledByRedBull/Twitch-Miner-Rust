@@ -12,6 +12,27 @@ pub(crate) async fn sleep_or_stop(
     }
 }
 
+/// Runs `work` unless shutdown is requested first; `None` means it was dropped.
+pub(crate) async fn run_until_stopped<F: std::future::Future>(
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    work: F,
+) -> Option<F::Output> {
+    tokio::pin!(work);
+    loop {
+        if *stop.borrow_and_update() {
+            return None;
+        }
+        tokio::select! {
+            output = &mut work => return Some(output),
+            changed = stop.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn new_session_id() -> String {
     format!("session-{}", generate_device_id())
 }
