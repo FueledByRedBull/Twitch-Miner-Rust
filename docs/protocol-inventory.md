@@ -54,9 +54,12 @@ twitch-miner --data-dir /data --canary
 The canary validates an existing session and performs only the read-only
 operations listed above. When its target is live it also resolves the HLS master
 and media playlists and performs one media-segment HEAD request. It also
-requires EventSub setup and list verification and a PubSub LISTEN
-acknowledgement for every configured compatibility topic, and it never applies
-received transport events to runtime state. It does not start workers, claim a
+requires EventSub setup and list verification and a LISTEN acknowledgement for
+every configured compatibility topic, once over PubSub and once over Hermes,
+the fallback the runtime moves to when PubSub keeps failing. It reads one
+result from each game directory filter (Drops-enabled and all live channels) of
+the Just Chatting category, which discovery uses. It never applies received
+transport events to runtime state. It does not start workers, claim a
 reward, make a prediction, join a raid, contribute points, mutate cookies, or
 send Discord notifications. A successful canary proves only the listed read
 operations for that account at that time; mutations remain fixture-verified so
