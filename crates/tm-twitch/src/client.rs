@@ -1516,18 +1516,16 @@ fn is_public_ipv6(address: Ipv6Addr) -> bool {
 }
 
 async fn bounded_body(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: usize,
     map_error: impl Fn(reqwest::Error) -> TwitchClientError,
 ) -> Result<Vec<u8>, TwitchClientError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(&map_error)? {
-        if body.len() + chunk.len() > limit {
-            return Err(TwitchClientError::ResponseTooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    tm_net::read_body_limited(response, limit)
+        .await
+        .map_err(|error| match error {
+            tm_net::BodyError::Http(error) => map_error(error),
+            tm_net::BodyError::TooLarge { .. } => TwitchClientError::ResponseTooLarge,
+        })
 }
 
 async fn bounded_text(
