@@ -509,7 +509,7 @@ ciphertext; move the key into a Docker secret or separate directory if you back
 up `/data` as a unit. Neither mode protects against another process running as
 the same user or `root`.
 
-**Turning it off or rolling back.** Releases 0.3.8–0.3.10 read the exact same
+**Turning it off or rolling back.** Releases 0.3.8–0.3.11 read the exact same
 encrypted format when given `TCPM_COOKIE_KEY_FILE=/data/session.key`. Releases
 before 0.3.8 cannot read encrypted files. To rewrite the session and its backup
 back to plaintext before rolling back, run:

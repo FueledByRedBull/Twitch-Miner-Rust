@@ -260,7 +260,7 @@ if ([regex]::Matches($deepQualityWorkflow, '-max_total_time=120\b').Count -ne 1 
     $deepQualityWorkflow -notmatch '(?m)^\s+targets=\(transport_parsers structured_input web_request\)\s*$' -or
     $deepQualityWorkflow -notmatch 'if ! wait "\$\{pids\[\$i\]\}"' -or
     $deepQualityWorkflow -notmatch '(?m)^\s+exit "\$status"\s*$') {
-    throw 'Deep Quality must fuzz both targets for 120 seconds each and fail when either target fails.'
+    throw 'Deep Quality must fuzz all targets for 120 seconds each and fail when any target fails.'
 }
 $corpusSaves = [regex]::Matches($deepQualityWorkflow, '(?m)^\s*(?:-\s+)?uses:\s*actions/cache(?:/save)?@')
 $mainOnlyCorpusSaves = [regex]::Matches(

@@ -110,7 +110,7 @@ from 0.3.8:
 
 - If you roll back immediately with `scripts/deploy-with-rollback.ps1`, the
   script restores the pre-upgrade data backup, so 0.3.x sees the original files.
-- If you roll back manually days later to a 0.3.8–0.3.10 image without restoring
+- If you roll back manually days later to a 0.3.8–0.3.11 image without restoring
   an older backup, set `TCPM_COOKIE_KEY_FILE=/data/session.key` on the 0.3.x
   container so it can decrypt the existing session, or run
   `--decrypt-session` with 0.4.0 first.

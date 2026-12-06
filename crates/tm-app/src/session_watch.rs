@@ -77,6 +77,8 @@ pub(crate) fn spawn_session_watch_loop_with_integrity(
                     )
                 });
 
+        let mut next_check = tokio::time::Instant::now() + interval;
+
         loop {
             let integrity_notified = async {
                 match integrity_state.as_ref() {
@@ -118,7 +120,7 @@ pub(crate) fn spawn_session_watch_loop_with_integrity(
                         }
                     }
                 }
-                () = tokio::time::sleep(interval) => {
+                () = tokio::time::sleep_until(next_check) => {
                     let result = auth_client
                         .validate_login_details(&auth_token, &device_id, &username, DEFAULT_USER_AGENT)
                         .await;
@@ -134,6 +136,7 @@ pub(crate) fn spawn_session_watch_loop_with_integrity(
                         );
                         return;
                     }
+                    next_check = tokio::time::Instant::now() + interval;
                 }
             }
         }
@@ -214,5 +217,60 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_integrity_wakeups_do_not_starve_session_check() {
+        let (url, server) = serve_status("401 Unauthorized").await;
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let auth_client = TwitchAuthClient::with_client_and_endpoints(
+            reqwest::Client::new(),
+            AuthEndpoints {
+                device_code_url: String::new(),
+                token_url: String::new(),
+                validate_url: url,
+            },
+        );
+        let twitch = Arc::new(TwitchClient::new("token", "agent").unwrap());
+        let twitch_for_spam = Arc::clone(&twitch);
+        let helper_cfg = tm_config::IntegrityHelperConfig {
+            command: vec![if cfg!(windows) {
+                String::from("C:\\Windows\\System32\\cmd.exe")
+            } else {
+                String::from("/bin/false")
+            }],
+            min_interval_minutes: 60,
+            timeout_seconds: 5,
+        };
+        let task = spawn_session_watch_loop_with_integrity(
+            stop_rx,
+            auth_client,
+            String::from("token"),
+            String::from("device"),
+            String::from("tester"),
+            AppObservability::new(
+                None,
+                tm_observability::DiscordClient::new(Duration::from_secs(1)).unwrap(),
+                crate::observability::AppObservabilitySettings::default(),
+            ),
+            Duration::from_millis(80),
+            Some(IntegrityWatch {
+                twitch,
+                config: helper_cfg,
+                health: HealthTracker::default(),
+            }),
+        );
+        let spam = tokio::spawn(async move {
+            for _ in 0..30 {
+                twitch_for_spam.integrity_refusals().notify_one();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        spam.abort();
+        server.await.unwrap();
     }
 }

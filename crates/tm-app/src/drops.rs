@@ -48,6 +48,8 @@ struct DropClaimState {
     /// Highest strike count already notified for a bench key so repeated
     /// re-benches at the same strike level do not spam notifications.
     notified_strikes: HashMap<String, u32>,
+    /// Most recently chosen earnable Drop campaign ID for each channel.
+    active_campaign_by_channel: HashMap<String, String>,
 }
 
 struct DropChannelWatch {
@@ -247,6 +249,27 @@ impl DropClaimCoordinator {
                 .notified_strikes
                 .retain(|key, _| !key.ends_with(&suffix));
         }
+    }
+
+    pub(crate) fn set_active_campaign(&self, channel_id: &str, campaign_id: Option<String>) {
+        let mut state = self.locked();
+        match campaign_id.filter(|id| !id.trim().is_empty()) {
+            Some(id) => {
+                state
+                    .active_campaign_by_channel
+                    .insert(channel_id.to_string(), id);
+            }
+            None => {
+                state.active_campaign_by_channel.remove(channel_id);
+            }
+        }
+    }
+
+    pub(crate) fn active_campaign(&self, channel_id: &str) -> Option<String> {
+        self.locked()
+            .active_campaign_by_channel
+            .get(channel_id)
+            .cloned()
     }
 
     pub(crate) fn is_benched(&self, channel_id: &str, now: Instant) -> bool {
@@ -550,9 +573,10 @@ pub(crate) async fn check_drop_stall(
             return;
         }
     };
+    let active_campaign = coordinator.active_campaign(&streamer.channel_id);
     let Some((strikes, should_notify)) = coordinator.observe_drop_session_for_campaign(
         &streamer.channel_id,
-        None,
+        active_campaign.as_deref(),
         session.as_ref(),
         now,
     ) else {
@@ -833,6 +857,7 @@ pub(crate) fn channel_drop_target(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn channel_drop_target_with_preferences(
     drops: &[InventoryDrop],
     campaigns: &[String],
@@ -840,9 +865,25 @@ pub(crate) fn channel_drop_target_with_preferences(
     preferences: &DropPreferences,
     now: tm_domain::OffsetDateTime,
 ) -> (bool, Option<DropWatchTarget>) {
+    let (eligible, target, _) =
+        channel_drop_target_with_campaign(drops, campaigns, excluded, preferences, now);
+    (eligible, target)
+}
+
+pub(crate) fn channel_drop_target_with_campaign(
+    drops: &[InventoryDrop],
+    campaigns: &[String],
+    excluded: &HashSet<String>,
+    preferences: &DropPreferences,
+    now: tm_domain::OffsetDateTime,
+) -> (bool, Option<DropWatchTarget>, Option<String>) {
     let mut eligible = false;
-    let mut best = None;
+    let mut best: Option<(DropWatchTarget, String)> = None;
+    let mut fallback_campaign: Option<String> = None;
     for campaign in campaigns.iter().filter(|id| !excluded.contains(*id)) {
+        if fallback_campaign.is_none() {
+            fallback_campaign = Some(campaign.clone());
+        }
         let all_rewards: Vec<_> = drops
             .iter()
             .filter(|drop| &drop.campaign_id == campaign)
@@ -883,7 +924,7 @@ pub(crate) fn channel_drop_target_with_preferences(
             watch_target(drop, now).map(|target| target.with_rank(rank))
         }) {
             eligible = true;
-            if best.is_none_or(|previous: DropWatchTarget| {
+            if best.as_ref().is_none_or(|(previous, _)| {
                 (
                     target.rank,
                     target.urgency_tier(now),
@@ -896,11 +937,18 @@ pub(crate) fn channel_drop_target_with_preferences(
                     previous.remaining_minutes,
                 )
             }) {
-                best = Some(target);
+                best = Some((target, campaign.clone()));
             }
         }
     }
-    (eligible, best)
+    match best {
+        Some((target, campaign_id)) => (eligible, Some(target), Some(campaign_id)),
+        None => (
+            eligible,
+            None,
+            if eligible { fallback_campaign } else { None },
+        ),
+    }
 }
 
 /// Unknown prerequisites or timing cannot establish a deadline priority.

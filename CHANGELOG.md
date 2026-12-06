@@ -11,8 +11,9 @@
 - Drops scheduling now accounts for campaign expiry slack (with coarse urgency
   tiers so equal-deadline channels do not ping-pong), honors a new live-reloaded
   `drop_preferences` section for priority/excluded campaigns, rewards, and
-  games, and benches stalled `(channel, campaign)` pairs on a 20-minute
-  cooldown with escalation-only notifications.
+  games, and benches stalled `(channel, campaign)` pairs for 30 minutes
+  (doubling up to 4 hours after 20 minutes without progress) with escalation-only
+  notifications.
 - New opt-in `track_rewards` setting tracks global Twitch badge and quest
   campaigns (read-only), prints a summary in `--status`, and sends
   `REWARD_PROGRESS` and `BADGE_EARNED` events.
@@ -31,6 +32,10 @@
 - Private atomic file writes are centralized in a new zero-dependency `tm-fs`
   crate (`runtime-status.json` now uses `0600` permissions on Unix like other
   state files).
+- Dependency updates: `clap` 4.6.10, `jiff` 1.0.3, and CI `taiki-e/install-action` v2.90.11.
+
+## 0.3.11 - 2026-12-06
+
 - HTTP requests ask for compressed responses, so the miner downloads less.
 - The Drops inventory is normally read every two minutes. Before, channels that
   came due at different times could cause a read on every 20-second pass. Drops
@@ -43,7 +48,6 @@
   outage of up to about two minutes no longer marks it unhealthy.
 - `--canary` also subscribes through Hermes, the fallback for PubSub, and reads
   the two game directory views that channel discovery uses.
-- Dependency updates: `clap` 4.6.10, `jiff` 1.0.3, and CI `taiki-e/install-action` v2.90.11.
 
 ## 0.3.10 - 2026-12-02
 

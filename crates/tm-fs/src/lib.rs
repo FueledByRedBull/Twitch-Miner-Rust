@@ -35,9 +35,8 @@ pub enum CreateNewOutcome {
 
 /// Atomically writes `bytes` to `path` with owner-only permissions (`0o600` on Unix).
 pub fn write_private_atomic(path: &Path, bytes: &[u8], durability: Durability) -> io::Result<()> {
-    let temporary = unique_temp_path(path);
+    let (temporary, mut file) = create_unique_private_temp(path)?;
     let result = (|| {
-        let mut file = open_private_truncate(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -55,11 +54,11 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8], durability: Durability) -
 
 /// Atomically creates a new private file at `path` without overwriting an
 /// existing file. Uses `hard_link` so concurrent callers race cleanly without
-/// clobbering one another.
+/// clobbering one another, falling back to `create_new` on filesystems that do
+/// not support hard links.
 pub fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<CreateNewOutcome> {
-    let temporary = unique_temp_path(path);
+    let (temporary, mut file) = create_unique_private_temp(path)?;
     let write_result = (|| {
-        let mut file = open_private_truncate(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -71,11 +70,67 @@ pub fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<CreateNewOutco
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Ok(CreateNewOutcome::AlreadyExists)
             }
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                write_private_create_new_fallback(path, bytes)
+            }
             Err(error) => Err(error),
         }
     })();
     let _ = fs::remove_file(&temporary);
     write_result
+}
+
+fn write_private_create_new_fallback(path: &Path, bytes: &[u8]) -> io::Result<CreateNewOutcome> {
+    let mut file = match open_private_create_new(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Ok(CreateNewOutcome::AlreadyExists);
+        }
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        sync_parent_directory(path)
+    })() {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(CreateNewOutcome::Created)
+}
+
+fn create_unique_private_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..32 {
+        let candidate = unique_temp_path(path);
+        match open_private_create_new(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary file",
+    ))
+}
+
+fn open_private_create_new(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_mode(0o600);
+        file.set_permissions(permissions)?;
+    }
+    Ok(file)
 }
 
 /// Opens `path` for writing, creating or truncating it with owner-only

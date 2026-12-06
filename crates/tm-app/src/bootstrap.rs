@@ -121,6 +121,7 @@ pub(crate) fn validate_app_config(config: &ConfigFile) -> Result<(), ConfigError
             ))
         })?;
     }
+    validate_web_ui_password_hash(config)?;
     Ok(())
 }
 
@@ -136,6 +137,16 @@ pub(crate) fn validate_account_config(config: &ConfigFile) -> Result<(), ConfigE
             "config.username must be a valid Twitch username",
         ))
     })?;
+    validate_web_ui_password_hash(config)?;
+    Ok(())
+}
+
+fn validate_web_ui_password_hash(config: &ConfigFile) -> Result<(), ConfigError> {
+    if config.web_ui.enabled {
+        tm_auth::PasswordHash::parse(&config.web_ui.password_hash).map_err(|error| {
+            ConfigError::Validation(format!("config.web_ui.password_hash: {error}"))
+        })?;
+    }
     Ok(())
 }
 

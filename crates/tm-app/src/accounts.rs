@@ -129,7 +129,7 @@ pub(crate) fn merge_aggregate_status(
             last_exit_class: sup.last_exit_class.clone(),
         });
 
-        let Some(status) = child else {
+        let Some(status) = child.filter(|_| sup.state == "ready") else {
             continue;
         };
 
@@ -518,7 +518,7 @@ async fn run_account_once(
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     web_events: Option<tokio::sync::broadcast::Sender<tm_web::WebEvent>>,
 ) -> Result<()> {
-    std::fs::create_dir_all(&account_paths.work_dir)?;
+    tm_fs::create_private_dir(&account_paths.work_dir)?;
     let config = load_or_create_config(&account_paths.config_path)?;
     validate_account_config(&config)?;
     let network = config.proxy.network_policy()?;

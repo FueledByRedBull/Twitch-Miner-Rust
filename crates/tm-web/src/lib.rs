@@ -38,6 +38,8 @@ const MAX_HEADER_BUF_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024;
 const MAX_LOGIN_BODY_BYTES: usize = 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 const LOGIN_MAX_FAILURES: usize = 5;
 const CLAIM_DROPS_MIN_INTERVAL: Duration = Duration::from_secs(60);
@@ -108,6 +110,7 @@ pub struct WebServerState {
     allowed_hosts: Vec<String>,
     sessions: Mutex<SessionStore>,
     login_throttle: Mutex<LoginThrottle>,
+    login_gate: Arc<Semaphore>,
     last_claim_drops: Mutex<Option<Instant>>,
     sse_slots: Arc<Semaphore>,
     backend: Arc<dyn WebBackend>,
@@ -143,6 +146,7 @@ impl WebServerState {
             allowed_hosts: allowed,
             sessions: Mutex::new(SessionStore::new()?),
             login_throttle: Mutex::new(LoginThrottle::default()),
+            login_gate: Arc::new(Semaphore::new(1)),
             last_claim_drops: Mutex::new(None),
             sse_slots: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
             backend,
@@ -269,6 +273,7 @@ pub async fn serve(
             }
             accepted = listener.accept() => {
                 let Ok((stream, _peer)) = accepted else {
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 };
                 let Ok(permit) = Arc::clone(&conn_slots).try_acquire_owned() else {
@@ -325,10 +330,18 @@ async fn handle_incoming(state: Arc<WebServerState>, req: Request<Incoming>) -> 
     } else {
         MAX_BODY_BYTES
     };
-    let body_bytes = match Limited::new(req.into_body(), limit).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => {
+    let body_bytes = match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        Limited::new(req.into_body(), limit).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(_)) => {
             return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        Err(_) => {
+            return json_error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
         }
     };
     dispatch_request(&state, &method, &path, &headers, &body_bytes).await
@@ -425,6 +438,9 @@ struct LoginRequest {
 }
 
 async fn handle_login(state: &Arc<WebServerState>, body: &[u8]) -> Response<WebBody> {
+    let Ok(_login_permit) = Arc::clone(&state.login_gate).acquire_owned().await else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "login unavailable");
+    };
     let now = Instant::now();
     if let Some(retry_after) = lock_mutex(&state.login_throttle).retry_after(now) {
         return rate_limited_response(retry_after, "too many failed login attempts");
@@ -520,6 +536,8 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
 
     let (tx, rx) = mpsc::channel::<Bytes>(16);
     let backend = Arc::clone(&state.backend);
+    let sse_state = Arc::clone(state);
+    let session_cookie = cookie;
     let mut events_rx = backend.subscribe();
     let mut stop_rx = state.stop_rx.clone();
 
@@ -539,6 +557,12 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
             tokio::select! {
                 () = wait_for_stop(&mut stop_rx) => break,
                 _ = status_tick.tick() => {
+                    if lock_mutex(&sse_state.sessions)
+                        .validate(&session_cookie, Instant::now())
+                        .is_none()
+                    {
+                        break;
+                    }
                     let frame = format_sse_event("status", &backend.status_json().to_string());
                     if tx.send(frame).await.is_err() {
                         break;

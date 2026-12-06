@@ -159,16 +159,18 @@ fn multi_account_health_tolerates_brief_single_account_restart_but_fails_after_1
         last_exit_class: Some(String::from("auth")),
     };
     let main_child = ready_child_status(now, 4, 2, 3);
+    let stale_alt_child = ready_child_status(now - 7200, 1, 2, 3);
 
     let brief = merge_aggregate_status(
         now - 1000,
         now,
         &[
             ("main", &main_sup, Some(&main_child)),
-            ("alt", &alt_sup, None),
+            ("alt", &alt_sup, Some(&stale_alt_child)),
         ],
     );
     assert_eq!(brief.state, "degraded");
+    assert_eq!(brief.tasks.len(), 1);
     assert!(validate_status(&brief, now).is_ok());
 
     alt_sup.restarting_since_unix = Some(now - 901);

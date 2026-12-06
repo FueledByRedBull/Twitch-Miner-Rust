@@ -444,13 +444,14 @@ async fn refresh_drop_campaign_eligibility(
         })
         .collect();
     let preferences = claim_coordinator.preferences();
-    let (eligible, target) = crate::drops::channel_drop_target_with_preferences(
+    let (eligible, target, chosen_campaign) = crate::drops::channel_drop_target_with_campaign(
         inventory_drops,
         &active_campaigns,
         excluded_campaign_ids,
         &preferences,
         now,
     );
+    claim_coordinator.set_active_campaign(&streamer.channel_id, chosen_campaign);
     runtime
         .set_drop_watch_target_if_current(
             &streamer.channel_id,

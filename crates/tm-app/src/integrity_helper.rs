@@ -97,6 +97,12 @@ impl IntegrityHelper {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        for key in ["SYSTEMROOT", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
 
         let mut child = command.spawn().context("spawn integrity helper")?;
         if let Some(mut stdin) = child.stdin.take() {
