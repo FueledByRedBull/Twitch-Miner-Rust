@@ -76,6 +76,8 @@ try {
     foreach ($runtimePath in @(
             'config.json',
             'cookies',
+            'session.key',
+            'accounts',
             'runtime-status.json',
             'log'
         )) {

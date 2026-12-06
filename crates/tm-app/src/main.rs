@@ -40,7 +40,7 @@ use std::time::{Duration, Instant as StdInstant};
 
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
-use tm_auth::SessionKey;
+use tm_auth::{KeyAccess, SessionKey, SessionKeySource};
 use tm_config::{resolve_app_paths_from_env, AppPaths, ConfigFile};
 use tm_net::NetworkPolicy;
 use tm_observability::{init_tracing, Event as DiscordEvent, TracingInitOptions};
@@ -77,8 +77,8 @@ mod utilities;
 mod watching;
 
 use bootstrap::{
-    build_http_client, has_override, import_session_token, load_config_with_fallback,
-    load_or_login_session, load_session_key, log_timezone_validation, prepare_work_dir,
+    build_http_client, has_override, import_session_token_with_auto_key, load_config_with_fallback,
+    load_or_login_session, load_session_key_for, log_timezone_validation, prepare_work_dir,
     preview_config_with_fallback, validate_app_config, validate_timezone_override, LoadedConfig,
     DEFAULT_USER_AGENT,
 };
@@ -179,7 +179,12 @@ async fn run_cli(cli: Cli) -> Result<()> {
     }
     let loaded_config = load_active_config(&cli, &requested_paths, has_override)?;
     let network = loaded_config.config.proxy.network_policy()?;
-    let session_key = load_session_key(|message| tracing::warn!(operation = "auth", "{message}"))?;
+    let (session_key, key_source) = load_session_key_for(
+        &loaded_config.active_paths.work_dir,
+        &loaded_config.config.username,
+        KeyAccess::ReadOnly,
+        |message| tracing::warn!(operation = "auth", "{message}"),
+    )?;
     if cli.canary {
         let http_client = build_http_client(&network)?;
         return canary::run_read_only_canary(
@@ -196,17 +201,17 @@ async fn run_cli(cli: Cli) -> Result<()> {
         std::io::stdin()
             .read_line(&mut token)
             .context("read token from standard input")?;
-        return import_session_token(
+        return import_session_token_with_auto_key(
             &loaded_config.config,
             &loaded_config.active_paths.work_dir,
             &tm_auth::TwitchAuthClient::with_client(build_http_client(&network)?),
             &token,
-            session_key.as_ref(),
+            |message| tracing::warn!(operation = "auth", "{message}"),
         )
         .await;
     }
     run_prepared_miner(
-        prepare_miner(loaded_config, session_key.as_ref(), &network).await?,
+        prepare_miner(loaded_config, session_key.as_ref(), key_source, &network).await?,
         requested_paths,
     )
     .await
@@ -332,6 +337,7 @@ struct PreparedMiner {
 async fn prepare_miner(
     loaded_config: LoadedConfig,
     session_key: Option<&SessionKey>,
+    key_source: SessionKeySource,
     network: &NetworkPolicy,
 ) -> Result<PreparedMiner> {
     let LoadedConfig {
@@ -375,6 +381,17 @@ async fn prepare_miner(
         &observability,
     )
     .await?;
+    if key_source == SessionKeySource::None {
+        let (auto_key, _) = load_session_key_for(
+            &active_paths.work_dir,
+            &config.username,
+            KeyAccess::CreateIfMissing,
+            |message| tracing::warn!(operation = "auth", "{message}"),
+        )?;
+        if let Some(auto_key) = auto_key.as_ref() {
+            session.save_to_dir(&active_paths.work_dir, Some(auto_key))?;
+        }
+    }
     let auth_token = session
         .auth_token()
         .ok_or_else(|| anyhow!("missing auth token after login"))?

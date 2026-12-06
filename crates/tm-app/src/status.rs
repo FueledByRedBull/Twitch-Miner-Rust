@@ -824,10 +824,16 @@ struct SupportBundle {
     config_size_bytes: Option<u64>,
     cookie_file_count: usize,
     log_file_count: usize,
+    session_key: &'static str,
 }
 
 pub(crate) fn write_support_bundle(work_dir: &Path, destination: &Path) -> Result<()> {
     let config_path = work_dir.join("config.json");
+    let session_key =
+        match tm_auth::resolve_session_key(work_dir, tm_auth::KeyAccess::ReadOnly, false) {
+            Ok((_, source)) => source.as_str(),
+            Err(_) => "invalid",
+        };
     let bundle = SupportBundle {
         schema_version: 1,
         generated_at_unix: unix_now()?,
@@ -841,6 +847,7 @@ pub(crate) fn write_support_bundle(work_dir: &Path, destination: &Path) -> Resul
         config_size_bytes: fs::metadata(config_path).ok().map(|value| value.len()),
         cookie_file_count: count_files(&work_dir.join("cookies")),
         log_file_count: count_files(&work_dir.join("log")),
+        session_key,
     };
     if let Some(parent) = destination
         .parent()

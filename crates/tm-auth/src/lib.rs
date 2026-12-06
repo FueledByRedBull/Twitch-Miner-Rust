@@ -26,5 +26,8 @@ pub use device_flow::{
     device_flow_scope_for_eventsub, DeviceCodeResponse, DeviceFlowState, LoginValidationRequest,
     OAuthRequest,
 };
-pub use encryption::{is_encrypted_session, SessionKey, SessionKeyError, KEY_FILE_ENV};
+pub use encryption::{
+    is_encrypted_session, resolve_session_key, resolve_session_key_with_env, KeyAccess, SessionKey,
+    SessionKeyError, SessionKeySource, ALLOW_PLAINTEXT_ENV, AUTO_KEY_FILE_NAME, KEY_FILE_ENV,
+};
 pub use session::{AuthSession, AuthSessionError};

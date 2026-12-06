@@ -9,15 +9,15 @@ use std::time::{Duration, SystemTime};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use tm_auth::{
-    cookie_file_path, is_encrypted_session, AuthSession, AuthSessionError, SessionKey,
-    TwitchAuthClient, KEY_FILE_ENV,
+    cookie_file_path, is_encrypted_session, AuthSession, AuthSessionError, KeyAccess, SessionKey,
+    SessionKeySource, TwitchAuthClient, ALLOW_PLAINTEXT_ENV, AUTO_KEY_FILE_NAME, KEY_FILE_ENV,
 };
 use tm_config::AppPaths;
 use tm_net::NetworkPolicy;
 use tm_twitch::generate_device_id;
 
 use crate::bootstrap::{
-    build_http_client, load_session_key, normalized_username,
+    build_http_client, load_session_key_for, normalized_username,
     saved_session_requires_reauthorization, saved_session_retry_class, validate_app_config,
     DEFAULT_USER_AGENT,
 };
@@ -37,6 +37,7 @@ enum Validation {
 pub(crate) struct AuthStatusReport {
     session_file: bool,
     encrypted: bool,
+    key_source: &'static str,
     login: String,
     validation: Validation,
     detail: Option<String>,
@@ -47,10 +48,11 @@ pub(crate) struct AuthStatusReport {
 }
 
 impl AuthStatusReport {
-    fn new(login: &str) -> Self {
+    fn new(login: &str, key_source: SessionKeySource) -> Self {
         Self {
             session_file: false,
             encrypted: false,
+            key_source: key_source.as_str(),
             login: login.to_string(),
             validation: Validation::NotChecked,
             detail: None,
@@ -75,6 +77,7 @@ impl AuthStatusReport {
         };
         let mut lines = vec![
             format!("session file: {file}"),
+            format!("key source: {}", self.key_source),
             format!("login: {}", self.login),
             format!("token: {validation}"),
         ];
@@ -137,10 +140,19 @@ fn configured_username(paths: &AppPaths) -> Result<String> {
 
 pub(crate) async fn print_auth_status(paths: &AppPaths, json: bool) -> Result<()> {
     let (username, network) = configured_login(paths)?;
-    let key = load_session_key(|message| eprintln!("warning: {message}"))?;
+    let (key, key_source) =
+        load_session_key_for(&paths.work_dir, &username, KeyAccess::ReadOnly, |message| {
+            eprintln!("warning: {message}");
+        })?;
     let auth_client = TwitchAuthClient::with_client(build_http_client(&network)?);
-    let report =
-        collect_auth_status(&paths.work_dir, &username, key.as_ref(), &auth_client).await?;
+    let report = collect_auth_status_with_source(
+        &paths.work_dir,
+        &username,
+        key.as_ref(),
+        key_source,
+        &auth_client,
+    )
+    .await?;
     if json {
         println!("{}", serde_json::to_string(&report)?);
     } else {
@@ -151,14 +163,30 @@ pub(crate) async fn print_auth_status(paths: &AppPaths, json: bool) -> Result<()
 
 /// Validates the saved session once and describes it. Nothing is written and
 /// no login is started.
+#[cfg(test)]
 pub(crate) async fn collect_auth_status(
     work_dir: &Path,
     username: &str,
     key: Option<&SessionKey>,
     auth_client: &TwitchAuthClient,
 ) -> Result<AuthStatusReport> {
+    let key_source = if key.is_some() {
+        SessionKeySource::EnvFile
+    } else {
+        SessionKeySource::None
+    };
+    collect_auth_status_with_source(work_dir, username, key, key_source, auth_client).await
+}
+
+pub(crate) async fn collect_auth_status_with_source(
+    work_dir: &Path,
+    username: &str,
+    key: Option<&SessionKey>,
+    key_source: SessionKeySource,
+    auth_client: &TwitchAuthClient,
+) -> Result<AuthStatusReport> {
     let path = cookie_file_path(work_dir, username)?;
-    let mut report = AuthStatusReport::new(username);
+    let mut report = AuthStatusReport::new(username, key_source);
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
@@ -229,19 +257,47 @@ pub(crate) async fn collect_auth_status(
 /// release that cannot read encrypted files can run again.
 pub(crate) fn decrypt_session(paths: &AppPaths) -> Result<()> {
     let username = configured_username(paths)?;
-    let key = load_session_key(|message| eprintln!("warning: {message}"))?.ok_or_else(|| {
-        anyhow!("--decrypt-session needs {KEY_FILE_ENV} to name the file holding the session key")
+    let (key, source) =
+        load_session_key_for(&paths.work_dir, &username, KeyAccess::ReadOnly, |message| {
+            eprintln!("warning: {message}");
+        })?;
+    let key = key.ok_or_else(|| {
+        anyhow!(
+            "--decrypt-session needs either {KEY_FILE_ENV} or {AUTO_KEY_FILE_NAME} in the data directory"
+        )
     })?;
-    decrypt_session_files(&paths.work_dir, &username, &key)
+    decrypt_session_files_with_source(&paths.work_dir, &username, &key, source)
 }
 
+#[cfg(test)]
 fn decrypt_session_files(work_dir: &Path, username: &str, key: &SessionKey) -> Result<()> {
+    decrypt_session_files_with_source(work_dir, username, key, SessionKeySource::EnvFile)
+}
+
+fn decrypt_session_files_with_source(
+    work_dir: &Path,
+    username: &str,
+    key: &SessionKey,
+    source: SessionKeySource,
+) -> Result<()> {
     AuthSession::decrypt_session_files(work_dir, username, key)
         .context("decrypt the saved session")?;
-    println!(
-        "session files for {username} are plaintext again; unset {KEY_FILE_ENV} before starting \
-         this release again, or its next save encrypts them"
-    );
+    match source {
+        SessionKeySource::AutoGenerated { .. } => {
+            println!(
+                "session files for {username} are plaintext again; set {ALLOW_PLAINTEXT_ENV}=1 \
+                 before starting this release again (or keep them plaintext for an older release), \
+                 otherwise the next save will encrypt them with {AUTO_KEY_FILE_NAME}"
+            );
+        }
+        _ => {
+            println!(
+                "session files for {username} are plaintext again; unset {KEY_FILE_ENV} and set \
+                 {ALLOW_PLAINTEXT_ENV}=1 before starting this release again, or its next save \
+                 encrypts them"
+            );
+        }
+    }
     Ok(())
 }
 
