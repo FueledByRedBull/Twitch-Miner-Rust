@@ -40,6 +40,7 @@ pub(crate) struct AppObservability {
     notification_slots: Arc<tokio::sync::Semaphore>,
     timezone: Option<tm_observability::Timezone>,
     ledger: Option<LedgerHandle>,
+    account_label: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -75,7 +76,13 @@ impl AppObservability {
             notification_slots: Arc::new(tokio::sync::Semaphore::new(128)),
             timezone: settings.timezone,
             ledger: None,
+            account_label: None,
         }
+    }
+
+    pub(crate) fn with_account_label(mut self, label: impl Into<String>) -> Self {
+        self.account_label = Some(label.into());
+        self
     }
 
     #[must_use]
@@ -318,10 +325,15 @@ impl AppObservability {
         user_code: &str,
         expires_in: Duration,
     ) -> String {
+        let prefix = self
+            .account_label
+            .as_deref()
+            .map(|label| format!("[account {label}] "))
+            .unwrap_or_default();
         self.decorate(
             "🔑",
             format!(
-                "Twitch device login needed: open {verification_uri} and enter code {user_code}. The code expires in {} minutes.",
+                "{prefix}Twitch device login needed: open {verification_uri} and enter code {user_code}. The code expires in {} minutes.",
                 expires_in.as_secs() / 60
             ),
         )

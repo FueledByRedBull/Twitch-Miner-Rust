@@ -118,6 +118,7 @@ fn stale_or_repeatedly_failing_tasks_fail_health() {
         drops_benched: Vec::new(),
         integrity_helper: None,
         rewards: None,
+        accounts: Vec::new(),
     };
     assert!(validate_status(&status, 100).is_err());
     assert!(validate_status_for_supervision(&status, 100).is_ok());

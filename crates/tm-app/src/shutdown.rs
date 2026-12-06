@@ -75,11 +75,14 @@ async fn await_shutdown_task_with_grace(
     }
 }
 
-pub(crate) async fn wait_for_shutdown_or_task_failure(
+pub(crate) async fn wait_for_shutdown_or_task_failure<F>(
     tasks: &BackgroundTasks,
     status: &StatusReporter,
-) -> Result<()> {
-    let signal = wait_for_shutdown_signal();
+    signal: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
     tokio::pin!(signal);
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

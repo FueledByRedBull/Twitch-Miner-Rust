@@ -12,58 +12,75 @@ use tm_twitch::{InventoryDrop, InventorySnapshot};
 use crate::build_info;
 
 pub(crate) const STATUS_FILE_NAME: &str = "runtime-status.json";
-const STATUS_SCHEMA_VERSION: u8 = 6;
+pub(crate) const STATUS_SCHEMA_VERSION: u8 = 6;
 const MAX_HEARTBEAT_AGE_SECONDS: u64 = 120;
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
-const MAX_COUNTER_VALUE: u64 = 1_000_000_000;
+pub(crate) const MAX_COUNTER_VALUE: u64 = 1_000_000_000;
 const MAX_WATCH_SLOTS: usize = 2;
 const MAX_WATCH_SLOT_AGE_SECONDS: u64 = 10 * 60;
+const MAX_ACCOUNT_RESTARTING_SECONDS: u64 = 15 * 60;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct TaskStatus {
-    name: String,
-    last_success_unix: u64,
-    last_activity_unix: u64,
-    consecutive_failures: u32,
-    stale_after_seconds: u64,
-    last_error_class: Option<String>,
+pub(crate) struct TaskStatus {
+    pub(crate) name: String,
+    pub(crate) last_success_unix: u64,
+    pub(crate) last_activity_unix: u64,
+    pub(crate) consecutive_failures: u32,
+    pub(crate) stale_after_seconds: u64,
+    pub(crate) last_error_class: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct AccountSummary {
+    pub(crate) id: String,
+    pub(crate) state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) heartbeat_at_unix: Option<u64>,
+    pub(crate) restarts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restarting_since_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_exit_class: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct RuntimeStatus {
-    schema_version: u8,
-    state: String,
-    started_at_unix: u64,
-    heartbeat_at_unix: u64,
-    version: String,
-    revision: String,
-    target: String,
-    tasks: Vec<TaskStatus>,
-    counters: StatusCounters,
-    watch_slots: Vec<WatchSlotStatus>,
-    runtime_metrics: RuntimeMetricsSnapshot,
-    eventsub: Option<tm_pubsub::EventSubSetupReport>,
-    pubsub: Option<tm_pubsub::PubSubSetupReport>,
+pub(crate) struct RuntimeStatus {
+    pub(crate) schema_version: u8,
+    pub(crate) state: String,
+    pub(crate) started_at_unix: u64,
+    pub(crate) heartbeat_at_unix: u64,
+    pub(crate) version: String,
+    pub(crate) revision: String,
+    pub(crate) target: String,
+    pub(crate) tasks: Vec<TaskStatus>,
+    pub(crate) counters: StatusCounters,
+    pub(crate) watch_slots: Vec<WatchSlotStatus>,
+    pub(crate) runtime_metrics: RuntimeMetricsSnapshot,
+    pub(crate) eventsub: Option<tm_pubsub::EventSubSetupReport>,
+    pub(crate) pubsub: Option<tm_pubsub::PubSubSetupReport>,
     #[serde(default)]
-    prediction_journal: Option<crate::prediction_journal::JournalCapacity>,
+    pub(crate) prediction_journal: Option<crate::prediction_journal::JournalCapacity>,
     /// Absent from files written by earlier releases, and ignored by their readers, so the schema version stays.
     #[serde(default)]
-    earnings: crate::earnings::EarningsStatus,
+    pub(crate) earnings: crate::earnings::EarningsStatus,
     /// Absent from files written by earlier releases, like `earnings`.
     #[serde(default)]
-    config_reload: crate::reload::ConfigReloadStatus,
+    pub(crate) config_reload: crate::reload::ConfigReloadStatus,
     /// Absent from files written by earlier releases, like `earnings`.
     #[serde(default)]
-    network: NetworkStatus,
+    pub(crate) network: NetworkStatus,
     /// Benched `(channel, campaign)` Drop stall cooldowns (anonymized keys only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    drops_benched: Vec<DropBenchStatus>,
+    pub(crate) drops_benched: Vec<DropBenchStatus>,
     /// Status of the opt-in external Client-Integrity renewal helper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    integrity_helper: Option<IntegrityHelperStatus>,
+    pub(crate) integrity_helper: Option<IntegrityHelperStatus>,
     /// Read-only global Twitch badge/quest tracking summary (opt-in).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    rewards: Option<RewardsStatus>,
+    pub(crate) rewards: Option<RewardsStatus>,
+    /// Per-account supervisor summaries when running in opt-in multi-account mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) accounts: Vec<AccountSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -102,9 +119,9 @@ pub(crate) struct RewardsStatus {
 /// Whether a proxy carries the connections, and its protocol. The address and
 /// credentials are never reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-struct NetworkStatus {
-    proxy_in_use: bool,
-    proxy_scheme: Option<String>,
+pub(crate) struct NetworkStatus {
+    pub(crate) proxy_in_use: bool,
+    pub(crate) proxy_scheme: Option<String>,
 }
 
 impl From<&NetworkPolicy> for NetworkStatus {
@@ -131,32 +148,32 @@ impl RuntimeStatus {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-struct StatusCounters {
-    claims: u64,
-    bets: u64,
-    reconnects: u64,
-    successful_refreshes: u64,
-    last_error_class: Option<String>,
+pub(crate) struct StatusCounters {
+    pub(crate) claims: u64,
+    pub(crate) bets: u64,
+    pub(crate) reconnects: u64,
+    pub(crate) successful_refreshes: u64,
+    pub(crate) last_error_class: Option<String>,
     #[serde(default)]
-    drop_progress: Vec<DropProgressSnapshot>,
+    pub(crate) drop_progress: Vec<DropProgressSnapshot>,
     /// Successful playback ticks in this session that ran the full preflight.
     #[serde(default)]
-    playback_full_preflights: u64,
+    pub(crate) playback_full_preflights: u64,
     /// Successful playback ticks in this session that reused a cached playlist.
     #[serde(default)]
-    playback_cached_ticks: u64,
+    pub(crate) playback_cached_ticks: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct DropProgressSnapshot {
-    drop_key: String,
-    reward_name: String,
-    campaign_name: String,
-    current_minutes_watched: i64,
-    required_minutes_watched: i64,
-    is_claimed: bool,
-    observed_at_unix: u64,
-    last_progress_increase_unix: Option<u64>,
+pub(crate) struct DropProgressSnapshot {
+    pub(crate) drop_key: String,
+    pub(crate) reward_name: String,
+    pub(crate) campaign_name: String,
+    pub(crate) current_minutes_watched: i64,
+    pub(crate) required_minutes_watched: i64,
+    pub(crate) is_claimed: bool,
+    pub(crate) observed_at_unix: u64,
+    pub(crate) last_progress_increase_unix: Option<u64>,
     #[serde(skip)]
     campaign_id: String,
     #[serde(skip)]
@@ -175,7 +192,7 @@ pub(crate) enum WatchProgress {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct WatchSlotStatus {
+pub(crate) struct WatchSlotStatus {
     #[serde(default)]
     progress: WatchProgress,
     #[serde(default)]
@@ -764,9 +781,8 @@ impl StatusReporter {
         validate_status_for_supervision(&status, now)
     }
 
-    fn publish_heartbeat(&self) -> Result<(RuntimeStatus, u64)> {
-        let now = unix_now()?;
-        let status = RuntimeStatus {
+    pub(crate) fn build_status(&self, now: u64) -> Result<RuntimeStatus> {
+        Ok(RuntimeStatus {
             schema_version: STATUS_SCHEMA_VERSION,
             state: String::from("ready"),
             started_at_unix: self.started_at_unix,
@@ -794,7 +810,13 @@ impl StatusReporter {
             drops_benched: crate::utilities::lock(&self.health.drops_benched).clone(),
             integrity_helper: crate::utilities::lock(&self.health.integrity_helper).clone(),
             rewards: crate::utilities::lock(&self.health.rewards).clone(),
-        };
+            accounts: Vec::new(),
+        })
+    }
+
+    fn publish_heartbeat(&self) -> Result<(RuntimeStatus, u64)> {
+        let now = unix_now()?;
+        let status = self.build_status(now)?;
         atomic_json_write(&self.path, &status)?;
         Ok((status, now))
     }
@@ -858,12 +880,12 @@ pub(crate) fn write_support_bundle(work_dir: &Path, destination: &Path) -> Resul
     atomic_json_write(destination, &bundle)
 }
 
-fn read_status(path: &Path) -> Result<RuntimeStatus> {
+pub(crate) fn read_status(path: &Path) -> Result<RuntimeStatus> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 
-fn validate_status(status: &RuntimeStatus, now: u64) -> Result<()> {
+pub(crate) fn validate_status(status: &RuntimeStatus, now: u64) -> Result<()> {
     validate_common_status(status, now, false)?;
     if let Some(pubsub) = &status.pubsub {
         for capability in &pubsub.capabilities {
@@ -889,8 +911,45 @@ fn validate_status_for_supervision(status: &RuntimeStatus, now: u64) -> Result<(
 }
 
 fn validate_common_status(status: &RuntimeStatus, now: u64, supervision: bool) -> Result<()> {
-    if status.schema_version != STATUS_SCHEMA_VERSION || status.state != "ready" {
+    if status.schema_version != STATUS_SCHEMA_VERSION {
         return Err(anyhow!("runtime status is not ready"));
+    }
+    if status.accounts.is_empty() {
+        if status.state != "ready" {
+            return Err(anyhow!("runtime status is not ready"));
+        }
+    } else {
+        if status.state != "ready" && status.state != "degraded" {
+            return Err(anyhow!("runtime status is not ready"));
+        }
+        let mut any_ready = false;
+        for account in &status.accounts {
+            match account.state.as_str() {
+                "ready" => any_ready = true,
+                "restarting" => {
+                    let since = account
+                        .restarting_since_unix
+                        .unwrap_or(status.started_at_unix);
+                    let elapsed = now.saturating_sub(since);
+                    if elapsed > MAX_ACCOUNT_RESTARTING_SECONDS {
+                        return Err(anyhow!(
+                            "account {} has been restarting for {}s",
+                            account.id,
+                            elapsed
+                        ));
+                    }
+                }
+                other => {
+                    return Err(anyhow!(
+                        "account {} is not ready (state: {other})",
+                        account.id
+                    ));
+                }
+            }
+        }
+        if !any_ready {
+            return Err(anyhow!("no supervised account is ready"));
+        }
     }
     let age = now.saturating_sub(status.heartbeat_at_unix);
     if age > MAX_HEARTBEAT_AGE_SECONDS {
@@ -1011,13 +1070,13 @@ fn anonymized_key_parts<const N: usize>(prefix: &str, parts: [&str; N]) -> Strin
     format!("{prefix}-{hash:016x}")
 }
 
-fn atomic_json_write(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn atomic_json_write(path: &Path, value: &impl Serialize) -> Result<()> {
     let payload = serde_json::to_vec_pretty(value)?;
     tm_fs::write_private_atomic(path, &payload, tm_fs::Durability::File)
         .with_context(|| format!("write {}", path.display()))
 }
 
-fn unix_now() -> Result<u64> {
+pub(crate) fn unix_now() -> Result<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())

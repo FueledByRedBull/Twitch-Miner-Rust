@@ -855,6 +855,7 @@ mod tests {
         let cli = Cli {
             config: None,
             data_dir: None,
+            account: None,
             health: false,
             check_config: false,
             status: false,
@@ -873,6 +874,7 @@ mod tests {
         let cli = Cli {
             config: Some(PathBuf::from("config.json")),
             data_dir: None,
+            account: None,
             health: false,
             check_config: false,
             status: false,

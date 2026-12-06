@@ -114,6 +114,23 @@ where
 
 pub(crate) fn validate_app_config(config: &ConfigFile) -> Result<(), ConfigError> {
     validate_config(config)?;
+    if config.accounts.is_empty() {
+        normalize_username(&config.username).map_err(|_| {
+            ConfigError::Validation(String::from(
+                "config.username must be a valid Twitch username",
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_account_config(config: &ConfigFile) -> Result<(), ConfigError> {
+    if !config.accounts.is_empty() {
+        return Err(ConfigError::Validation(String::from(
+            "account config must not define nested config.accounts",
+        )));
+    }
+    validate_config(config)?;
     normalize_username(&config.username).map_err(|_| {
         ConfigError::Validation(String::from(
             "config.username must be a valid Twitch username",
