@@ -37,6 +37,7 @@ pub(crate) async fn shutdown_background_tasks(
         ("streak-recovery", tasks.streak_recovery),
         ("session-watch", tasks.session_watch),
         ("earnings-watch", tasks.earnings_watch),
+        (crate::web::TASK_NAME, tasks.web_ui),
     ] {
         if let Some(task) = task {
             waits.spawn(async move {
@@ -231,6 +232,7 @@ mod tests {
                 session_watch: None,
                 earnings_watch: None,
                 config_watch: None,
+                web_ui: None,
             },
         )
         .await;

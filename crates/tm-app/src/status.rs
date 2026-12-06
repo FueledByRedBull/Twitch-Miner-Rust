@@ -747,6 +747,7 @@ impl HealthTracker {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct StatusReporter {
     path: PathBuf,
     started_at_unix: u64,

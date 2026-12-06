@@ -41,6 +41,7 @@ pub(crate) struct AppObservability {
     timezone: Option<tm_observability::Timezone>,
     ledger: Option<LedgerHandle>,
     account_label: Option<String>,
+    web_events: Option<tokio::sync::broadcast::Sender<tm_web::WebEvent>>,
 }
 
 #[derive(Clone, Default)]
@@ -77,11 +78,20 @@ impl AppObservability {
             timezone: settings.timezone,
             ledger: None,
             account_label: None,
+            web_events: None,
         }
     }
 
     pub(crate) fn with_account_label(mut self, label: impl Into<String>) -> Self {
         self.account_label = Some(label.into());
+        self
+    }
+
+    pub(crate) fn with_web_events(
+        mut self,
+        tx: tokio::sync::broadcast::Sender<tm_web::WebEvent>,
+    ) -> Self {
+        self.web_events = Some(tx);
         self
     }
 
@@ -587,6 +597,13 @@ impl AppObservability {
     }
 
     pub(crate) async fn send_event(&self, event: DiscordEvent, message: &str) {
+        if let Some(tx) = &self.web_events {
+            let _ = tx.send(tm_web::WebEvent {
+                event: format!("{event:?}"),
+                message: one_line(message),
+                timestamp_unix: crate::utilities::unix_now_secs(),
+            });
+        }
         let (discord, webhook) = {
             let live = self.live();
             (live.discord.clone(), live.webhook.clone())

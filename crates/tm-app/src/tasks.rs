@@ -86,6 +86,7 @@ pub(crate) struct BackgroundTasks {
     pub(crate) session_watch: Option<tokio::task::JoinHandle<()>>,
     pub(crate) earnings_watch: Option<tokio::task::JoinHandle<()>>,
     pub(crate) config_watch: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) web_ui: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub(crate) struct TransportTasks {
@@ -114,6 +115,7 @@ impl BackgroundTasks {
                 ("session-watch", self.session_watch.as_ref()),
                 ("earnings-watch", self.earnings_watch.as_ref()),
                 ("config-watch", self.config_watch.as_ref()),
+                (crate::web::TASK_NAME, self.web_ui.as_ref()),
             ]
             .into_iter()
             .filter_map(|(name, task)| {
@@ -139,6 +141,8 @@ pub(crate) struct BackgroundTaskParams<'a> {
     pub(crate) health: &'a HealthTracker,
     pub(crate) streak_cache: &'a StreakCache,
     pub(crate) work_dir: &'a std::path::Path,
+    pub(crate) reload_wake: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) drops_wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -205,7 +209,7 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
                 claim_drops: claims_enabled,
                 track_rewards: params.config.track_rewards,
                 username: username.clone(),
-                wake: None,
+                wake: params.drops_wake.clone(),
             },
         )
     });
@@ -260,6 +264,7 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
         session_watch: Some(spawn_session_watch(params)?),
         earnings_watch: Some(spawn_earnings_watch(params)),
         config_watch: Some(spawn_config_watch(params, transports, drop_coordinator)),
+        web_ui: None,
     })
 }
 
@@ -322,7 +327,7 @@ fn spawn_config_watch(
             health: params.health.clone(),
             transports,
             drop_coordinator: Some(drop_coordinator),
-            wake: None,
+            wake: params.reload_wake.clone(),
         },
     )
 }

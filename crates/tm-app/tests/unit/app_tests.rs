@@ -868,6 +868,7 @@ mod tests {
             by: None,
             auth_status: false,
             decrypt_session: false,
+            hash_web_password: false,
         };
         assert!(!has_override(&cli));
 
@@ -887,6 +888,7 @@ mod tests {
             by: None,
             auth_status: false,
             decrypt_session: false,
+            hash_web_password: false,
         };
         assert!(has_override(&cli));
     }

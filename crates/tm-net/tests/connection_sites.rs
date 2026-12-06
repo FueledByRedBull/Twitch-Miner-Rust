@@ -14,6 +14,7 @@ const FORBIDDEN: &[&str] = &[
     "reqwest::Client::builder",
     "Client::builder()",
     "TcpStream::connect",
+    "TcpListener::bind",
     "connect_async",
     "lookup_host",
 ];

@@ -12,11 +12,13 @@
 //! crate's tests enforces that.
 
 mod body;
+mod listener;
 mod policy;
 mod proxy;
 mod tunnel;
 
 pub use body::{read_body_limited, BodyError, MAX_API_BODY_BYTES};
+pub use listener::{bind_listener, ListenError};
 pub use policy::NetworkPolicy;
 pub use proxy::{ProxyConfig, ProxyParseError, ProxyScheme};
 pub use tunnel::ProxyFailure;
@@ -36,3 +38,7 @@ mod policy_tests;
 #[cfg(test)]
 #[path = "../tests/unit/body_tests.rs"]
 mod body_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/listener_tests.rs"]
+mod listener_tests;

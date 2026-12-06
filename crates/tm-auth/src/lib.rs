@@ -9,6 +9,7 @@ pub mod cookies;
 pub mod device_flow;
 pub mod encryption;
 pub mod session;
+pub mod web_auth;
 
 pub use client::{
     AuthClientError, AuthEndpoints, DeviceCodePrompt, IssuedTokens, LoginValidation,
@@ -31,3 +32,7 @@ pub use encryption::{
     SessionKeyError, SessionKeySource, ALLOW_PLAINTEXT_ENV, AUTO_KEY_FILE_NAME, KEY_FILE_ENV,
 };
 pub use session::{AuthSession, AuthSessionError};
+pub use web_auth::{
+    hash_password, hash_password_with_iterations, PasswordHash, SessionStore, WebAuthError,
+    WEB_PBKDF2_DEFAULT_ITERATIONS, WEB_PBKDF2_MAX_ITERATIONS, WEB_PBKDF2_MIN_ITERATIONS,
+};

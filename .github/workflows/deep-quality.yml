@@ -42,10 +42,12 @@ jobs:
           --branch
           --package tm-auth
           --package tm-domain
+          --package tm-fs
           --package tm-net
           --package tm-pubsub
           --package tm-runtime
           --package tm-twitch
+          --package tm-web
           --all-features
           --locked
           --json
@@ -116,7 +118,7 @@ jobs:
         run: |
           # The cache may hold older copies of the tracked seeds; the checkout wins.
           git checkout -- fuzz/corpus
-          targets=(transport_parsers structured_input)
+          targets=(transport_parsers structured_input web_request)
           pids=()
           for target in "${targets[@]}"; do
             (

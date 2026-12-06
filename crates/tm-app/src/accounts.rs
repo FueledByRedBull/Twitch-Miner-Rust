@@ -311,6 +311,7 @@ pub(crate) fn merge_aggregate_status(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
     let started_at_unix = unix_now()?;
     let account_ids = root.config.accounts.clone();
@@ -320,6 +321,7 @@ pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
     let anonymize_root = root.config.privacy.anonymize_logs;
     let root_paths = root.active_paths.clone();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (web_events_tx, _) = tokio::sync::broadcast::channel::<tm_web::WebEvent>(64);
 
     let state_map: Arc<Mutex<BTreeMap<String, AccountSupervisorSnapshot>>> = Arc::new(Mutex::new(
         account_ids
@@ -328,12 +330,59 @@ pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
             .collect(),
     ));
 
+    let compute_aggregate = {
+        let state_map = Arc::clone(&state_map);
+        let account_ids = account_ids.clone();
+        let root_paths = root_paths.clone();
+        Arc::new(move || -> RuntimeStatus {
+            let now = unix_now_infallible();
+            let snapshots: Vec<(String, AccountSupervisorSnapshot)> = {
+                let guard = lock(&state_map);
+                account_ids
+                    .iter()
+                    .map(|id| {
+                        let snap = guard.get(id).cloned().unwrap_or_default();
+                        (id.clone(), snap)
+                    })
+                    .collect()
+            };
+            let children: Vec<Option<RuntimeStatus>> = snapshots
+                .iter()
+                .map(|(id, _)| {
+                    read_status(&root_paths.account(id).work_dir.join(STATUS_FILE_NAME)).ok()
+                })
+                .collect();
+            let inputs: Vec<(&str, &AccountSupervisorSnapshot, Option<&RuntimeStatus>)> = snapshots
+                .iter()
+                .zip(children.iter())
+                .map(|((id, snap), child)| (id.as_str(), snap, child.as_ref()))
+                .collect();
+            merge_aggregate_status(started_at_unix, now, &inputs)
+        })
+    };
+
+    let web_task = if root.config.web_ui.enabled {
+        let status_fn = Arc::clone(&compute_aggregate);
+        let backend: Arc<dyn tm_web::WebBackend> = Arc::new(crate::web::AppWebBackend::new(
+            Arc::new(move || {
+                serde_json::to_value(status_fn()).unwrap_or_else(|_| serde_json::json!({}))
+            }),
+            web_events_tx.clone(),
+            None,
+            None,
+        ));
+        crate::web::spawn_web_ui_task(&root.config.web_ui, backend, None, stop_rx.clone())?
+    } else {
+        None
+    };
+
     let mut handles = Vec::with_capacity(account_ids.len());
     for id in &account_ids {
         let account_id = id.clone();
         let account_paths = root_paths.account(&account_id);
         let state_map = Arc::clone(&state_map);
         let stop_rx = stop_rx.clone();
+        let web_events = root.config.web_ui.enabled.then(|| web_events_tx.clone());
         let span_id = if anonymize_root {
             anonymized_key("account", &account_id)
         } else {
@@ -342,7 +391,7 @@ pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
         let span = tracing::info_span!("account", id = %span_id);
         let handle = tokio::spawn(
             async move {
-                supervise_account(account_id, account_paths, state_map, stop_rx).await;
+                supervise_account(account_id, account_paths, state_map, stop_rx, web_events).await;
             }
             .instrument(span),
         );
@@ -350,29 +399,7 @@ pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
     }
 
     let publish_aggregate = || {
-        let now = unix_now_infallible();
-        let snapshots: Vec<(String, AccountSupervisorSnapshot)> = {
-            let guard = lock(&state_map);
-            account_ids
-                .iter()
-                .map(|id| {
-                    let snap = guard.get(id).cloned().unwrap_or_default();
-                    (id.clone(), snap)
-                })
-                .collect()
-        };
-        let children: Vec<Option<RuntimeStatus>> = snapshots
-            .iter()
-            .map(|(id, _)| {
-                read_status(&root_paths.account(id).work_dir.join(STATUS_FILE_NAME)).ok()
-            })
-            .collect();
-        let inputs: Vec<(&str, &AccountSupervisorSnapshot, Option<&RuntimeStatus>)> = snapshots
-            .iter()
-            .zip(children.iter())
-            .map(|((id, snap), child)| (id.as_str(), snap, child.as_ref()))
-            .collect();
-        let aggregate = merge_aggregate_status(started_at_unix, now, &inputs);
+        let aggregate = compute_aggregate();
         if let Err(error) =
             atomic_json_write(&root_paths.work_dir.join(STATUS_FILE_NAME), &aggregate)
         {
@@ -400,6 +427,9 @@ pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
         "shutdown requested; stopping all supervised accounts"
     );
     let _ = stop_tx.send(true);
+    if let Some(task) = web_task {
+        crate::shutdown::await_shutdown_task(crate::web::TASK_NAME, task).await;
+    }
     for handle in handles {
         let _ = handle.await;
     }
@@ -412,6 +442,7 @@ async fn supervise_account(
     account_paths: AppPaths,
     state_map: Arc<Mutex<BTreeMap<String, AccountSupervisorSnapshot>>>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    web_events: Option<tokio::sync::broadcast::Sender<tm_web::WebEvent>>,
 ) {
     let mut consecutive_failures: u32 = 0;
     loop {
@@ -424,8 +455,14 @@ async fn supervise_account(
         }
 
         let started = StdInstant::now();
-        let outcome =
-            run_account_once(&account_id, &account_paths, &state_map, stop_rx.clone()).await;
+        let outcome = run_account_once(
+            &account_id,
+            &account_paths,
+            &state_map,
+            stop_rx.clone(),
+            web_events.clone(),
+        )
+        .await;
 
         if *stop_rx.borrow() {
             update_snapshot(&state_map, &account_id, |snap| {
@@ -479,6 +516,7 @@ async fn run_account_once(
     account_paths: &AppPaths,
     state_map: &Arc<Mutex<BTreeMap<String, AccountSupervisorSnapshot>>>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    web_events: Option<tokio::sync::broadcast::Sender<tm_web::WebEvent>>,
 ) -> Result<()> {
     std::fs::create_dir_all(&account_paths.work_dir)?;
     let config = load_or_create_config(&account_paths.config_path)?;
@@ -494,7 +532,7 @@ async fn run_account_once(
         config,
         active_paths: account_paths.clone(),
     };
-    let prepared = prepare_miner_for_account(
+    let mut prepared = prepare_miner_for_account(
         loaded,
         session_key.as_ref(),
         key_source,
@@ -502,6 +540,9 @@ async fn run_account_once(
         Some(account_id),
     )
     .await?;
+    if let Some(tx) = web_events {
+        prepared.observability = prepared.observability.with_web_events(tx);
+    }
     update_snapshot(state_map, account_id, |snap| {
         snap.state = String::from("ready");
         snap.restarting_since_unix = None;
@@ -511,7 +552,7 @@ async fn run_account_once(
         stopped(&mut stop_rx).await;
         Ok(())
     };
-    run_prepared_miner_with_shutdown(prepared, account_paths.clone(), shutdown).await
+    run_prepared_miner_with_shutdown(prepared, account_paths.clone(), shutdown, false).await
 }
 
 fn update_snapshot(

@@ -15,6 +15,8 @@ tm-auth = { path = "../crates/tm-auth", version = "0.3.11" }
 tm-config = { path = "../crates/tm-config", version = "0.3.11" }
 tm-pubsub = { path = "../crates/tm-pubsub", version = "0.3.11" }
 tm-twitch = { path = "../crates/tm-twitch", version = "0.3.11" }
+tm-web = { path = "../crates/tm-web", version = "0.3.11" }
+tokio = { version = "1.48.0", features = ["rt"] }
 
 [[bin]]
 name = "transport_parsers"
@@ -26,6 +28,13 @@ bench = false
 [[bin]]
 name = "structured_input"
 path = "fuzz_targets/structured_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web_request"
+path = "fuzz_targets/web_request.rs"
 test = false
 doc = false
 bench = false

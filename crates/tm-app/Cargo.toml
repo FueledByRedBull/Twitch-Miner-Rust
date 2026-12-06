@@ -26,6 +26,7 @@ tm-observability = { path = "../tm-observability", version = "0.3.11" }
 tm-pubsub = { path = "../tm-pubsub", version = "0.3.11" }
 tm-runtime = { path = "../tm-runtime", version = "0.3.11" }
 tm-twitch = { path = "../tm-twitch", version = "0.3.11" }
+tm-web = { path = "../tm-web", version = "0.3.11" }
 
 [dev-dependencies]
 tempfile = "3.23.0"

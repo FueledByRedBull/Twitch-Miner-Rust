@@ -76,6 +76,7 @@ mod streak_recovery;
 mod tasks;
 mod utilities;
 mod watching;
+mod web;
 
 use bootstrap::{
     build_http_client, has_override, import_session_token_with_auto_key, load_config_with_fallback,
@@ -162,8 +163,11 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["health", "status", "check_config", "support_bundle", "canary", "import_token", "earnings", "decrypt_session"])]
     auth_status: bool,
     /// Rewrite the encrypted session file and its backup as plaintext for a rollback; needs the session key file
-    #[arg(long, conflicts_with_all = ["health", "status", "check_config", "support_bundle", "canary", "import_token", "earnings", "auth_status"])]
+    #[arg(long, conflicts_with_all = ["health", "status", "check_config", "support_bundle", "canary", "import_token", "earnings", "auth_status", "hash_web_password"])]
     decrypt_session: bool,
+    /// Read a Web UI password from standard input and print its PBKDF2-SHA256 hash for config.json
+    #[arg(long, conflicts_with_all = ["health", "status", "check_config", "support_bundle", "canary", "import_token", "earnings", "auth_status", "decrypt_session", "account"])]
+    hash_web_password: bool,
 }
 
 fn main() -> Result<()> {
@@ -253,6 +257,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
 }
 
 async fn run_immediate_command(cli: &Cli, paths: &AppPaths) -> Option<Result<()>> {
+    if cli.hash_web_password {
+        return Some(hash_web_password_from_stdin());
+    }
     if cli.health {
         return Some(status::check_health(&paths.work_dir));
     }
@@ -281,6 +288,17 @@ async fn run_immediate_command(cli: &Cli, paths: &AppPaths) -> Option<Result<()>
         println!("support bundle written to {}", destination.display());
         Ok(())
     })
+}
+
+fn hash_web_password_from_stdin() -> Result<()> {
+    let mut password = String::new();
+    std::io::stdin()
+        .read_line(&mut password)
+        .context("read Web UI password from standard input")?;
+    let trimmed = password.trim_end_matches(['\r', '\n']);
+    let encoded = tm_auth::hash_password(trimmed.as_bytes())?;
+    println!("{encoded}");
+    Ok(())
 }
 
 fn check_config(paths: &AppPaths, json: bool) -> Result<()> {
@@ -436,9 +454,9 @@ fn load_active_config(
 }
 
 pub(crate) struct PreparedMiner {
-    config: ConfigFile,
-    active_paths: AppPaths,
-    observability: observability::AppObservability,
+    pub(crate) config: ConfigFile,
+    pub(crate) active_paths: AppPaths,
+    pub(crate) observability: observability::AppObservability,
     session_id: String,
     auth_token: String,
     user_id: Option<String>,
@@ -603,13 +621,16 @@ pub(crate) async fn prepare_miner_for_account(
 }
 
 async fn run_prepared_miner(prepared: PreparedMiner, requested_paths: AppPaths) -> Result<()> {
-    run_prepared_miner_with_shutdown(prepared, requested_paths, wait_for_shutdown_signal()).await
+    run_prepared_miner_with_shutdown(prepared, requested_paths, wait_for_shutdown_signal(), true)
+        .await
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn run_prepared_miner_with_shutdown<F>(
     prepared: PreparedMiner,
     requested_paths: AppPaths,
     shutdown_signal: F,
+    start_web_ui: bool,
 ) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
@@ -638,11 +659,25 @@ where
         health.earnings(),
     );
     observability.track_task(ledger_task);
-    let observability = observability.with_ledger(ledger);
-    let tasks = spawn_background_tasks(&BackgroundTaskParams {
+    let web_enabled = start_web_ui && config.web_ui.enabled;
+    let web_events_tx = web_enabled.then(|| {
+        let (tx, _) = tokio::sync::broadcast::channel::<tm_web::WebEvent>(64);
+        tx
+    });
+    let reload_wake = web_enabled.then(|| Arc::new(tokio::sync::Notify::new()));
+    let drops_wake = web_enabled.then(|| Arc::new(tokio::sync::Notify::new()));
+    let observability = {
+        let with_ledger = observability.with_ledger(ledger);
+        if let Some(tx) = &web_events_tx {
+            with_ledger.with_web_events(tx.clone())
+        } else {
+            with_ledger
+        }
+    };
+    let mut tasks = spawn_background_tasks(&BackgroundTaskParams {
         config: &config,
         config_path: &active_paths.config_path,
-        stop_rx,
+        stop_rx: stop_rx.clone(),
         runtime: &runtime,
         twitch: &twitch,
         auth_token: &auth_token,
@@ -653,9 +688,31 @@ where
         health: &health,
         streak_cache: &streak_cache,
         work_dir: &active_paths.work_dir,
+        reload_wake: reload_wake.clone(),
+        drops_wake: drops_wake.clone(),
     })?;
-    let status =
-        status::StatusReporter::ready(&active_paths.work_dir, health, runtime.metrics_handle())?;
+    let status = status::StatusReporter::ready(
+        &active_paths.work_dir,
+        health.clone(),
+        runtime.metrics_handle(),
+    )?;
+    if let Some(events_tx) = web_events_tx {
+        let status_reader = status.clone();
+        let drops_active = tasks.drop.is_some();
+        let backend: Arc<dyn tm_web::WebBackend> = Arc::new(web::AppWebBackend::new(
+            Arc::new(move || {
+                status_reader
+                    .build_status(status::unix_now_infallible())
+                    .ok()
+                    .and_then(|snapshot| serde_json::to_value(snapshot).ok())
+                    .unwrap_or_else(|| serde_json::json!({}))
+            }),
+            events_tx,
+            reload_wake,
+            if drops_active { drops_wake } else { None },
+        ));
+        tasks.web_ui = web::spawn_web_ui_task(&config.web_ui, backend, Some(health), stop_rx)?;
+    }
     let summary = runtime.runtime_summary().await?;
 
     log_startup(
