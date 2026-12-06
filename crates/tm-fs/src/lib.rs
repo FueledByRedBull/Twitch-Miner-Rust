@@ -205,6 +205,8 @@ fn unique_temp_path(path: &Path) -> PathBuf {
 }
 
 fn publish_temporary(temporary: &Path, path: &Path, durability: Durability) -> io::Result<()> {
+    #[cfg(not(windows))]
+    let _ = durability;
     match fs::rename(temporary, path) {
         Ok(()) => Ok(()),
         #[cfg(windows)]
