@@ -1,6 +1,40 @@
 # Changelog
 
-## 0.3.11 - Unreleased
+## 0.4.0 - Unreleased
+
+- Saved session files are now encrypted with AES-256-GCM by default. If
+  `TCPM_COOKIE_KEY_FILE` is not set, the miner creates a private `session.key`
+  in the data directory after the session validates and encrypts the session
+  and its backup on save. Set `TCPM_ALLOW_PLAINTEXT_SESSION=1` to keep files in
+  plaintext. For stronger separation, supply an external key via
+  `TCPM_COOKIE_KEY_FILE`.
+- Drops scheduling now accounts for campaign expiry slack (with coarse urgency
+  tiers so equal-deadline channels do not ping-pong), honors a new live-reloaded
+  `drop_preferences` section for priority/excluded campaigns, rewards, and
+  games, and benches stalled `(channel, campaign)` pairs for 30 minutes
+  (doubling up to 4 hours after 20 minutes without progress) with escalation-only
+  notifications.
+- New opt-in `track_rewards` setting tracks global Twitch badge and quest
+  campaigns (read-only), prints a summary in `--status`, and sends
+  `REWARD_PROGRESS` and `BADGE_EARNED` events.
+- New opt-in `integrity_helper` setting runs a user-supplied absolute-path
+  executable (direct argv, no shell) when Twitch rejects a request for a missing
+  or expired `Client-Integrity` token, respecting strict timeouts, rate limits,
+  and output limits.
+- New opt-in multi-account supervision (`accounts` list in the root
+  `config.json`) runs up to 8 accounts under isolated `accounts/<id>/`
+  directories with per-account proxies, keys, restart backoff, an aggregate
+  `runtime-status.json`, and `--account <ID>` targeting for operator commands.
+- New opt-in authenticated local Web UI (`web_ui`, off by default, bound to
+  `127.0.0.1:8787`) backed by PBKDF2-HMAC-SHA256 (`--hash-web-password`),
+  HMAC-keyed `HttpOnly` sessions, Host/Origin/CSRF checks, live SSE status and
+  notification streams, and safe reload/drop-claim actions.
+- Private atomic file writes are centralized in a new zero-dependency `tm-fs`
+  crate (`runtime-status.json` now uses `0600` permissions on Unix like other
+  state files).
+- Dependency updates: `clap` 4.6.10, `jiff` 1.0.3, and CI `taiki-e/install-action` v2.90.11.
+
+## 0.3.11 - 2026-12-06
 
 - HTTP requests ask for compressed responses, so the miner downloads less.
 - The Drops inventory is normally read every two minutes. Before, channels that

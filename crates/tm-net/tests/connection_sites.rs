@@ -14,6 +14,7 @@ const FORBIDDEN: &[&str] = &[
     "reqwest::Client::builder",
     "Client::builder()",
     "TcpStream::connect",
+    "TcpListener::bind",
     "connect_async",
     "lookup_host",
 ];
@@ -153,7 +154,8 @@ fn production_sources() -> Vec<(String, String, String)> {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        if name == "tm-net" || !crate_dir.join("src").is_dir() {
+        if name == "tm-net" || name == "tm-testkit" || !crate_dir.join("src").is_dir() {
+            // `tm-net` owns all sockets; `tm-testkit` is a dev-only loopback server crate.
             continue;
         }
         let mut files = Vec::new();

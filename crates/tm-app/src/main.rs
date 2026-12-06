@@ -40,12 +40,13 @@ use std::time::{Duration, Instant as StdInstant};
 
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
-use tm_auth::SessionKey;
+use tm_auth::{KeyAccess, SessionKey, SessionKeySource};
 use tm_config::{resolve_app_paths_from_env, AppPaths, ConfigFile};
 use tm_net::NetworkPolicy;
 use tm_observability::{init_tracing, Event as DiscordEvent, TracingInitOptions};
 use tm_twitch::{TwitchClient, TwitchEndpoints};
 
+mod accounts;
 mod alarms;
 mod auth_commands;
 mod bootstrap;
@@ -58,12 +59,14 @@ mod drops;
 mod earnings;
 mod eventsub;
 mod identity_cache;
+mod integrity_helper;
 mod ledger;
 mod minute_watcher;
 mod observability;
 mod prediction_journal;
 mod pubsub;
 mod reload;
+mod rewards;
 mod runtime_effects;
 mod session_watch;
 mod shutdown;
@@ -73,19 +76,22 @@ mod streak_recovery;
 mod tasks;
 mod utilities;
 mod watching;
+mod web;
 
 use bootstrap::{
-    build_http_client, has_override, import_session_token, load_config_with_fallback,
-    load_or_login_session, load_session_key, log_timezone_validation, prepare_work_dir,
-    preview_config_with_fallback, validate_app_config, validate_timezone_override, LoadedConfig,
-    DEFAULT_USER_AGENT,
+    build_http_client, has_override, import_session_token_with_auto_key, load_config_with_fallback,
+    load_or_login_session, load_session_key_for, log_timezone_validation, prepare_work_dir,
+    preview_config_with_fallback, validate_account_config, validate_app_config,
+    validate_timezone_override, LoadedConfig, DEFAULT_USER_AGENT,
 };
 use drops::claim_startup_drops_if_enabled;
 use identity_cache::IdentityCache;
 use observability::{
     build_observability, device_login_delivery_warning, log_session_summary, log_startup,
 };
-use shutdown::{shutdown_background_tasks, wait_for_shutdown_or_task_failure};
+use shutdown::{
+    shutdown_background_tasks, wait_for_shutdown_or_task_failure, wait_for_shutdown_signal,
+};
 use startup::{
     bootstrap_runtime_state_with_identity_cache, build_canary_logger_settings,
     build_logger_settings,
@@ -109,7 +115,8 @@ const SHUTDOWN_TASK_GRACE_PERIOD: Duration = Duration::from_secs(5);
 #[allow(clippy::struct_excessive_bools)]
 #[command(
     version = build_info::VERSION,
-    group(clap::ArgGroup::new("json_target").args(["check_config", "earnings", "auth_status"]))
+    group(clap::ArgGroup::new("json_target").args(["check_config", "earnings", "auth_status"])),
+    group(clap::ArgGroup::new("account_target").args(["status", "health", "auth_status", "decrypt_session", "import_token", "earnings"]))
 )]
 /// Unofficial Twitch channel-points miner.
 struct Cli {
@@ -119,6 +126,9 @@ struct Cli {
     /// Directory holding the configuration, session cookies, logs, and runtime state
     #[arg(long = "data-dir")]
     data_dir: Option<PathBuf>,
+    /// Target one account under `accounts/<ID>/` (for --status, --health, --auth-status, --decrypt-session, --import-token, --earnings)
+    #[arg(long, value_name = "ID", requires = "account_target")]
+    account: Option<String>,
     /// Exit successfully only while the running miner's tasks are healthy
     #[arg(long, conflicts_with_all = ["status", "check_config", "support_bundle", "canary"])]
     health: bool,
@@ -153,8 +163,11 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["health", "status", "check_config", "support_bundle", "canary", "import_token", "earnings", "decrypt_session"])]
     auth_status: bool,
     /// Rewrite the encrypted session file and its backup as plaintext for a rollback; needs the session key file
-    #[arg(long, conflicts_with_all = ["health", "status", "check_config", "support_bundle", "canary", "import_token", "earnings", "auth_status"])]
+    #[arg(long, conflicts_with_all = ["health", "status", "check_config", "support_bundle", "canary", "import_token", "earnings", "auth_status", "hash_web_password"])]
     decrypt_session: bool,
+    /// Read a Web UI password from standard input and print its PBKDF2-SHA256 hash for config.json
+    #[arg(long, conflicts_with_all = ["health", "status", "check_config", "support_bundle", "canary", "import_token", "earnings", "auth_status", "decrypt_session", "account"])]
+    hash_web_password: bool,
 }
 
 fn main() -> Result<()> {
@@ -171,13 +184,39 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
 
 async fn run_cli(cli: Cli) -> Result<()> {
     let has_override = has_override(&cli);
-    let requested_paths = resolve_app_paths_from_env(cli.config.clone(), cli.data_dir.clone())?;
+    let mut requested_paths = resolve_app_paths_from_env(cli.config.clone(), cli.data_dir.clone())?;
+    if let Some(account_id) = cli.account.as_deref() {
+        if !tm_config::is_valid_account_id(account_id) {
+            return Err(anyhow!(
+                "--account must be 1-25 lowercase ASCII letters, digits, or underscores"
+            ));
+        }
+        requested_paths = requested_paths.account(account_id);
+    }
     if let Some(result) = run_immediate_command(&cli, &requested_paths).await {
         return result;
     }
     let loaded_config = load_active_config(&cli, &requested_paths, has_override)?;
+    if !loaded_config.config.accounts.is_empty() {
+        if cli.canary {
+            return Err(anyhow!(
+                "--canary cannot run against a multi-account root config; pass --data-dir pointing at accounts/<id>"
+            ));
+        }
+        if cli.import_token {
+            return Err(anyhow!(
+                "--import-token on a multi-account root config requires --account <ID>"
+            ));
+        }
+        return accounts::run_accounts(loaded_config).await;
+    }
     let network = loaded_config.config.proxy.network_policy()?;
-    let session_key = load_session_key(|message| tracing::warn!(operation = "auth", "{message}"))?;
+    let (session_key, key_source) = load_session_key_for(
+        &loaded_config.active_paths.work_dir,
+        &loaded_config.config.username,
+        KeyAccess::ReadOnly,
+        |message| tracing::warn!(operation = "auth", "{message}"),
+    )?;
     if cli.canary {
         let http_client = build_http_client(&network)?;
         return canary::run_read_only_canary(
@@ -194,23 +233,33 @@ async fn run_cli(cli: Cli) -> Result<()> {
         std::io::stdin()
             .read_line(&mut token)
             .context("read token from standard input")?;
-        return import_session_token(
+        return import_session_token_with_auto_key(
             &loaded_config.config,
             &loaded_config.active_paths.work_dir,
             &tm_auth::TwitchAuthClient::with_client(build_http_client(&network)?),
             &token,
-            session_key.as_ref(),
+            |message| tracing::warn!(operation = "auth", "{message}"),
         )
         .await;
     }
     run_prepared_miner(
-        prepare_miner(loaded_config, session_key.as_ref(), &network).await?,
+        prepare_miner_for_account(
+            loaded_config,
+            session_key.as_ref(),
+            key_source,
+            &network,
+            None,
+        )
+        .await?,
         requested_paths,
     )
     .await
 }
 
 async fn run_immediate_command(cli: &Cli, paths: &AppPaths) -> Option<Result<()>> {
+    if cli.hash_web_password {
+        return Some(hash_web_password_from_stdin());
+    }
     if cli.health {
         return Some(status::check_health(&paths.work_dir));
     }
@@ -232,7 +281,7 @@ async fn run_immediate_command(cli: &Cli, paths: &AppPaths) -> Option<Result<()>
         return Some(auth_commands::decrypt_session(paths));
     }
     if cli.check_config {
-        return Some(check_config(&paths.config_path, cli.json));
+        return Some(check_config(paths, cli.json));
     }
     cli.support_bundle.as_deref().map(|destination| {
         status::write_support_bundle(&paths.work_dir, destination)?;
@@ -241,38 +290,129 @@ async fn run_immediate_command(cli: &Cli, paths: &AppPaths) -> Option<Result<()>
     })
 }
 
-fn check_config(path: &std::path::Path, json: bool) -> Result<()> {
-    let result = tm_config::preview_config(path).and_then(|preview| {
-        validate_app_config(&preview.config)?;
-        Ok(preview)
-    });
-    let preview = match result {
-        Ok(preview) => preview,
+fn hash_web_password_from_stdin() -> Result<()> {
+    let mut password = String::new();
+    std::io::stdin()
+        .read_line(&mut password)
+        .context("read Web UI password from standard input")?;
+    let trimmed = password.trim_end_matches(['\r', '\n']);
+    let encoded = tm_auth::hash_password(trimmed.as_bytes())?;
+    println!("{encoded}");
+    Ok(())
+}
+
+fn check_config(paths: &AppPaths, json: bool) -> Result<()> {
+    let report = build_check_config_report(paths);
+    match report {
+        Ok(value) => {
+            let valid = value["valid"].as_bool().unwrap_or(false);
+            if json {
+                println!("{value}");
+            } else {
+                let schema_version = value["schema_version"].as_u64().unwrap_or(1);
+                let migration_required = value["migration_required"].as_bool().unwrap_or(false);
+                if valid {
+                    println!(
+                        "config valid; schema_version={schema_version}; migration_required={migration_required}"
+                    );
+                } else {
+                    println!("config invalid; see account errors below");
+                }
+                if let Some(warnings) = value.get("warnings").and_then(serde_json::Value::as_array)
+                {
+                    for warning in warnings {
+                        if let Some(text) = warning.as_str() {
+                            eprintln!("warning: {text}");
+                        }
+                    }
+                }
+                if let Some(accounts) = value.get("accounts").and_then(serde_json::Value::as_array)
+                {
+                    for entry in accounts {
+                        let id = entry["id"].as_str().unwrap_or("?");
+                        if entry["valid"].as_bool().unwrap_or(false) {
+                            println!(
+                                "account {id}: valid; migration_required={}",
+                                entry["migration_required"].as_bool().unwrap_or(false)
+                            );
+                        } else {
+                            let err = entry["error"].as_str().unwrap_or("invalid");
+                            eprintln!("account {id}: invalid ({err})");
+                        }
+                    }
+                }
+            }
+            if valid {
+                Ok(())
+            } else {
+                Err(anyhow!("one or more account configurations are invalid"))
+            }
+        }
         Err(error) if json => {
             println!(
                 "{}",
                 serde_json::json!({"valid": false, "error": error.to_string()})
             );
-            return Err(error.into());
+            Err(error)
         }
-        Err(error) => return Err(error.into()),
-    };
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "valid": true,
-                "schema_version": preview.config.config_schema_version,
-                "migration_required": preview.migration_required
-            })
-        );
-    } else {
-        println!(
-            "config valid; schema_version={}; migration_required={}",
-            preview.config.config_schema_version, preview.migration_required
-        );
+        Err(error) => Err(error),
     }
-    Ok(())
+}
+
+pub(crate) fn build_check_config_report(paths: &AppPaths) -> Result<serde_json::Value> {
+    let preview = tm_config::preview_config(&paths.config_path)?;
+    validate_app_config(&preview.config)?;
+    if preview.config.accounts.is_empty() {
+        return Ok(serde_json::json!({
+            "valid": true,
+            "schema_version": preview.config.config_schema_version,
+            "migration_required": preview.migration_required
+        }));
+    }
+
+    let mut all_valid = true;
+    let mut any_migration = preview.migration_required;
+    let mut account_reports = Vec::with_capacity(preview.config.accounts.len());
+    for id in &preview.config.accounts {
+        let account_paths = paths.account(id);
+        match tm_config::preview_config(&account_paths.config_path).and_then(|acc| {
+            validate_account_config(&acc.config)?;
+            Ok(acc)
+        }) {
+            Ok(acc) => {
+                any_migration |= acc.migration_required;
+                account_reports.push(serde_json::json!({
+                    "id": id,
+                    "valid": true,
+                    "migration_required": acc.migration_required
+                }));
+            }
+            Err(error) => {
+                all_valid = false;
+                account_reports.push(serde_json::json!({
+                    "id": id,
+                    "valid": false,
+                    "migration_required": false,
+                    "error": error.to_string()
+                }));
+            }
+        }
+    }
+
+    let ignored = accounts::ignored_root_mining_keys(&preview.config);
+    let mut report = serde_json::json!({
+        "valid": all_valid,
+        "schema_version": preview.config.config_schema_version,
+        "migration_required": any_migration,
+        "accounts": account_reports
+    });
+    if !ignored.is_empty() {
+        report["warnings"] = serde_json::json!([format!(
+            "root config keys ignored in multi-account mode: {}",
+            ignored.join(", ")
+        )]);
+    }
+    Ok(report)
 }
 
 fn load_active_config(
@@ -313,10 +453,10 @@ fn load_active_config(
     })
 }
 
-struct PreparedMiner {
-    config: ConfigFile,
-    active_paths: AppPaths,
-    observability: observability::AppObservability,
+pub(crate) struct PreparedMiner {
+    pub(crate) config: ConfigFile,
+    pub(crate) active_paths: AppPaths,
+    pub(crate) observability: observability::AppObservability,
     session_id: String,
     auth_token: String,
     user_id: Option<String>,
@@ -327,16 +467,25 @@ struct PreparedMiner {
 }
 
 #[allow(clippy::too_many_lines)] // Keep the ordered startup and state-loading steps together.
-async fn prepare_miner(
+pub(crate) async fn prepare_miner_for_account(
     loaded_config: LoadedConfig,
     session_key: Option<&SessionKey>,
+    key_source: SessionKeySource,
     network: &NetworkPolicy,
+    account_id: Option<&str>,
 ) -> Result<PreparedMiner> {
     let LoadedConfig {
         config,
         active_paths,
     } = loaded_config;
-    let observability = build_observability(&config, network)?;
+    let observability = {
+        let base = build_observability(&config, network)?;
+        if let Some(id) = account_id {
+            base.with_account_label(id)
+        } else {
+            base
+        }
+    };
     if let Some(warning) = device_login_delivery_warning(&config, &observability) {
         tracing::warn!(operation = "auth", "{warning}");
     }
@@ -373,6 +522,17 @@ async fn prepare_miner(
         &observability,
     )
     .await?;
+    if key_source == SessionKeySource::None {
+        let (auto_key, _) = load_session_key_for(
+            &active_paths.work_dir,
+            &config.username,
+            KeyAccess::CreateIfMissing,
+            |message| tracing::warn!(operation = "auth", "{message}"),
+        )?;
+        if let Some(auto_key) = auto_key.as_ref() {
+            session.save_to_dir(&active_paths.work_dir, Some(auto_key))?;
+        }
+    }
     let auth_token = session
         .auth_token()
         .ok_or_else(|| anyhow!("missing auth token after login"))?
@@ -461,6 +621,20 @@ async fn prepare_miner(
 }
 
 async fn run_prepared_miner(prepared: PreparedMiner, requested_paths: AppPaths) -> Result<()> {
+    run_prepared_miner_with_shutdown(prepared, requested_paths, wait_for_shutdown_signal(), true)
+        .await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn run_prepared_miner_with_shutdown<F>(
+    prepared: PreparedMiner,
+    requested_paths: AppPaths,
+    shutdown_signal: F,
+    start_web_ui: bool,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
     let PreparedMiner {
         config,
         active_paths,
@@ -485,11 +659,25 @@ async fn run_prepared_miner(prepared: PreparedMiner, requested_paths: AppPaths) 
         health.earnings(),
     );
     observability.track_task(ledger_task);
-    let observability = observability.with_ledger(ledger);
-    let tasks = spawn_background_tasks(&BackgroundTaskParams {
+    let web_enabled = start_web_ui && config.web_ui.enabled;
+    let web_events_tx = web_enabled.then(|| {
+        let (tx, _) = tokio::sync::broadcast::channel::<tm_web::WebEvent>(64);
+        tx
+    });
+    let reload_wake = web_enabled.then(|| Arc::new(tokio::sync::Notify::new()));
+    let drops_wake = web_enabled.then(|| Arc::new(tokio::sync::Notify::new()));
+    let observability = {
+        let with_ledger = observability.with_ledger(ledger);
+        if let Some(tx) = &web_events_tx {
+            with_ledger.with_web_events(tx.clone())
+        } else {
+            with_ledger
+        }
+    };
+    let mut tasks = spawn_background_tasks(&BackgroundTaskParams {
         config: &config,
         config_path: &active_paths.config_path,
-        stop_rx,
+        stop_rx: stop_rx.clone(),
         runtime: &runtime,
         twitch: &twitch,
         auth_token: &auth_token,
@@ -500,9 +688,31 @@ async fn run_prepared_miner(prepared: PreparedMiner, requested_paths: AppPaths) 
         health: &health,
         streak_cache: &streak_cache,
         work_dir: &active_paths.work_dir,
+        reload_wake: reload_wake.clone(),
+        drops_wake: drops_wake.clone(),
     })?;
-    let status =
-        status::StatusReporter::ready(&active_paths.work_dir, health, runtime.metrics_handle())?;
+    let status = status::StatusReporter::ready(
+        &active_paths.work_dir,
+        health.clone(),
+        runtime.metrics_handle(),
+    )?;
+    if let Some(events_tx) = web_events_tx {
+        let status_reader = status.clone();
+        let drops_active = tasks.drop.is_some();
+        let backend: Arc<dyn tm_web::WebBackend> = Arc::new(web::AppWebBackend::new(
+            Arc::new(move || {
+                status_reader
+                    .build_status(status::unix_now_infallible())
+                    .ok()
+                    .and_then(|snapshot| serde_json::to_value(snapshot).ok())
+                    .unwrap_or_else(|| serde_json::json!({}))
+            }),
+            events_tx,
+            reload_wake,
+            if drops_active { drops_wake } else { None },
+        ));
+        tasks.web_ui = web::spawn_web_ui_task(&config.web_ui, backend, Some(health), stop_rx)?;
+    }
     let summary = runtime.runtime_summary().await?;
 
     log_startup(
@@ -514,7 +724,7 @@ async fn run_prepared_miner(prepared: PreparedMiner, requested_paths: AppPaths) 
     )
     .await;
 
-    let runtime_failure = wait_for_shutdown_or_task_failure(&tasks, &status)
+    let runtime_failure = wait_for_shutdown_or_task_failure(&tasks, &status, shutdown_signal)
         .await
         .err();
     if let Some(error) = runtime_failure.as_ref() {

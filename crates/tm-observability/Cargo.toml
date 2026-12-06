@@ -9,15 +9,16 @@ rust-version.workspace = true
 
 [dependencies]
 # The runtime image has no zoneinfo, so the IANA database is bundled.
-jiff = { version = "1.0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tm-domain = { path = "../tm-domain", version = "0.3.11" }
-tm-net = { path = "../tm-net", version = "0.3.11" }
+tm-domain = { path = "../tm-domain", version = "0.4.0" }
+tm-fs = { path = "../tm-fs", version = "0.4.0" }
+tm-net = { path = "../tm-net", version = "0.4.0" }
 
 [dev-dependencies]
 tempfile = "3.23.0"

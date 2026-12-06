@@ -15,7 +15,7 @@ use tm_pubsub::{
     EventSubTimeoutStage,
 };
 use tm_twitch::{TwitchClient, TwitchEndpoints};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use crate::observability::{AppObservability, AppObservabilitySettings};
@@ -50,28 +50,12 @@ fn test_observability() -> anyhow::Result<AppObservability> {
 }
 
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> anyhow::Result<()> {
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 1024];
-    loop {
-        let read = stream.read(&mut buffer).await?;
-        assert!(read > 0, "HTTP request ended before its body was complete");
-        request.extend_from_slice(&buffer[..read]);
-        let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&request[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("content-length: ")
-                    .or_else(|| line.strip_prefix("Content-Length: "))
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-            })
-            .unwrap_or_default();
-        if request.len() >= header_end + 4 + content_length {
-            return Ok(());
-        }
-    }
+    let req = tm_testkit::read_http_request_async(stream).await;
+    assert!(
+        !req.raw.is_empty(),
+        "HTTP request ended before its body was complete"
+    );
+    Ok(())
 }
 
 #[test]

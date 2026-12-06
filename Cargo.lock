@@ -165,9 +165,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "844c5c0b65be192cb68d570cca1b21a6444431d24e39c084dc0336177015337c"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -175,9 +175,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -336,7 +336,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -531,6 +531,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -551,6 +557,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -749,9 +756,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jiff"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5e77cbfb9fff4798e283c2d69dff39fc2c45e7da017e5ce95b654e46ea41236"
+checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -765,18 +772,18 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b46a105a9874634dd96231021526bf24ca04955a5998c59a9c7666e634b7b8"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9067a0b23e5be3147d56b2dcf652b18e6b1364caca93fb157653b6fbcab23a9"
+checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
 dependencies = [
  "jiff-core",
  "proc-macro2",
@@ -928,9 +935,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "portable-atomic"
@@ -1208,7 +1215,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1453,7 +1460,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1562,7 +1569,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tm-app"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1573,12 +1580,15 @@ dependencies = [
  "tm-auth",
  "tm-config",
  "tm-domain",
+ "tm-fs",
  "tm-irc",
  "tm-net",
  "tm-observability",
  "tm-pubsub",
  "tm-runtime",
+ "tm-testkit",
  "tm-twitch",
+ "tm-web",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1586,22 +1596,25 @@ dependencies = [
 
 [[package]]
 name = "tm-auth"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
+ "base64 0.23.1",
  "reqwest",
  "ring",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tm-fs",
  "tm-net",
+ "tm-testkit",
  "tm-twitch",
  "tokio",
 ]
 
 [[package]]
 name = "tm-config"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "dirs",
  "serde",
@@ -1609,12 +1622,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tm-domain",
+ "tm-fs",
  "tm-net",
 ]
 
 [[package]]
 name = "tm-domain"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -1623,8 +1637,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-fs"
+version = "0.4.0"
+
+[[package]]
 name = "tm-irc"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "tm-net",
@@ -1635,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "tm-net"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -1648,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "tm-observability"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "jiff",
  "reqwest",
@@ -1657,6 +1675,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tm-domain",
+ "tm-fs",
  "tm-net",
  "tracing",
  "tracing-subscriber",
@@ -1664,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "tm-pubsub"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -1681,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "tm-runtime"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1693,8 +1712,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-testkit"
+version = "0.4.0"
+dependencies = [
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "tm-twitch"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "reqwest",
@@ -1705,6 +1732,25 @@ dependencies = [
  "tm-domain",
  "tm-net",
  "tokio",
+]
+
+[[package]]
+name = "tm-web"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tm-auth",
+ "tm-net",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

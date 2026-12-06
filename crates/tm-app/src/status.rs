@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -13,57 +12,116 @@ use tm_twitch::{InventoryDrop, InventorySnapshot};
 use crate::build_info;
 
 pub(crate) const STATUS_FILE_NAME: &str = "runtime-status.json";
-const STATUS_SCHEMA_VERSION: u8 = 6;
+pub(crate) const STATUS_SCHEMA_VERSION: u8 = 6;
 const MAX_HEARTBEAT_AGE_SECONDS: u64 = 120;
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
-const MAX_COUNTER_VALUE: u64 = 1_000_000_000;
+pub(crate) const MAX_COUNTER_VALUE: u64 = 1_000_000_000;
 const MAX_WATCH_SLOTS: usize = 2;
 const MAX_WATCH_SLOT_AGE_SECONDS: u64 = 10 * 60;
+const MAX_ACCOUNT_RESTARTING_SECONDS: u64 = 15 * 60;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct TaskStatus {
-    name: String,
-    last_success_unix: u64,
-    last_activity_unix: u64,
-    consecutive_failures: u32,
-    stale_after_seconds: u64,
-    last_error_class: Option<String>,
+pub(crate) struct TaskStatus {
+    pub(crate) name: String,
+    pub(crate) last_success_unix: u64,
+    pub(crate) last_activity_unix: u64,
+    pub(crate) consecutive_failures: u32,
+    pub(crate) stale_after_seconds: u64,
+    pub(crate) last_error_class: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct AccountSummary {
+    pub(crate) id: String,
+    pub(crate) state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) heartbeat_at_unix: Option<u64>,
+    pub(crate) restarts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restarting_since_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_exit_class: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct RuntimeStatus {
-    schema_version: u8,
-    state: String,
-    started_at_unix: u64,
-    heartbeat_at_unix: u64,
-    version: String,
-    revision: String,
-    target: String,
-    tasks: Vec<TaskStatus>,
-    counters: StatusCounters,
-    watch_slots: Vec<WatchSlotStatus>,
-    runtime_metrics: RuntimeMetricsSnapshot,
-    eventsub: Option<tm_pubsub::EventSubSetupReport>,
-    pubsub: Option<tm_pubsub::PubSubSetupReport>,
+pub(crate) struct RuntimeStatus {
+    pub(crate) schema_version: u8,
+    pub(crate) state: String,
+    pub(crate) started_at_unix: u64,
+    pub(crate) heartbeat_at_unix: u64,
+    pub(crate) version: String,
+    pub(crate) revision: String,
+    pub(crate) target: String,
+    pub(crate) tasks: Vec<TaskStatus>,
+    pub(crate) counters: StatusCounters,
+    pub(crate) watch_slots: Vec<WatchSlotStatus>,
+    pub(crate) runtime_metrics: RuntimeMetricsSnapshot,
+    pub(crate) eventsub: Option<tm_pubsub::EventSubSetupReport>,
+    pub(crate) pubsub: Option<tm_pubsub::PubSubSetupReport>,
     #[serde(default)]
-    prediction_journal: Option<crate::prediction_journal::JournalCapacity>,
+    pub(crate) prediction_journal: Option<crate::prediction_journal::JournalCapacity>,
     /// Absent from files written by earlier releases, and ignored by their readers, so the schema version stays.
     #[serde(default)]
-    earnings: crate::earnings::EarningsStatus,
+    pub(crate) earnings: crate::earnings::EarningsStatus,
     /// Absent from files written by earlier releases, like `earnings`.
     #[serde(default)]
-    config_reload: crate::reload::ConfigReloadStatus,
+    pub(crate) config_reload: crate::reload::ConfigReloadStatus,
     /// Absent from files written by earlier releases, like `earnings`.
     #[serde(default)]
-    network: NetworkStatus,
+    pub(crate) network: NetworkStatus,
+    /// Benched `(channel, campaign)` Drop stall cooldowns (anonymized keys only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) drops_benched: Vec<DropBenchStatus>,
+    /// Status of the opt-in external Client-Integrity renewal helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) integrity_helper: Option<IntegrityHelperStatus>,
+    /// Read-only global Twitch badge/quest tracking summary (opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rewards: Option<RewardsStatus>,
+    /// Per-account supervisor summaries when running in opt-in multi-account mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) accounts: Vec<AccountSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct DropBenchStatus {
+    pub(crate) channel: String,
+    pub(crate) campaign: Option<String>,
+    pub(crate) until_unix: u64,
+    pub(crate) strikes: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct IntegrityHelperStatus {
+    pub(crate) configured: bool,
+    pub(crate) renewals: u64,
+    pub(crate) last_outcome: Option<String>,
+    pub(crate) last_run_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct RewardInProgressStatus {
+    pub(crate) campaign_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct RewardsStatus {
+    pub(crate) tracked: usize,
+    pub(crate) in_progress: Vec<RewardInProgressStatus>,
+    pub(crate) completed_today: u64,
+    pub(crate) badges_owned: usize,
 }
 
 /// Whether a proxy carries the connections, and its protocol. The address and
 /// credentials are never reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-struct NetworkStatus {
-    proxy_in_use: bool,
-    proxy_scheme: Option<String>,
+pub(crate) struct NetworkStatus {
+    pub(crate) proxy_in_use: bool,
+    pub(crate) proxy_scheme: Option<String>,
 }
 
 impl From<&NetworkPolicy> for NetworkStatus {
@@ -80,37 +138,42 @@ impl RuntimeStatus {
     fn for_support_bundle(mut self) -> Self {
         self.earnings = self.earnings.without_points();
         self.config_reload = self.config_reload.without_channels();
+        if let Some(rewards) = self.rewards.as_mut() {
+            for entry in &mut rewards.in_progress {
+                entry.name = None;
+            }
+        }
         self
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-struct StatusCounters {
-    claims: u64,
-    bets: u64,
-    reconnects: u64,
-    successful_refreshes: u64,
-    last_error_class: Option<String>,
+pub(crate) struct StatusCounters {
+    pub(crate) claims: u64,
+    pub(crate) bets: u64,
+    pub(crate) reconnects: u64,
+    pub(crate) successful_refreshes: u64,
+    pub(crate) last_error_class: Option<String>,
     #[serde(default)]
-    drop_progress: Vec<DropProgressSnapshot>,
+    pub(crate) drop_progress: Vec<DropProgressSnapshot>,
     /// Successful playback ticks in this session that ran the full preflight.
     #[serde(default)]
-    playback_full_preflights: u64,
+    pub(crate) playback_full_preflights: u64,
     /// Successful playback ticks in this session that reused a cached playlist.
     #[serde(default)]
-    playback_cached_ticks: u64,
+    pub(crate) playback_cached_ticks: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct DropProgressSnapshot {
-    drop_key: String,
-    reward_name: String,
-    campaign_name: String,
-    current_minutes_watched: i64,
-    required_minutes_watched: i64,
-    is_claimed: bool,
-    observed_at_unix: u64,
-    last_progress_increase_unix: Option<u64>,
+pub(crate) struct DropProgressSnapshot {
+    pub(crate) drop_key: String,
+    pub(crate) reward_name: String,
+    pub(crate) campaign_name: String,
+    pub(crate) current_minutes_watched: i64,
+    pub(crate) required_minutes_watched: i64,
+    pub(crate) is_claimed: bool,
+    pub(crate) observed_at_unix: u64,
+    pub(crate) last_progress_increase_unix: Option<u64>,
     #[serde(skip)]
     campaign_id: String,
     #[serde(skip)]
@@ -129,7 +192,7 @@ pub(crate) enum WatchProgress {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct WatchSlotStatus {
+pub(crate) struct WatchSlotStatus {
     #[serde(default)]
     progress: WatchProgress,
     #[serde(default)]
@@ -159,24 +222,46 @@ pub(crate) struct HealthTracker {
     earnings: crate::earnings::EarningsTracker,
     reload: crate::reload::ReloadStatusTracker,
     network: Arc<Mutex<NetworkStatus>>,
+    drops_benched: Arc<Mutex<Vec<DropBenchStatus>>>,
+    integrity_helper: Arc<Mutex<Option<IntegrityHelperStatus>>>,
+    rewards: Arc<Mutex<Option<RewardsStatus>>>,
 }
 
 impl HealthTracker {
+    pub(crate) fn set_drops_benched(&self, benched: Vec<DropBenchStatus>) {
+        *crate::utilities::lock(&self.drops_benched) = benched;
+    }
+
+    pub(crate) fn set_integrity_helper_status(&self, status: IntegrityHelperStatus) {
+        *crate::utilities::lock(&self.integrity_helper) = Some(status);
+    }
+
+    pub(crate) fn record_integrity_helper_result(&self, outcome: &str, renewed: bool) {
+        let mut guard = crate::utilities::lock(&self.integrity_helper);
+        let status = guard.get_or_insert_with(|| IntegrityHelperStatus {
+            configured: true,
+            ..IntegrityHelperStatus::default()
+        });
+        status.configured = true;
+        if renewed {
+            status.renewals = status.renewals.saturating_add(1).min(MAX_COUNTER_VALUE);
+        }
+        status.last_outcome = Some(outcome.to_string());
+        status.last_run_unix = Some(unix_now_infallible());
+    }
+
+    pub(crate) fn set_rewards_status(&self, status: RewardsStatus) {
+        *crate::utilities::lock(&self.rewards) = Some(status);
+    }
     pub(crate) fn set_network(&self, policy: &NetworkPolicy) {
-        *self
-            .network
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = NetworkStatus::from(policy);
+        *crate::utilities::lock(&self.network) = NetworkStatus::from(policy);
     }
 
     pub(crate) fn set_journal(
         &self,
         journal: crate::prediction_journal::PredictionPlacementJournal,
     ) {
-        *self
-            .prediction_journal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(journal);
+        *crate::utilities::lock(&self.prediction_journal) = Some(journal);
     }
 
     pub(crate) fn register(&self, name: &'static str, stale_after: std::time::Duration) {
@@ -216,10 +301,7 @@ impl HealthTracker {
             task.consecutive_failures = task.consecutive_failures.saturating_add(1);
             task.last_error_class = Some(error_class.to_string());
         }
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         counters.last_error_class = Some(error_class.to_string());
         if matches!(name, "eventsub" | "pubsub")
             && matches!(
@@ -244,10 +326,7 @@ impl HealthTracker {
     }
 
     pub(crate) fn record_playback_ticks(&self, (full_preflights, cached_ticks): (u64, u64)) {
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         counters.playback_full_preflights = full_preflights.min(MAX_COUNTER_VALUE);
         counters.playback_cached_ticks = cached_ticks.min(MAX_COUNTER_VALUE);
     }
@@ -257,17 +336,11 @@ impl HealthTracker {
     }
 
     pub(crate) fn record_eventsub_setup(&self, report: tm_pubsub::EventSubSetupReport) {
-        *self
-            .eventsub
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+        *crate::utilities::lock(&self.eventsub) = Some(report);
     }
 
     pub(crate) fn record_pubsub_setup(&self, report: tm_pubsub::PubSubSetupReport) {
-        *self
-            .pubsub
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+        *crate::utilities::lock(&self.pubsub) = Some(report);
     }
 
     pub(crate) fn record_pubsub_acknowledgement(&self, topic_class: &str) -> bool {
@@ -343,10 +416,7 @@ impl HealthTracker {
         let keys: std::collections::HashSet<_> =
             inventory.drops.iter().map(stable_drop_key).collect();
         let now = unix_now_infallible();
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         counters.drop_progress.retain_mut(|entry| {
             if keys.contains(&entry.drop_key) {
                 return true;
@@ -377,10 +447,7 @@ impl HealthTracker {
     }
 
     pub(crate) fn record_drop_progress(&self, drop: &InventoryDrop) {
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         Self::update_drop_progress(&mut counters, drop);
     }
 
@@ -478,8 +545,8 @@ impl HealthTracker {
             let Some(status) = watch_slot_mut(&mut slots, *slot) else {
                 continue;
             };
-            let channel_key = anonymized_key("channel", [*channel_id]);
-            let broadcast_key = anonymized_key("broadcast", [*broadcast_id]);
+            let channel_key = anonymized_key("channel", channel_id);
+            let broadcast_key = anonymized_key("broadcast", broadcast_id);
             let channel_changed = status.channel_key.as_deref() != Some(channel_key.as_str());
             if channel_changed {
                 if let Some(previous) = previous.iter().find(|previous| {
@@ -597,10 +664,7 @@ impl HealthTracker {
     }
 
     fn increment(&self, selector: impl FnOnce(&mut StatusCounters) -> &mut u64) {
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         let value = selector(&mut counters);
         *value = value.saturating_add(1).min(MAX_COUNTER_VALUE);
     }
@@ -622,40 +686,27 @@ impl HealthTracker {
     }
 
     fn counters_snapshot(&self) -> StatusCounters {
-        self.counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        crate::utilities::lock(&self.counters).clone()
     }
 
     fn eventsub_snapshot(&self) -> Option<tm_pubsub::EventSubSetupReport> {
-        self.eventsub
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        crate::utilities::lock(&self.eventsub).clone()
     }
 
     pub(crate) fn pubsub_snapshot(&self) -> Option<tm_pubsub::PubSubSetupReport> {
-        self.pubsub
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        crate::utilities::lock(&self.pubsub).clone()
     }
 
     fn watch_slots_snapshot(&self) -> Vec<WatchSlotStatus> {
-        self.watch_slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        crate::utilities::lock(&self.watch_slots).clone()
     }
 
     fn lock_tasks(&self) -> MutexGuard<'_, BTreeMap<String, TaskStatus>> {
-        self.tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::utilities::lock(&self.tasks)
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct StatusReporter {
     path: PathBuf,
     started_at_unix: u64,
@@ -690,9 +741,8 @@ impl StatusReporter {
         validate_status_for_supervision(&status, now)
     }
 
-    fn publish_heartbeat(&self) -> Result<(RuntimeStatus, u64)> {
-        let now = unix_now()?;
-        let status = RuntimeStatus {
+    pub(crate) fn build_status(&self, now: u64) -> Result<RuntimeStatus> {
+        Ok(RuntimeStatus {
             schema_version: STATUS_SCHEMA_VERSION,
             state: String::from("ready"),
             started_at_unix: self.started_at_unix,
@@ -716,13 +766,17 @@ impl StatusReporter {
                 .transpose()?,
             earnings: self.health.earnings.status(now),
             config_reload: self.health.reload.status(),
-            network: self
-                .health
-                .network
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        };
+            network: crate::utilities::lock(&self.health.network).clone(),
+            drops_benched: crate::utilities::lock(&self.health.drops_benched).clone(),
+            integrity_helper: crate::utilities::lock(&self.health.integrity_helper).clone(),
+            rewards: crate::utilities::lock(&self.health.rewards).clone(),
+            accounts: Vec::new(),
+        })
+    }
+
+    fn publish_heartbeat(&self) -> Result<(RuntimeStatus, u64)> {
+        let now = unix_now()?;
+        let status = self.build_status(now)?;
         atomic_json_write(&self.path, &status)?;
         Ok((status, now))
     }
@@ -752,10 +806,16 @@ struct SupportBundle {
     config_size_bytes: Option<u64>,
     cookie_file_count: usize,
     log_file_count: usize,
+    session_key: &'static str,
 }
 
 pub(crate) fn write_support_bundle(work_dir: &Path, destination: &Path) -> Result<()> {
     let config_path = work_dir.join("config.json");
+    let session_key =
+        match tm_auth::resolve_session_key(work_dir, tm_auth::KeyAccess::ReadOnly, false) {
+            Ok((_, source)) => source.as_str(),
+            Err(_) => "invalid",
+        };
     let bundle = SupportBundle {
         schema_version: 1,
         generated_at_unix: unix_now()?,
@@ -769,6 +829,7 @@ pub(crate) fn write_support_bundle(work_dir: &Path, destination: &Path) -> Resul
         config_size_bytes: fs::metadata(config_path).ok().map(|value| value.len()),
         cookie_file_count: count_files(&work_dir.join("cookies")),
         log_file_count: count_files(&work_dir.join("log")),
+        session_key,
     };
     if let Some(parent) = destination
         .parent()
@@ -779,12 +840,12 @@ pub(crate) fn write_support_bundle(work_dir: &Path, destination: &Path) -> Resul
     atomic_json_write(destination, &bundle)
 }
 
-fn read_status(path: &Path) -> Result<RuntimeStatus> {
+pub(crate) fn read_status(path: &Path) -> Result<RuntimeStatus> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 
-fn validate_status(status: &RuntimeStatus, now: u64) -> Result<()> {
+pub(crate) fn validate_status(status: &RuntimeStatus, now: u64) -> Result<()> {
     validate_common_status(status, now, false)?;
     if let Some(pubsub) = &status.pubsub {
         for capability in &pubsub.capabilities {
@@ -810,8 +871,45 @@ fn validate_status_for_supervision(status: &RuntimeStatus, now: u64) -> Result<(
 }
 
 fn validate_common_status(status: &RuntimeStatus, now: u64, supervision: bool) -> Result<()> {
-    if status.schema_version != STATUS_SCHEMA_VERSION || status.state != "ready" {
+    if status.schema_version != STATUS_SCHEMA_VERSION {
         return Err(anyhow!("runtime status is not ready"));
+    }
+    if status.accounts.is_empty() {
+        if status.state != "ready" {
+            return Err(anyhow!("runtime status is not ready"));
+        }
+    } else {
+        if status.state != "ready" && status.state != "degraded" {
+            return Err(anyhow!("runtime status is not ready"));
+        }
+        let mut any_ready = false;
+        for account in &status.accounts {
+            match account.state.as_str() {
+                "ready" => any_ready = true,
+                "restarting" => {
+                    let since = account
+                        .restarting_since_unix
+                        .unwrap_or(status.started_at_unix);
+                    let elapsed = now.saturating_sub(since);
+                    if elapsed > MAX_ACCOUNT_RESTARTING_SECONDS {
+                        return Err(anyhow!(
+                            "account {} has been restarting for {}s",
+                            account.id,
+                            elapsed
+                        ));
+                    }
+                }
+                other => {
+                    return Err(anyhow!(
+                        "account {} is not ready (state: {other})",
+                        account.id
+                    ));
+                }
+            }
+        }
+        if !any_ready {
+            return Err(anyhow!("no supervised account is ready"));
+        }
     }
     let age = now.saturating_sub(status.heartbeat_at_unix);
     if age > MAX_HEARTBEAT_AGE_SECONDS {
@@ -897,7 +995,7 @@ fn watch_slot_mut(slots: &mut Vec<WatchSlotStatus>, slot: usize) -> Option<&mut 
 fn stable_drop_key(drop: &InventoryDrop) -> String {
     // The raw drop instance is required for the claim mutation but is viewer
     // scoped. Keep status output useful without publishing that identifier.
-    anonymized_key(
+    anonymized_key_parts(
         "drop",
         [
             &drop.campaign_name,
@@ -913,7 +1011,11 @@ fn stable_drop_key(drop: &InventoryDrop) -> String {
     )
 }
 
-fn anonymized_key<const N: usize>(prefix: &str, parts: [&str; N]) -> String {
+pub(crate) fn anonymized_key(prefix: &str, value: &str) -> String {
+    anonymized_key_parts(prefix, [value])
+}
+
+fn anonymized_key_parts<const N: usize>(prefix: &str, parts: [&str; N]) -> String {
     let mut hash = 14_695_981_039_346_656_037_u64;
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {
@@ -928,55 +1030,13 @@ fn anonymized_key<const N: usize>(prefix: &str, parts: [&str; N]) -> String {
     format!("{prefix}-{hash:016x}")
 }
 
-fn atomic_json_write(path: &Path, value: &impl Serialize) -> Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("runtime-status.json");
-    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = fs::File::create(&temporary)
-            .with_context(|| format!("write {}", temporary.display()))?;
-        file.write_all(&serde_json::to_vec_pretty(value)?)
-            .with_context(|| format!("write {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("sync {}", temporary.display()))?;
-        #[cfg(windows)]
-        if path.is_file() {
-            replace_windows_status_file(&temporary, path)
-                .with_context(|| format!("replace {}", path.display()))?;
-        } else {
-            fs::rename(&temporary, path).with_context(|| format!("publish {}", path.display()))?;
-        }
-        #[cfg(not(windows))]
-        fs::rename(&temporary, path).with_context(|| format!("publish {}", path.display()))?;
-        Ok::<(), anyhow::Error>(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+pub(crate) fn atomic_json_write(path: &Path, value: &impl Serialize) -> Result<()> {
+    let payload = serde_json::to_vec_pretty(value)?;
+    tm_fs::write_private_atomic(path, &payload, tm_fs::Durability::File)
+        .with_context(|| format!("write {}", path.display()))
 }
 
-#[cfg(windows)]
-fn replace_windows_status_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("runtime-status.json");
-    let replacement_backup =
-        path.with_file_name(format!(".{file_name}.{}.replace.tmp", std::process::id()));
-
-    fs::rename(path, &replacement_backup)?;
-    if let Err(error) = fs::rename(temporary, path) {
-        let _ = fs::rename(&replacement_backup, path);
-        return Err(error);
-    }
-    let _ = fs::remove_file(replacement_backup);
-    Ok(())
-}
-
-fn unix_now() -> Result<u64> {
+pub(crate) fn unix_now() -> Result<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -984,7 +1044,7 @@ fn unix_now() -> Result<u64> {
 }
 
 pub(crate) fn unix_now_infallible() -> u64 {
-    unix_now().unwrap_or_default()
+    crate::utilities::unix_now_secs()
 }
 
 #[cfg(test)]

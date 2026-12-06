@@ -3,7 +3,8 @@
 # Installation and the dedicated user are described in
 # docs/operations.md#running-without-docker.
 #
-# Optional session encryption: in /etc/conf.d/twitch-miner add
+# Session encryption is on by default using an auto-generated session.key in the
+# data directory. For an external key, add in /etc/conf.d/twitch-miner:
 #   export TCPM_COOKIE_KEY_FILE=/etc/twitch-miner/session.key
 # with a key file owned by twitch-miner and mode 0600.
 

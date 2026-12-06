@@ -10,7 +10,7 @@ use crate::alarms;
 use crate::bootstrap::{build_http_client, normalized_username};
 use crate::chat::spawn_chat_manager_loop;
 use crate::context::spawn_context_refresh_loop;
-use crate::drops::{spawn_drop_claim_loop, DropClaimCoordinator};
+use crate::drops::{spawn_drop_claim_loop, DropClaimCoordinator, DropLoopOptions};
 use crate::eventsub::{
     spawn_eventsub_loop, spawn_eventsub_presence_poll_loop, EventSubTaskContext,
 };
@@ -20,7 +20,9 @@ use crate::prediction_journal::PredictionPlacementJournal;
 use crate::pubsub::{spawn_pubsub_loop, DropEventContext, PubSubTaskContext};
 use crate::reload;
 use crate::runtime_effects::{PredictionEvaluationScheduler, RuntimeEffectContext};
-use crate::session_watch::{spawn_session_watch_loop, SESSION_CHECK_INTERVAL};
+use crate::session_watch::{
+    spawn_session_watch_loop_with_integrity, IntegrityWatch, SESSION_CHECK_INTERVAL,
+};
 use crate::shutdown::AbortTasksOnDrop;
 use crate::status::HealthTracker;
 use crate::streak_cache::{spawn_streak_cache_loop, StreakCache};
@@ -41,9 +43,7 @@ impl TransportSlot {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::utilities::lock(&self.0)
     }
 
     #[cfg(test)]
@@ -84,6 +84,7 @@ pub(crate) struct BackgroundTasks {
     pub(crate) session_watch: Option<tokio::task::JoinHandle<()>>,
     pub(crate) earnings_watch: Option<tokio::task::JoinHandle<()>>,
     pub(crate) config_watch: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) web_ui: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub(crate) struct TransportTasks {
@@ -112,6 +113,7 @@ impl BackgroundTasks {
                 ("session-watch", self.session_watch.as_ref()),
                 ("earnings-watch", self.earnings_watch.as_ref()),
                 ("config-watch", self.config_watch.as_ref()),
+                (crate::web::TASK_NAME, self.web_ui.as_ref()),
             ]
             .into_iter()
             .filter_map(|(name, task)| {
@@ -137,6 +139,8 @@ pub(crate) struct BackgroundTaskParams<'a> {
     pub(crate) health: &'a HealthTracker,
     pub(crate) streak_cache: &'a StreakCache,
     pub(crate) work_dir: &'a std::path::Path,
+    pub(crate) reload_wake: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) drops_wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -147,7 +151,10 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
     let prediction_scheduler = params.user_id.map(|_| {
         PredictionEvaluationScheduler::start(params.stop_rx.clone(), params.observability)
     });
-    let drop_coordinator = DropClaimCoordinator::with_account_link(params.config.drop_account_link);
+    let drop_coordinator = DropClaimCoordinator::with_account_link_and_preferences(
+        params.config.drop_account_link,
+        params.config.drop_preferences.clone(),
+    );
     register_background_health(params);
     let transports = TransportController::start(
         params.stop_rx.clone(),
@@ -182,22 +189,28 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
             params.work_dir.to_path_buf(),
         )
     });
-    let drop = params
+    let claims_enabled = params
         .initial_streamers
         .iter()
-        .any(|streamer| streamer.settings.claim_drops)
-        .then(|| {
-            params
-                .health
-                .register("drop", std::time::Duration::from_secs(45 * 60));
-            spawn_drop_claim_loop(
-                params.stop_rx.clone(),
-                Arc::clone(params.twitch),
-                params.observability.clone(),
-                params.health.clone(),
-                drop_coordinator,
-            )
-        });
+        .any(|streamer| streamer.settings.claim_drops);
+    let drop = (claims_enabled || params.config.track_rewards).then(|| {
+        params
+            .health
+            .register("drop", std::time::Duration::from_secs(45 * 60));
+        spawn_drop_claim_loop(
+            params.stop_rx.clone(),
+            Arc::clone(params.twitch),
+            params.observability.clone(),
+            params.health.clone(),
+            drop_coordinator.clone(),
+            DropLoopOptions {
+                claim_drops: claims_enabled,
+                track_rewards: params.config.track_rewards,
+                username: username.clone(),
+                wake: params.drops_wake.clone(),
+            },
+        )
+    });
     let chat = Some(spawn_chat_manager_loop(
         params.stop_rx.clone(),
         params.runtime.clone(),
@@ -248,12 +261,22 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
         streak_recovery,
         session_watch: Some(spawn_session_watch(params)?),
         earnings_watch: Some(spawn_earnings_watch(params)),
-        config_watch: Some(spawn_config_watch(params, transports)),
+        config_watch: Some(spawn_config_watch(params, transports, drop_coordinator)),
+        web_ui: None,
     })
 }
 
 fn spawn_session_watch(params: &BackgroundTaskParams<'_>) -> Result<tokio::task::JoinHandle<()>> {
-    Ok(spawn_session_watch_loop(
+    let integrity = params
+        .config
+        .integrity_helper
+        .is_configured()
+        .then(|| IntegrityWatch {
+            twitch: Arc::clone(params.twitch),
+            config: params.config.integrity_helper.clone(),
+            health: params.health.clone(),
+        });
+    Ok(spawn_session_watch_loop_with_integrity(
         params.stop_rx.clone(),
         TwitchAuthClient::with_client(build_http_client(params.twitch.network())?),
         params.auth_token.to_string(),
@@ -261,6 +284,7 @@ fn spawn_session_watch(params: &BackgroundTaskParams<'_>) -> Result<tokio::task:
         normalized_username(&params.config.username)?,
         params.observability.clone(),
         SESSION_CHECK_INTERVAL,
+        integrity,
     ))
 }
 
@@ -282,6 +306,7 @@ fn spawn_earnings_watch(params: &BackgroundTaskParams<'_>) -> tokio::task::JoinH
 fn spawn_config_watch(
     params: &BackgroundTaskParams<'_>,
     transports: Arc<TransportController>,
+    drop_coordinator: DropClaimCoordinator,
 ) -> tokio::task::JoinHandle<()> {
     params
         .health
@@ -299,6 +324,8 @@ fn spawn_config_watch(
             observability: params.observability.clone(),
             health: params.health.clone(),
             transports,
+            drop_coordinator: Some(drop_coordinator),
+            wake: params.reload_wake.clone(),
         },
     )
 }

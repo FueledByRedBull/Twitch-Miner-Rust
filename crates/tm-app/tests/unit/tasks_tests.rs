@@ -24,6 +24,7 @@ fn empty_tasks() -> BackgroundTasks {
         session_watch: None,
         earnings_watch: None,
         config_watch: None,
+        web_ui: None,
     }
 }
 
@@ -130,6 +131,8 @@ async fn task_wiring_respects_authenticated_and_optional_feature_boundaries() {
         health: &health,
         streak_cache: &cache,
         work_dir: directory.path(),
+        reload_wake: None,
+        drops_wake: None,
     })
     .unwrap();
     assert!(tasks.eventsub.is_none());
@@ -176,6 +179,8 @@ async fn task_wiring_respects_authenticated_and_optional_feature_boundaries() {
         health: &health,
         streak_cache: &cache,
         work_dir: directory.path(),
+        reload_wake: None,
+        drops_wake: None,
     })
     .unwrap();
     assert!(tasks.eventsub.is_some());
@@ -247,6 +252,8 @@ async fn authenticated_wiring_keeps_core_loops_without_optional_feature_tasks() 
         health: &health,
         streak_cache: &cache,
         work_dir: directory.path(),
+        reload_wake: None,
+        drops_wake: None,
     })
     .unwrap();
 

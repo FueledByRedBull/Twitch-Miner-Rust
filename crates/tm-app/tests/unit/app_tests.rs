@@ -4,7 +4,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::env;
     use std::fs;
-    use std::io::{self, Read, Write};
+    use std::io::{self, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -403,68 +403,15 @@ mod tests {
     }
 
     fn read_http_request(stream: &mut TcpStream) -> String {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut buffer = Vec::new();
-        let mut chunk = [0_u8; 1024];
-        let mut header_end = None;
-        let mut content_length = 0_usize;
-
-        let read_started = std::time::Instant::now();
-        loop {
-            let read = match stream.read(&mut chunk) {
-                Ok(read) => read,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if read_started.elapsed() >= Duration::from_secs(2) {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(error) => panic!("read test request failed: {error}"),
-            };
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            if header_end.is_none() {
-                header_end = buffer.windows(4).position(|window| window == b"\r\n\r\n");
-                if let Some(position) = header_end {
-                    let headers = String::from_utf8_lossy(&buffer[..position + 4]);
-                    content_length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("Content-Length")
-                                .then(|| value.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or_default();
-                    if buffer.len() >= position + 4 + content_length {
-                        break;
-                    }
-                }
-            } else if let Some(position) = header_end {
-                if buffer.len() >= position + 4 + content_length {
-                    break;
-                }
-            }
-        }
-
-        String::from_utf8(buffer).unwrap()
+        tm_testkit::read_http_request(stream)
     }
 
     fn http_response(status: &str, body: &str) -> Vec<u8> {
-        format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
+        tm_testkit::json_response(status, body)
     }
 
     fn empty_http_response(status: &str) -> Vec<u8> {
-        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+        tm_testkit::empty_response(status)
     }
 
     fn spawn_auth_server() -> (AuthEndpoints, thread::JoinHandle<Vec<String>>) {
@@ -855,6 +802,7 @@ mod tests {
         let cli = Cli {
             config: None,
             data_dir: None,
+            account: None,
             health: false,
             check_config: false,
             status: false,
@@ -867,12 +815,14 @@ mod tests {
             by: None,
             auth_status: false,
             decrypt_session: false,
+            hash_web_password: false,
         };
         assert!(!has_override(&cli));
 
         let cli = Cli {
             config: Some(PathBuf::from("config.json")),
             data_dir: None,
+            account: None,
             health: false,
             check_config: false,
             status: false,
@@ -885,6 +835,7 @@ mod tests {
             by: None,
             auth_status: false,
             decrypt_session: false,
+            hash_web_password: false,
         };
         assert!(has_override(&cli));
     }

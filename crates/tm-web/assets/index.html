@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Twitch Miner</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="auth-gate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title" data-ui>
+    <form id="login-form" class="auth-sheet" autocomplete="off">
+      <h1 id="auth-title" class="auth-title">Twitch Miner</h1>
+      <p class="auth-subtitle">Sign in with your Web UI password to monitor live status and trigger safe actions.</p>
+      <label class="field-label" for="password-input">Password</label>
+      <input
+        id="password-input"
+        name="password"
+        type="password"
+        class="field-input"
+        autocomplete="current-password"
+        placeholder="Enter password"
+        required
+      >
+      <p id="auth-error" class="auth-error" role="alert" aria-live="assertive" hidden></p>
+      <button id="login-btn" type="submit" class="btn btn-primary btn-full">Sign In</button>
+    </form>
+  </div>
+
+  <div id="console" class="console" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+          <div class="brand-copy">
+            <span class="brand-name">Twitch Miner</span>
+            <span id="brand-meta" class="brand-meta">Connecting</span>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <span id="sse-pill" class="live-pill" aria-live="polite">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="sse-label">Live</span>
+          </span>
+          <button id="reload-btn" type="button" class="btn btn-secondary">Reload Config</button>
+          <button id="drops-btn" type="button" class="btn btn-primary">Claim Drops</button>
+          <button id="theme-btn" type="button" class="btn btn-ghost" aria-label="Toggle color scheme">Theme</button>
+          <button id="logout-btn" type="button" class="btn btn-ghost">Sign Out</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="shell">
+      <section class="kpi-strip" aria-label="Session overview">
+        <div class="kpi-cell">
+          <span class="kpi-label">Session Points</span>
+          <span id="kpi-session-points" class="kpi-value">0</span>
+          <span id="kpi-today-points" class="kpi-foot">Today: 0</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Claims &amp; Bets</span>
+          <span id="kpi-claims" class="kpi-value">0</span>
+          <span id="kpi-bets" class="kpi-foot">Bets: 0</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Transports</span>
+          <span id="kpi-transports" class="kpi-value">Idle</span>
+          <span id="kpi-reconnects" class="kpi-foot">Reconnects: 0</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Uptime &amp; Network</span>
+          <span id="kpi-uptime" class="kpi-value">0m</span>
+          <span id="kpi-network" class="kpi-foot">Direct</span>
+        </div>
+      </section>
+
+      <section id="accounts-section" class="panel" aria-labelledby="accounts-heading" hidden>
+        <div class="panel-head">
+          <h2 id="accounts-heading" class="panel-title">Supervised Accounts</h2>
+          <span id="accounts-count" class="panel-meta"></span>
+        </div>
+        <div id="accounts-list" class="account-strip"></div>
+      </section>
+
+      <div class="columns">
+        <div class="primary-col">
+          <section class="panel" aria-labelledby="slots-heading">
+            <div class="panel-head">
+              <h2 id="slots-heading" class="panel-title">Watch Slots</h2>
+              <span id="playback-meta" class="panel-meta"></span>
+            </div>
+            <div id="slots-list" class="slot-list"></div>
+          </section>
+
+          <section class="panel" aria-labelledby="drops-heading">
+            <div class="panel-head">
+              <h2 id="drops-heading" class="panel-title">Drops &amp; Rewards</h2>
+              <span id="drops-meta" class="panel-meta"></span>
+            </div>
+            <div id="drops-list" class="drop-list"></div>
+            <div id="benched-block" class="sub-block" hidden>
+              <div class="sub-title">Benched Stalled Drops</div>
+              <div id="benched-list" class="tag-row"></div>
+            </div>
+            <div id="rewards-block" class="sub-block" hidden>
+              <div class="sub-title">Global Quests &amp; Badges</div>
+              <div id="rewards-summary" class="rewards-summary"></div>
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="tasks-heading">
+            <div class="panel-head">
+              <h2 id="tasks-heading" class="panel-title">Background Tasks</h2>
+              <span id="tasks-meta" class="panel-meta"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="task-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Task</th>
+                    <th scope="col">Last Success</th>
+                    <th scope="col">Failures</th>
+                    <th scope="col">Detail</th>
+                  </tr>
+                </thead>
+                <tbody id="tasks-body"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <aside class="feed-col" aria-labelledby="feed-heading">
+          <section class="panel panel-sticky">
+            <div class="panel-head">
+              <h2 id="feed-heading" class="panel-title">Live Feed</h2>
+              <div class="segmented" role="tablist" aria-label="Filter feed events">
+                <button type="button" class="seg-btn is-active" data-filter="all" role="tab" aria-selected="true">All</button>
+                <button type="button" class="seg-btn" data-filter="drops" role="tab" aria-selected="false">Drops</button>
+                <button type="button" class="seg-btn" data-filter="system" role="tab" aria-selected="false">System</button>
+              </div>
+            </div>
+            <div id="aux-badges" class="aux-row"></div>
+            <ol id="feed-list" class="feed-list" aria-live="polite"></ol>
+          </section>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

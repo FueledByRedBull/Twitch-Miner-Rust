@@ -770,9 +770,19 @@ pub(crate) struct DropCatalogUser {
     pub(crate) campaigns: Option<Vec<DropCatalogCampaign>>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DropCatalogGame {
+    #[serde(rename = "displayName", default)]
+    pub display_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DropCatalogCampaign {
     pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub game: Option<DropCatalogGame>,
     pub status: Option<String>,
     #[serde(rename = "self", default)]
     pub self_data: Option<DropCampaignSelf>,
@@ -1008,6 +1018,117 @@ impl Default for TwitchEndpoints {
             playback_url: PLAYBACK_URL.to_string(),
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RewardCampaignsData {
+    #[serde(rename = "rewardCampaignsAvailableToUser", default)]
+    pub(crate) campaigns: Option<Vec<RawRewardCampaign>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardCampaign {
+    pub(crate) id: Option<String>,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(rename = "startsAt", default)]
+    pub(crate) starts_at: Option<String>,
+    #[serde(rename = "endsAt", default)]
+    pub(crate) ends_at: Option<String>,
+    #[serde(rename = "isSitewide", default)]
+    pub(crate) is_sitewide: Option<bool>,
+    #[serde(default)]
+    pub(crate) game: Option<DropCatalogGame>,
+    #[serde(rename = "rewardGroups", default)]
+    pub(crate) reward_groups: Option<Vec<RawRewardGroup>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardGroup {
+    pub(crate) id: Option<String>,
+    #[serde(rename = "unlockRequirements", default)]
+    pub(crate) unlock_requirements: Option<RawRewardUnlockRequirements>,
+    #[serde(default)]
+    pub(crate) rewards: Option<Vec<RawRewardItem>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardUnlockRequirements {
+    #[serde(rename = "minuteWatchedGoal", default)]
+    pub(crate) minute_watched_goal: Option<i64>,
+    #[serde(rename = "subsGoal", default)]
+    pub(crate) subs_goal: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardItem {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RewardProgressData {
+    #[serde(rename = "currentUser", default)]
+    pub(crate) current_user: Option<RawRewardProgressUser>,
+    #[serde(rename = "channelViewer", default)]
+    pub(crate) channel_viewer: Option<RawChannelViewer>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardProgressUser {
+    #[serde(default)]
+    pub(crate) inventory: Option<RawRewardProgressInventory>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardProgressInventory {
+    #[serde(rename = "viewerRewardDropCampaignsInProgress", default)]
+    pub(crate) in_progress: Option<Vec<RawRewardInProgressCampaign>>,
+    #[serde(rename = "completedRewardCampaigns", default)]
+    pub(crate) completed: Option<Vec<RawCompletedRewardCampaign>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardInProgressCampaign {
+    pub(crate) id: Option<String>,
+    #[serde(rename = "rewardGroups", default)]
+    pub(crate) reward_groups: Option<Vec<RawRewardGroupProgress>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardGroupProgress {
+    pub(crate) id: Option<String>,
+    #[serde(rename = "self", default)]
+    pub(crate) self_data: Option<RawRewardGroupSelf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawRewardGroupSelf {
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(rename = "currentMinutesWatched", default)]
+    pub(crate) current_minutes_watched: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawCompletedRewardCampaign {
+    pub(crate) id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawChannelViewer {
+    #[serde(rename = "earnedBadges", default)]
+    pub(crate) earned_badges: Option<Vec<RawEarnedBadge>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawEarnedBadge {
+    #[serde(rename = "setID", default)]
+    pub(crate) set_id: Option<String>,
+    #[serde(default)]
+    pub(crate) version: Option<String>,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
 }
 
 #[cfg(test)]

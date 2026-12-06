@@ -7,6 +7,7 @@
 pub mod events;
 pub mod formatting;
 pub mod prediction;
+pub mod rewards;
 pub mod types;
 pub mod watch;
 
@@ -21,11 +22,15 @@ pub use prediction::{
     select_outcome, PredictionDecision, PredictionEvent, PredictionOutcome, PredictionSettlement,
     MAX_PREDICTION_POINTS,
 };
+pub use rewards::{
+    diff_reward_snapshots, EarnedBadge, RewardCampaignSummary, RewardChange, RewardGroupGoal,
+    RewardGroupProgress, RewardProgressSnapshot,
+};
 pub use time::OffsetDateTime;
 pub use types::{
-    ActiveMultiplier, BetSettings, CommunityGoal, Condition, DelayMode, DropWatchTarget,
-    FilterCondition, FollowersOrder, Game, HistoryEntry, IrcMode, OutcomeKey, Strategy, Stream,
-    Streamer, StreamerSettings,
+    ActiveMultiplier, BetSettings, CommunityGoal, Condition, DelayMode, DropUrgencyTier,
+    DropWatchTarget, FilterCondition, FollowersOrder, Game, HistoryEntry, IrcMode, OutcomeKey,
+    Strategy, Stream, Streamer, StreamerSettings, DEFAULT_DROP_RANK,
 };
 pub use watch::{
     default_watch_priorities, normalize_game_list, normalize_streamer_list, parse_watch_priorities,

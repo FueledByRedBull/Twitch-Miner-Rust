@@ -248,8 +248,10 @@ pub fn pick_streamers_to_watch(
             .and_then(|stream| stream.drop_watch_target)
             .filter(|target| target.feasible_at(now));
         (
+            target.map_or(crate::types::DEFAULT_DROP_RANK, |target| target.rank),
             candidate.rank,
             target.is_none(),
+            target.map(|target| target.urgency_tier(now)),
             target.map(|target| target.ends_at),
             candidate.position,
         )
@@ -663,11 +665,11 @@ mod tests {
                 },
                 stream: Some(Stream {
                     drop_campaign_eligible: Some(true),
-                    drop_watch_target: Some(crate::types::DropWatchTarget {
-                        ends_at: deadline,
+                    drop_watch_target: Some(crate::types::DropWatchTarget::new(
+                        deadline,
                         remaining_minutes,
-                        observed_at: now,
-                    }),
+                        now,
+                    )),
                     ..Stream::default()
                 }),
                 ..Streamer::default()
@@ -702,6 +704,73 @@ mod tests {
             pick_streamers_to_watch(&streamers, &[WatchPriority::Drops], &[], &[], now),
             vec![1, 0]
         );
+    }
+
+    #[test]
+    fn drop_urgency_tiers_and_user_rank_order_campaigns_without_thrashing() {
+        let now = datetime!(2026-03-27 06:00 UTC);
+        let mk = |name: &str, game: &str, target: crate::types::DropWatchTarget| Streamer {
+            username: name.to_string(),
+            is_online: true,
+            settings: StreamerSettings {
+                farm_drops: true,
+                single_watcher_during_drops: false,
+                ..StreamerSettings::default()
+            },
+            stream: Some(Stream {
+                game: Some(crate::Game::from_name(game)),
+                drop_campaign_eligible: Some(true),
+                drop_watch_target: Some(target),
+                ..Stream::default()
+            }),
+            ..Streamer::default()
+        };
+
+        // Channel 0 ends sooner (in 24h, needs 10m -> Soon tier, ~23h50m slack).
+        // Channel 1 ends slightly later (in 25h, needs 24h -> Critical tier, 1h slack!).
+        // Critical slack must beat Soon slack.
+        let s0 = mk(
+            "plenty-slack",
+            "GameA",
+            crate::types::DropWatchTarget::new(now + time::Duration::hours(24), 10, now),
+        );
+        let s1 = mk(
+            "critical-slack",
+            "GameB",
+            crate::types::DropWatchTarget::new(now + time::Duration::hours(25), 24 * 60, now),
+        );
+        // Channel 2 has an explicit user drop rank (0) and must outrank even game_priority.
+        let s2 = mk(
+            "user-preferred",
+            "GameC",
+            crate::types::DropWatchTarget::new(now + time::Duration::hours(72), 30, now)
+                .with_rank(0),
+        );
+
+        let selected = pick_streamers_to_watch(
+            &[s0, s1, s2],
+            &[WatchPriority::Drops],
+            &[String::from("gamea")],
+            &[],
+            now,
+        );
+        // User rank 0 (s2) first, then game_priority (s0) ahead of non-priority (s1).
+        assert_eq!(selected, vec![2, 0, 1]);
+
+        // Without game_priority, Critical slack (s1) beats Soon slack (s0).
+        let s0_plain = mk(
+            "plenty-slack",
+            "GameA",
+            crate::types::DropWatchTarget::new(now + time::Duration::hours(24), 10, now),
+        );
+        let s1_crit = mk(
+            "critical-slack",
+            "GameB",
+            crate::types::DropWatchTarget::new(now + time::Duration::hours(25), 24 * 60, now),
+        );
+        let selected_slack =
+            pick_streamers_to_watch(&[s0_plain, s1_crit], &[WatchPriority::Drops], &[], &[], now);
+        assert_eq!(selected_slack, vec![1, 0]);
     }
 
     #[test]

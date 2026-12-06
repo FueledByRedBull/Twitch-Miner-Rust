@@ -25,7 +25,7 @@ jobs:
         with:
           toolchain: nightly-2026-07-01
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov@0.8.7
       # The repository pins 1.94.0, so without this the cache action's rustc
@@ -42,10 +42,12 @@ jobs:
           --branch
           --package tm-auth
           --package tm-domain
+          --package tm-fs
           --package tm-net
           --package tm-pubsub
           --package tm-runtime
           --package tm-twitch
+          --package tm-web
           --all-features
           --locked
           --json
@@ -116,7 +118,7 @@ jobs:
         run: |
           # The cache may hold older copies of the tracked seeds; the checkout wins.
           git checkout -- fuzz/corpus
-          targets=(transport_parsers structured_input)
+          targets=(transport_parsers structured_input web_request)
           pids=()
           for target in "${targets[@]}"; do
             (

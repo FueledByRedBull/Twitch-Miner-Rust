@@ -19,6 +19,7 @@ services:
     environment:
       TCPM_CONFIG: /data/config.json
       TCPM_DATA_DIR: /data
+      # TCPM_COOKIE_KEY_FILE: /data/session.key  # only when rolling back to 0.3.8-0.3.11
     volumes:
       - twitch-miner-data:/data
 

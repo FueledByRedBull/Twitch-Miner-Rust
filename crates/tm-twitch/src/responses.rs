@@ -1,14 +1,20 @@
+use std::collections::{BTreeSet, HashMap};
+
 use serde::de::DeserializeOwned;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use tm_domain::{
+    EarnedBadge, RewardCampaignSummary, RewardGroupGoal, RewardGroupProgress,
+    RewardProgressSnapshot,
+};
 
 use crate::types::{
     campaign_is_unlinked, campaign_requires_link, ArchivedVideo, ArchivedVideosData,
     AvailableDropsData, ChannelPointsContext, ClaimBonusOutcome, ClaimDropOutcome,
     ClaimedDropReward, CommunityGoalContributionData, DropCatalogCampaign, DropCatalogData,
     FollowersData, GameDirectoryData, GqlResponse, InventoryData, InventoryDrop, InventorySnapshot,
-    RecentClip, RecentClipsData, RewardListData, StreamInfo, StreamInfoData, TwitchClientError,
-    UserContributionData, WatchStreakMilestone,
+    RecentClip, RecentClipsData, RewardCampaignsData, RewardListData, RewardProgressData,
+    StreamInfo, StreamInfoData, TwitchClientError, UserContributionData, WatchStreakMilestone,
 };
 
 pub(crate) fn is_persisted_query_not_found(payload: &serde_json::Value) -> bool {
@@ -772,4 +778,202 @@ fn inventory_campaign_drops(
         });
     }
     Ok(drops)
+}
+
+const MAX_REWARD_CAMPAIGNS: usize = 500;
+const MAX_REWARD_GROUPS_PER_CAMPAIGN: usize = 64;
+const MAX_EARNED_BADGES: usize = 5_000;
+
+pub(crate) fn payload_has_integrity_error(payload: &serde_json::Value) -> bool {
+    payload
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|errors| {
+            errors.iter().any(|error| {
+                error
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(is_integrity_message)
+            })
+        })
+}
+
+pub(crate) fn reward_campaigns_from_typed(
+    data: RewardCampaignsData,
+) -> Result<Vec<RewardCampaignSummary>, TwitchClientError> {
+    let campaigns = data.campaigns.unwrap_or_default();
+    if campaigns.len() > MAX_REWARD_CAMPAIGNS {
+        return Err(TwitchClientError::InvalidField(
+            "data.rewardCampaignsAvailableToUser",
+        ));
+    }
+    let mut out = Vec::with_capacity(campaigns.len());
+    for campaign in campaigns {
+        let id = required_text(campaign.id, "data.rewardCampaignsAvailableToUser.id")?;
+        let name = campaign.name.unwrap_or_default().trim().to_string();
+        let parse_dt =
+            |raw: Option<&str>| raw.and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok());
+        let raw_groups = campaign.reward_groups.unwrap_or_default();
+        if raw_groups.len() > MAX_REWARD_GROUPS_PER_CAMPAIGN {
+            return Err(TwitchClientError::InvalidField(
+                "data.rewardCampaignsAvailableToUser.rewardGroups",
+            ));
+        }
+        let mut groups = Vec::with_capacity(raw_groups.len());
+        for group in raw_groups {
+            let group_id = required_text(
+                group.id,
+                "data.rewardCampaignsAvailableToUser.rewardGroups.id",
+            )?;
+            let req = group.unlock_requirements;
+            let minute_watched_goal = req
+                .as_ref()
+                .and_then(|r| r.minute_watched_goal)
+                .unwrap_or(0)
+                .max(0);
+            let subs_goal = req.as_ref().and_then(|r| r.subs_goal).unwrap_or(0).max(0);
+            let reward_names = group
+                .rewards
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| item.name.map(|n| n.trim().to_string()))
+                .filter(|name| !name.is_empty())
+                .collect();
+            groups.push(RewardGroupGoal {
+                id: group_id,
+                minute_watched_goal,
+                subs_goal,
+                reward_names,
+            });
+        }
+        out.push(RewardCampaignSummary {
+            id,
+            name,
+            is_sitewide: campaign.is_sitewide.unwrap_or(false),
+            game_name: campaign
+                .game
+                .and_then(|g| g.display_name)
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty()),
+            starts_at: parse_dt(campaign.starts_at.as_deref()),
+            ends_at: parse_dt(campaign.ends_at.as_deref()),
+            groups,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn reward_progress_from_typed<S: std::hash::BuildHasher>(
+    data: RewardProgressData,
+    goal_lookup: &HashMap<(String, String), i64, S>,
+) -> Result<RewardProgressSnapshot, TwitchClientError> {
+    let mut in_progress = Vec::new();
+    let mut completed_campaign_ids = BTreeSet::new();
+
+    if let Some(inventory) = data.current_user.and_then(|user| user.inventory) {
+        let campaigns = inventory.in_progress.unwrap_or_default();
+        if campaigns.len() > MAX_REWARD_CAMPAIGNS {
+            return Err(TwitchClientError::InvalidField(
+                "data.currentUser.inventory.viewerRewardDropCampaignsInProgress",
+            ));
+        }
+        for campaign in campaigns {
+            let campaign_id = required_text(
+                campaign.id,
+                "data.currentUser.inventory.viewerRewardDropCampaignsInProgress.id",
+            )?;
+            let groups = campaign.reward_groups.unwrap_or_default();
+            if groups.len() > MAX_REWARD_GROUPS_PER_CAMPAIGN {
+                return Err(TwitchClientError::InvalidField(
+                    "data.currentUser.inventory.viewerRewardDropCampaignsInProgress.rewardGroups",
+                ));
+            }
+            for group in groups {
+                let group_id = required_text(
+                    group.id,
+                    "data.currentUser.inventory.viewerRewardDropCampaignsInProgress.rewardGroups.id",
+                )?;
+                let self_data = group.self_data;
+                let status = self_data
+                    .as_ref()
+                    .and_then(|s| s.status.as_deref())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let current_minutes_watched = self_data
+                    .as_ref()
+                    .and_then(|s| s.current_minutes_watched)
+                    .unwrap_or(0)
+                    .max(0);
+                let goal_minutes = goal_lookup
+                    .get(&(campaign_id.clone(), group_id.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                in_progress.push(RewardGroupProgress {
+                    campaign_id: campaign_id.clone(),
+                    group_id,
+                    status,
+                    current_minutes_watched,
+                    goal_minutes,
+                });
+            }
+        }
+        let completed = inventory.completed.unwrap_or_default();
+        if completed.len() > MAX_REWARD_CAMPAIGNS {
+            return Err(TwitchClientError::InvalidField(
+                "data.currentUser.inventory.completedRewardCampaigns",
+            ));
+        }
+        for item in completed {
+            let id = required_text(
+                item.id,
+                "data.currentUser.inventory.completedRewardCampaigns.id",
+            )?;
+            completed_campaign_ids.insert(id);
+        }
+    }
+
+    let mut earned_badges = Vec::new();
+    if let Some(badges) = data.channel_viewer.and_then(|viewer| viewer.earned_badges) {
+        if badges.len() > MAX_EARNED_BADGES {
+            return Err(TwitchClientError::InvalidField(
+                "data.channelViewer.earnedBadges",
+            ));
+        }
+        for badge in badges {
+            let set_id = required_text(badge.set_id, "data.channelViewer.earnedBadges.setID")?;
+            let version = required_text(badge.version, "data.channelViewer.earnedBadges.version")?;
+            let title = badge.title.unwrap_or_default().trim().to_string();
+            earned_badges.push(EarnedBadge {
+                set_id,
+                version,
+                title,
+            });
+        }
+    }
+
+    Ok(RewardProgressSnapshot {
+        in_progress,
+        completed_campaign_ids,
+        earned_badges,
+    })
+}
+
+/// Parses a raw GraphQL JSON payload for `RewardCampaigns`. Exposed for tests
+/// and fuzz targets.
+pub fn parse_reward_campaigns_json(
+    payload: &serde_json::Value,
+) -> Result<Vec<RewardCampaignSummary>, TwitchClientError> {
+    let data: RewardCampaignsData = decode_gql_data(payload, "RewardCampaigns")?;
+    reward_campaigns_from_typed(data)
+}
+
+/// Parses a raw GraphQL JSON payload for `RewardProgress`. Exposed for tests
+/// and fuzz targets.
+pub fn parse_reward_progress_json<S: std::hash::BuildHasher>(
+    payload: &serde_json::Value,
+    goal_lookup: &HashMap<(String, String), i64, S>,
+) -> Result<RewardProgressSnapshot, TwitchClientError> {
+    let data: RewardProgressData = decode_gql_data(payload, "RewardProgress")?;
+    reward_progress_from_typed(data, goal_lookup)
 }
