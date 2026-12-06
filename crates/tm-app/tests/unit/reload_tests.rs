@@ -891,6 +891,8 @@ async fn harness(edit: impl FnOnce(&mut Value)) -> Harness {
         observability: observability.clone(),
         health,
         transports,
+        drop_coordinator: None,
+        wake: None,
     });
     Harness {
         directory,

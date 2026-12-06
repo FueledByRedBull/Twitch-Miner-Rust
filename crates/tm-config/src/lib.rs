@@ -54,6 +54,19 @@ pub struct AppPaths {
     pub config_path: PathBuf,
 }
 
+impl AppPaths {
+    /// Resolves the isolated data directory and configuration file for one
+    /// account under `<work_dir>/accounts/<id>/`.
+    #[must_use]
+    pub fn account(&self, id: &str) -> Self {
+        let account_dir = self.work_dir.join("accounts").join(id);
+        Self {
+            config_path: account_dir.join("config.json"),
+            work_dir: account_dir,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveAppPathsInput {
     pub config_flag: Option<PathBuf>,
@@ -139,6 +152,112 @@ pub enum LogFormat {
 pub struct DiscordConfig {
     pub webhook_api: String,
     pub events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropPreferences {
+    #[serde(default)]
+    pub campaign_priority: Vec<String>,
+    #[serde(default)]
+    pub reward_priority: Vec<String>,
+    #[serde(default)]
+    pub campaign_exclude: Vec<String>,
+    #[serde(default)]
+    pub reward_exclude: Vec<String>,
+}
+
+impl DropPreferences {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.campaign_priority.is_empty()
+            && self.reward_priority.is_empty()
+            && self.campaign_exclude.is_empty()
+            && self.reward_exclude.is_empty()
+    }
+}
+
+const fn default_integrity_timeout_seconds() -> u64 {
+    60
+}
+
+const fn default_integrity_min_interval_minutes() -> u64 {
+    30
+}
+
+/// Opt-in external argv hook invoked only after Twitch refuses a GraphQL
+/// request with `failed integrity check`. No shell is ever spawned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrityHelperConfig {
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default = "default_integrity_timeout_seconds")]
+    pub timeout_seconds: u64,
+    #[serde(default = "default_integrity_min_interval_minutes")]
+    pub min_interval_minutes: u64,
+}
+
+impl Default for IntegrityHelperConfig {
+    fn default() -> Self {
+        Self {
+            command: Vec::new(),
+            timeout_seconds: default_integrity_timeout_seconds(),
+            min_interval_minutes: default_integrity_min_interval_minutes(),
+        }
+    }
+}
+
+impl IntegrityHelperConfig {
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        !self.command.is_empty()
+    }
+}
+
+fn default_web_ui_bind() -> String {
+    String::from("127.0.0.1:8787")
+}
+
+/// Opt-in authenticated HTTP/SSE dashboard configuration. Disabled by default.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebUiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_web_ui_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub password_hash: String,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+}
+
+impl Default for WebUiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_web_ui_bind(),
+            password_hash: String::new(),
+            allowed_hosts: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for WebUiConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WebUiConfig")
+            .field("enabled", &self.enabled)
+            .field("bind", &self.bind)
+            .field(
+                "password_hash",
+                &if self.password_hash.trim().is_empty() {
+                    "<unset>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish()
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,7 +355,17 @@ pub struct ConfigFile {
     #[serde(default)]
     pub drop_discovery_games: Vec<String>,
     #[serde(default)]
+    pub drop_preferences: DropPreferences,
+    #[serde(default)]
     pub streak_discovery_games: Vec<String>,
+    #[serde(default)]
+    pub track_rewards: bool,
+    #[serde(default)]
+    pub integrity_helper: IntegrityHelperConfig,
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    #[serde(default)]
+    pub web_ui: WebUiConfig,
     #[serde(default)]
     pub log_format: LogFormat,
     /// Also send the device-login URL and code through the notifiers.
@@ -301,7 +430,26 @@ pub fn default_config_value() -> Value {
         "followers_order": "DESC",
         "drop_account_link": "linked",
         "drop_discovery_games": [],
+        "drop_preferences": {
+            "campaign_priority": [],
+            "reward_priority": [],
+            "campaign_exclude": [],
+            "reward_exclude": []
+        },
         "streak_discovery_games": [],
+        "track_rewards": false,
+        "integrity_helper": {
+            "command": [],
+            "timeout_seconds": 60,
+            "min_interval_minutes": 30
+        },
+        "accounts": [],
+        "web_ui": {
+            "enabled": false,
+            "bind": "127.0.0.1:8787",
+            "password_hash": "",
+            "allowed_hosts": []
+        },
         "log_format": "text",
         "notify_device_login": false,
         "proxy": "",
@@ -468,11 +616,23 @@ pub fn validate_config(config: &ConfigFile) -> Result<(), ConfigError> {
     validate_notification_urls(config)?;
     config.proxy.network_policy()?;
     let username = config.username.trim().to_lowercase();
-    if username.is_empty() || username == "your-twitch-username" {
-        return Err(ConfigError::Validation(String::from(
-            "config.username must be set to a Twitch username",
-        )));
+    if config.accounts.is_empty() {
+        if username.is_empty() || username == "your-twitch-username" {
+            return Err(ConfigError::Validation(String::from(
+                "config.username must be set to a Twitch username",
+            )));
+        }
+    } else {
+        if !username.is_empty() && username != "your-twitch-username" {
+            return Err(ConfigError::Validation(String::from(
+                "config.username must be left as the placeholder when config.accounts is set; put per-account usernames in accounts/<id>/config.json",
+            )));
+        }
+        validate_accounts_list(&config.accounts)?;
     }
+    validate_drop_preferences(&config.drop_preferences)?;
+    validate_integrity_helper(&config.integrity_helper)?;
+    validate_web_ui(&config.web_ui)?;
     validate_required_enum(
         "config.chat_presence",
         &config.chat_presence,
@@ -506,6 +666,123 @@ pub fn validate_config(config: &ConfigFile) -> Result<(), ConfigError> {
             &format!("config.streamer_overrides.{login}.bet"),
             &override_settings.bet,
         )?;
+    }
+    Ok(())
+}
+
+/// Validates an individual multi-account identifier (`^[a-z0-9_]{1,25}$`).
+#[must_use]
+pub fn is_valid_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 25
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn validate_accounts_list(accounts: &[String]) -> Result<(), ConfigError> {
+    if accounts.len() > 8 {
+        return Err(ConfigError::Validation(String::from(
+            "config.accounts supports at most 8 accounts",
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (index, id) in accounts.iter().enumerate() {
+        if !is_valid_account_id(id) {
+            return Err(ConfigError::Validation(format!(
+                "config.accounts[{index}] must be 1-25 lowercase ASCII letters, digits, or underscores"
+            )));
+        }
+        if !seen.insert(id.as_str()) {
+            return Err(ConfigError::Validation(format!(
+                "config.accounts contains duplicate account id {id:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_drop_preferences(prefs: &DropPreferences) -> Result<(), ConfigError> {
+    for (field, list) in [
+        ("campaign_priority", &prefs.campaign_priority),
+        ("reward_priority", &prefs.reward_priority),
+        ("campaign_exclude", &prefs.campaign_exclude),
+        ("reward_exclude", &prefs.reward_exclude),
+    ] {
+        if list.len() > 64 {
+            return Err(ConfigError::Validation(format!(
+                "config.drop_preferences.{field} must contain at most 64 entries"
+            )));
+        }
+        for (index, item) in list.iter().enumerate() {
+            let trimmed = item.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(ConfigError::Validation(format!(
+                    "config.drop_preferences.{field}[{index}] must be 1-128 non-control characters"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_integrity_helper(helper: &IntegrityHelperConfig) -> Result<(), ConfigError> {
+    if !(5..=300).contains(&helper.timeout_seconds) {
+        return Err(ConfigError::Validation(String::from(
+            "config.integrity_helper.timeout_seconds must be between 5 and 300",
+        )));
+    }
+    if !(10..=1440).contains(&helper.min_interval_minutes) {
+        return Err(ConfigError::Validation(String::from(
+            "config.integrity_helper.min_interval_minutes must be between 10 and 1440",
+        )));
+    }
+    if helper.command.is_empty() {
+        return Ok(());
+    }
+    if helper.command.len() > 16 {
+        return Err(ConfigError::Validation(String::from(
+            "config.integrity_helper.command must contain at most 16 arguments",
+        )));
+    }
+    if !Path::new(&helper.command[0]).is_absolute() {
+        return Err(ConfigError::Validation(String::from(
+            "config.integrity_helper.command[0] must be an absolute path",
+        )));
+    }
+    for (index, arg) in helper.command.iter().enumerate() {
+        if arg.is_empty() || arg.len() > 512 || arg.bytes().any(|byte| byte == 0) {
+            return Err(ConfigError::Validation(format!(
+                "config.integrity_helper.command[{index}] must be 1-512 non-null bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_web_ui(web_ui: &WebUiConfig) -> Result<(), ConfigError> {
+    if web_ui.bind.trim().parse::<std::net::SocketAddr>().is_err() {
+        return Err(ConfigError::Validation(String::from(
+            "config.web_ui.bind must be a valid host:port socket address (e.g. 127.0.0.1:8787)",
+        )));
+    }
+    if web_ui.allowed_hosts.len() > 32 {
+        return Err(ConfigError::Validation(String::from(
+            "config.web_ui.allowed_hosts must contain at most 32 entries",
+        )));
+    }
+    for (index, host) in web_ui.allowed_hosts.iter().enumerate() {
+        let trimmed = host.trim();
+        if trimmed.is_empty() || trimmed.len() > 255 || trimmed.chars().any(char::is_control) {
+            return Err(ConfigError::Validation(format!(
+                "config.web_ui.allowed_hosts[{index}] must be a non-empty host[:port] without control characters"
+            )));
+        }
+    }
+    if web_ui.enabled && web_ui.password_hash.trim().is_empty() {
+        return Err(ConfigError::Validation(String::from(
+            "config.web_ui.password_hash is required when config.web_ui.enabled is true (generate one with --hash-web-password)",
+        )));
     }
     Ok(())
 }
@@ -986,7 +1263,12 @@ const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "followers_order",
     "drop_account_link",
     "drop_discovery_games",
+    "drop_preferences",
     "streak_discovery_games",
+    "track_rewards",
+    "integrity_helper",
+    "accounts",
+    "web_ui",
     "log_format",
     "notify_device_login",
     "proxy",
@@ -1019,12 +1301,25 @@ const DISCORD_CONFIG_KEYS: &[&str] = &["webhook_api", "events"];
 const OPT_IN_TOP_LEVEL_KEYS: &[&str] = &[
     "drop_account_link",
     "drop_discovery_games",
+    "drop_preferences",
     "streak_discovery_games",
+    "track_rewards",
+    "integrity_helper",
+    "accounts",
+    "web_ui",
     "log_format",
     "notify_device_login",
     "proxy",
     "webhook",
 ];
+const DROP_PREFERENCES_KEYS: &[&str] = &[
+    "campaign_priority",
+    "reward_priority",
+    "campaign_exclude",
+    "reward_exclude",
+];
+const INTEGRITY_HELPER_KEYS: &[&str] = &["command", "timeout_seconds", "min_interval_minutes"];
+const WEB_UI_KEYS: &[&str] = &["enabled", "bind", "password_hash", "allowed_hosts"];
 const WEBHOOK_CONFIG_KEYS: &[&str] = &["url", "events"];
 const STREAMER_OVERRIDE_KEYS: &[&str] = &[
     "make_predictions",
@@ -1047,6 +1342,19 @@ fn validate_known_keys(value: &Value) -> Result<(), ConfigError> {
     };
 
     validate_keys(root, "config", TOP_LEVEL_CONFIG_KEYS)?;
+    validate_nested_keys(
+        root,
+        "drop_preferences",
+        "config.drop_preferences",
+        DROP_PREFERENCES_KEYS,
+    )?;
+    validate_nested_keys(
+        root,
+        "integrity_helper",
+        "config.integrity_helper",
+        INTEGRITY_HELPER_KEYS,
+    )?;
+    validate_nested_keys(root, "web_ui", "config.web_ui", WEB_UI_KEYS)?;
     validate_nested_keys(root, "privacy", "config.privacy", PRIVACY_CONFIG_KEYS)?;
     validate_nested_keys(root, "discord", "config.discord", DISCORD_CONFIG_KEYS)?;
     validate_nested_keys(root, "webhook", "config.webhook", WEBHOOK_CONFIG_KEYS)?;

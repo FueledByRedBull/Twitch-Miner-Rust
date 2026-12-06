@@ -84,8 +84,13 @@ pub(crate) const SETTING_RULES: &[Rule] = &[
     restart("followers_order", true),
     restart("drop_account_link", true),
     restart("drop_discovery_games", true),
+    live("drop_preferences", false),
     // Live because the config-watch task reads the running value at each check.
     live("streak_discovery_games", true),
+    restart("track_rewards", true),
+    restart("integrity_helper", false),
+    restart("accounts", false),
+    restart("web_ui", false),
     restart("log_format", true),
     restart("notify_device_login", true),
     restart("proxy", false),
@@ -100,10 +105,18 @@ pub(crate) const SETTING_RULES: &[Rule] = &[
 /// Sections reported field by field. Only the fields of `bet`, `privacy`,
 /// `discord` and `webhook` are compared this way; `bet.filter_condition` stays
 /// one value.
-const SECTIONS: &[&str] = &["bet", "privacy", "discord", "webhook"];
+const SECTIONS: &[&str] = &[
+    "bet",
+    "drop_preferences",
+    "integrity_helper",
+    "privacy",
+    "discord",
+    "webhook",
+    "web_ui",
+];
 
 /// Fields that hold a secret even inside a section whose other fields are shown.
-const SECRET_FIELDS: &[&str] = &["discord.webhook_api", "webhook.url"];
+const SECRET_FIELDS: &[&str] = &["discord.webhook_api", "webhook.url", "web_ui.password_hash"];
 
 /// Lists every setting that differs between the running configuration and a
 /// newly read one, in schema order.

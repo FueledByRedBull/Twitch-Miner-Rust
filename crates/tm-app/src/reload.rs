@@ -38,7 +38,7 @@ use crate::startup::{bootstrap_streamer, is_permanent_streamer_failure, load_tar
 use crate::status::{unix_now_infallible, HealthTracker};
 use crate::streak_cache::StreakCache;
 use crate::tasks::TransportController;
-use crate::utilities::{sleep_or_stop, time_now};
+use crate::utilities::time_now;
 
 pub(crate) const TASK_NAME: &str = "config-watch";
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(30);
@@ -444,6 +444,8 @@ pub(crate) struct ConfigWatchContext {
     pub(crate) observability: AppObservability,
     pub(crate) health: HealthTracker,
     pub(crate) transports: Arc<TransportController>,
+    pub(crate) drop_coordinator: Option<crate::drops::DropClaimCoordinator>,
+    pub(crate) wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct ConfigWatcher {
@@ -467,21 +469,26 @@ pub(crate) fn spawn_config_watch_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let health = context.health.clone();
+        let wake = context.wake.clone();
         let mut watcher = ConfigWatcher::new(context);
         loop {
             // A reload cut short by shutdown leaves the runtime and the
             // transports consistent: its one state change is a single command.
             tokio::select! {
                 () = watcher.tick(Instant::now()) => {}
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        return;
-                    }
-                }
+                () = crate::utilities::stopped(&mut stop) => return,
             }
             health.success(TASK_NAME);
-            if sleep_or_stop(&mut stop, CHECK_INTERVAL).await {
-                return;
+            let wake_fut = async {
+                match wake.as_ref() {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                () = crate::utilities::stopped(&mut stop) => return,
+                () = wake_fut => {}
+                () = tokio::time::sleep(CHECK_INTERVAL) => {}
             }
         }
     })
@@ -866,6 +873,9 @@ impl ConfigWatcher {
 
         // Past the commit point nothing below can fail.
         self.context.observability.apply_live_config(&next);
+        if let Some(coordinator) = self.context.drop_coordinator.as_ref() {
+            coordinator.set_preferences(next.drop_preferences.clone());
+        }
         match merge_live_settings(&self.context.running, &next) {
             Ok(mut merged) => {
                 if held.contains(&"claim_drops") {

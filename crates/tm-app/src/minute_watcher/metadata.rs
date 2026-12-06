@@ -183,15 +183,32 @@ pub(super) async fn refresh_watch_selection_metadata_inner(
                         }
                     }
                     inventory_drops = Some(snapshot.drops.clone());
-                    let catalog =
-                        drop_catalog_for_link_check(twitch, claim_coordinator.account_link()).await;
+                    claim_coordinator.observe_inventory_progress(&snapshot.drops);
+                    if let Some(health) = health.as_ref() {
+                        health.set_drops_benched(
+                            claim_coordinator.benched_status(std::time::Instant::now()),
+                        );
+                    }
+                    let preferences = claim_coordinator.preferences();
+                    let catalog = drop_catalog_for_link_check(
+                        twitch,
+                        claim_coordinator.account_link(),
+                        !preferences.campaign_exclude.is_empty(),
+                    )
+                    .await;
                     let link_excluded = crate::drops::link_excluded_campaign_ids(
                         &snapshot,
                         &catalog,
                         claim_coordinator.account_link(),
                     );
+                    let pref_excluded = crate::drops::preference_excluded_campaign_ids(
+                        &snapshot,
+                        &catalog,
+                        &preferences,
+                    );
                     let mut excluded = excluded_drop_campaign_ids(snapshot);
                     excluded.extend(link_excluded);
+                    excluded.extend(pref_excluded);
                     excluded
                 }
                 Err(error) => {
@@ -224,7 +241,7 @@ pub(super) async fn refresh_watch_selection_metadata_inner(
         let observability = observability.clone();
         let streamer = streamer.clone();
         let excluded_campaign_ids = Arc::clone(&excluded_campaign_ids);
-        let benched = claim_coordinator.is_benched(&streamer.channel_id, std::time::Instant::now());
+        let claim_coordinator = claim_coordinator.clone();
         let inventory_drops = Arc::clone(&inventory_drops);
         refreshes.spawn(async move {
             let previous_game = streamer_game_name(&streamer);
@@ -286,7 +303,7 @@ pub(super) async fn refresh_watch_selection_metadata_inner(
                     &excluded_campaign_ids,
                     inventory_drops,
                     now,
-                    benched,
+                    &claim_coordinator,
                 )
                 .await?;
             }
@@ -312,8 +329,9 @@ pub(super) async fn refresh_watch_selection_metadata_inner(
 async fn drop_catalog_for_link_check(
     twitch: &TwitchClient,
     account_link: tm_config::DropAccountLink,
+    need_names: bool,
 ) -> Vec<tm_twitch::DropCatalogCampaign> {
-    if account_link == tm_config::DropAccountLink::All {
+    if account_link == tm_config::DropAccountLink::All && !need_names {
         return Vec::new();
     }
     twitch
@@ -382,18 +400,19 @@ async fn refresh_drop_campaign_eligibility(
     excluded_campaign_ids: &HashSet<String>,
     inventory_drops: &[tm_twitch::InventoryDrop],
     now: OffsetDateTime,
-    benched: bool,
+    claim_coordinator: &crate::drops::DropClaimCoordinator,
 ) -> Result<()> {
     if !streamer.settings.farm_drops {
         return Ok(());
     }
 
+    let now_instant = std::time::Instant::now();
     let has_game = !info.game_name.trim().is_empty()
         && info
             .game_id
             .as_deref()
             .is_some_and(|game_id| !game_id.trim().is_empty());
-    if !has_game || benched {
+    if !has_game || claim_coordinator.is_benched(&streamer.channel_id, now_instant) {
         runtime
             .set_drop_campaign_eligibility_if_current(
                 streamer.channel_id.clone(),
@@ -414,10 +433,22 @@ async fn refresh_drop_campaign_eligibility(
                 streamer.username
             )
         })?;
-    let (eligible, target) = crate::drops::channel_drop_target(
+    let active_campaigns: Vec<String> = campaign_ids
+        .into_iter()
+        .filter(|campaign_id| {
+            !claim_coordinator.is_benched_for_campaign(
+                &streamer.channel_id,
+                campaign_id,
+                now_instant,
+            )
+        })
+        .collect();
+    let preferences = claim_coordinator.preferences();
+    let (eligible, target) = crate::drops::channel_drop_target_with_preferences(
         inventory_drops,
-        &campaign_ids,
+        &active_campaigns,
         excluded_campaign_ids,
+        &preferences,
         now,
     );
     runtime

@@ -388,3 +388,27 @@ pub fn contribute_community_goal(
         }),
     )
 }
+
+const REWARD_CAMPAIGNS_QUERY: &str = "query RewardCampaigns { rewardCampaignsAvailableToUser { id name startsAt endsAt isSitewide game { id displayName } rewardGroups { id unlockRequirements { minuteWatchedGoal subsGoal } rewards { id name } } } }";
+const REWARD_PROGRESS_QUERY: &str = "query RewardProgress($login: String!) { currentUser { inventory { viewerRewardDropCampaignsInProgress { id rewardGroups { id self { status currentMinutesWatched } } } completedRewardCampaigns { id } } } channelViewer(userLogin: $login, channelLogin: $login) { earnedBadges { setID version title } } }";
+
+/// Read-only raw GraphQL query for active global reward/quest campaigns.
+#[must_use]
+pub fn reward_campaigns_query() -> Value {
+    json!({
+        "operationName": "RewardCampaigns",
+        "query": REWARD_CAMPAIGNS_QUERY,
+        "variables": {}
+    })
+}
+
+/// Read-only raw GraphQL query for account reward-group progress and earned
+/// global badges.
+#[must_use]
+pub fn reward_progress_query(login: &str) -> Value {
+    json!({
+        "operationName": "RewardProgress",
+        "query": REWARD_PROGRESS_QUERY,
+        "variables": { "login": login.to_lowercase() }
+    })
+}

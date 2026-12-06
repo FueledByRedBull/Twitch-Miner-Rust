@@ -1501,3 +1501,70 @@ fn debug_output_redacts_the_proxy() {
         json!(PROXY_SECRET)
     );
 }
+
+#[test]
+fn v040_opt_in_keys_validate_and_are_never_written_into_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let legacy = json!({
+        "config_schema_version": 1,
+        "username": "alice",
+        "streamers": ["bob"]
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+    let loaded = load_or_create_config(&path).unwrap();
+    assert!(loaded.drop_preferences.is_empty());
+    assert!(!loaded.track_rewards);
+    assert!(!loaded.integrity_helper.is_configured());
+    assert!(loaded.accounts.is_empty());
+    assert!(!loaded.web_ui.enabled);
+
+    let on_disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for key in [
+        "drop_preferences",
+        "track_rewards",
+        "integrity_helper",
+        "accounts",
+        "web_ui",
+    ] {
+        assert!(
+            on_disk.get(key).is_none(),
+            "opt-in key {key} must not be written into existing files"
+        );
+    }
+
+    // Rejects invalid integrity helper (relative command path)
+    let bad_helper = ConfigFile {
+        username: String::from("alice"),
+        integrity_helper: IntegrityHelperConfig {
+            command: vec![String::from("relative-helper")],
+            ..IntegrityHelperConfig::default()
+        },
+        ..ConfigFile::default()
+    };
+    assert!(validate_config(&bad_helper).is_err());
+
+    // Rejects enabled web_ui without password_hash
+    let bad_web = ConfigFile {
+        username: String::from("alice"),
+        web_ui: WebUiConfig {
+            enabled: true,
+            ..WebUiConfig::default()
+        },
+        ..ConfigFile::default()
+    };
+    assert!(validate_config(&bad_web).is_err());
+
+    // Accepts multi-account root when username stays placeholder
+    let mut multi = ConfigFile {
+        accounts: vec![String::from("main"), String::from("alt_1")],
+        ..ConfigFile::default()
+    };
+    assert!(validate_config(&multi).is_ok());
+
+    // Rejects duplicate or malformed account id
+    multi.accounts = vec![String::from("Bad-Id")];
+    assert!(validate_config(&multi).is_err());
+    multi.accounts = vec![String::from("dup"), String::from("dup")];
+    assert!(validate_config(&multi).is_err());
+}

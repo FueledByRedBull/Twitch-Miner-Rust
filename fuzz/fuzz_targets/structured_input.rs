@@ -21,6 +21,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = tm_twitch::validate_claim_bonus_response(&value);
     let _ = tm_twitch::validate_claim_drop_response(&value);
     let _ = tm_twitch::validate_community_goal_response(&value);
+    let _ = tm_twitch::parse_reward_campaigns_json(&value);
+    let _ = tm_twitch::parse_reward_progress_json(&value, &std::collections::HashMap::new());
 
     if let Ok(config) = serde_json::from_value::<tm_config::ConfigFile>(value) {
         let _ = tm_config::validate_config(&config);

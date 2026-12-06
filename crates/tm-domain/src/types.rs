@@ -824,20 +824,84 @@ mod tests {
     }
 }
 
+/// Default rank for Drop targets not explicitly listed in user `drop_preferences`.
+pub const DEFAULT_DROP_RANK: u16 = u16::MAX;
+
+/// Coarse slack urgency bucket for Drop campaigns so expiring-soon targets
+/// outrank distant ones without causing minute-by-minute ping-pong thrashing
+/// between equal-deadline channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DropUrgencyTier {
+    /// Two hours or less of spare time before the reward becomes infeasible.
+    Critical = 0,
+    /// Up to 12 hours of spare time.
+    Urgent = 1,
+    /// Up to 48 hours of spare time.
+    Soon = 2,
+    /// More than 48 hours of spare time.
+    Normal = 3,
+}
+
 /// A currently earnable reward on this channel, validated against its campaign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DropWatchTarget {
     pub ends_at: OffsetDateTime,
     pub remaining_minutes: i64,
     pub observed_at: OffsetDateTime,
+    /// Explicit user priority rank from `drop_preferences` (`0` = highest,
+    /// [`DEFAULT_DROP_RANK`] = unlisted).
+    pub rank: u16,
 }
 
 impl DropWatchTarget {
+    #[must_use]
+    pub const fn new(
+        ends_at: OffsetDateTime,
+        remaining_minutes: i64,
+        observed_at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            ends_at,
+            remaining_minutes,
+            observed_at,
+            rank: DEFAULT_DROP_RANK,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_rank(mut self, rank: u16) -> Self {
+        self.rank = rank;
+        self
+    }
+
+    /// Spare seconds remaining after subtracting the required watch minutes.
+    #[must_use]
+    pub fn slack_seconds(self, now: OffsetDateTime) -> i64 {
+        (self.ends_at - now)
+            .whole_seconds()
+            .saturating_sub(self.remaining_minutes.saturating_mul(60))
+    }
+
+    /// Coarse urgency tier derived from [`Self::slack_seconds`].
+    #[must_use]
+    pub fn urgency_tier(self, now: OffsetDateTime) -> DropUrgencyTier {
+        let slack = self.slack_seconds(now);
+        if slack <= 2 * 60 * 60 {
+            DropUrgencyTier::Critical
+        } else if slack <= 12 * 60 * 60 {
+            DropUrgencyTier::Urgent
+        } else if slack <= 48 * 60 * 60 {
+            DropUrgencyTier::Soon
+        } else {
+            DropUrgencyTier::Normal
+        }
+    }
+
     #[must_use]
     pub fn feasible_at(self, now: OffsetDateTime) -> bool {
         self.remaining_minutes > 0
             && now >= self.observed_at
             && now - self.observed_at <= time::Duration::minutes(10)
-            && (self.ends_at - now).whole_seconds() >= self.remaining_minutes.saturating_mul(60)
+            && self.slack_seconds(now) >= 0
     }
 }

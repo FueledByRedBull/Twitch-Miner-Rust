@@ -3116,3 +3116,85 @@ fn drop_session_and_directory_fixtures() {
         vec![String::from("alice")]
     );
 }
+
+#[test]
+fn client_integrity_validates_redacts_and_expires() {
+    let client = TwitchClient::with_client_and_endpoints(
+        reqwest::Client::new(),
+        "token",
+        "ua",
+        TwitchEndpoints::default(),
+    );
+    assert!(client.active_client_integrity().is_none());
+    assert!(client.set_client_integrity("", u64::MAX).is_err());
+    assert!(client.set_client_integrity("bad\ntoken", u64::MAX).is_err());
+
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    client
+        .set_client_integrity("v4.secret.integrity", future)
+        .unwrap();
+    assert_eq!(
+        client.active_client_integrity().as_deref(),
+        Some("v4.secret.integrity")
+    );
+    let debug = format!("{client:?}");
+    assert!(!debug.contains("v4.secret.integrity"));
+
+    // Within the 60s expiry margin, the token is no longer attached.
+    client.set_client_integrity("v4.old.integrity", 10).unwrap();
+    assert!(client.active_client_integrity().is_none());
+}
+
+#[test]
+fn parses_reward_campaigns_and_progress_payloads() {
+    let campaigns_json = serde_json::json!({
+        "data": {
+            "rewardCampaignsAvailableToUser": [{
+                "id": "rc-1",
+                "name": "Winter Quest",
+                "isSitewide": true,
+                "game": { "displayName": "Rust" },
+                "rewardGroups": [{
+                    "id": "rg-1",
+                    "unlockRequirements": { "minuteWatchedGoal": 60, "subsGoal": 0 },
+                    "rewards": [{ "name": "Frost Badge" }]
+                }]
+            }]
+        }
+    });
+    let campaigns = crate::parse_reward_campaigns_json(&campaigns_json).unwrap();
+    assert_eq!(campaigns.len(), 1);
+    assert_eq!(campaigns[0].name, "Winter Quest");
+    assert_eq!(campaigns[0].groups[0].minute_watched_goal, 60);
+
+    let mut goals = std::collections::HashMap::new();
+    goals.insert((String::from("rc-1"), String::from("rg-1")), 60);
+    let progress_json = serde_json::json!({
+        "data": {
+            "currentUser": {
+                "inventory": {
+                    "viewerRewardDropCampaignsInProgress": [{
+                        "id": "rc-1",
+                        "rewardGroups": [{
+                            "id": "rg-1",
+                            "self": { "status": "IN_PROGRESS", "currentMinutesWatched": 30 }
+                        }]
+                    }],
+                    "completedRewardCampaigns": [{ "id": "rc-done" }]
+                }
+            },
+            "channelViewer": {
+                "earnedBadges": [{ "setID": "frost", "version": "1", "title": "Frost" }]
+            }
+        }
+    });
+    let snap = crate::parse_reward_progress_json(&progress_json, &goals).unwrap();
+    assert_eq!(snap.in_progress.len(), 1);
+    assert_eq!(snap.in_progress[0].percent(), Some(50));
+    assert!(snap.completed_campaign_ids.contains("rc-done"));
+    assert_eq!(snap.earned_badges.len(), 1);
+}

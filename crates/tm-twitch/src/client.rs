@@ -21,7 +21,8 @@ use crate::responses::{
     archived_videos_from_typed, available_drop_campaign_ids_from_typed,
     channel_points_context_from_typed, decode_gql_data, drop_catalog_from_typed,
     followers_page_from_typed, game_directory_logins_from_typed, inventory_snapshot_from_typed,
-    is_persisted_query_not_found, next_clips_cursor, recent_clips_from_typed,
+    is_persisted_query_not_found, next_clips_cursor, payload_has_integrity_error,
+    recent_clips_from_typed, reward_campaigns_from_typed, reward_progress_from_typed,
     stream_info_from_typed, user_contributions_from_typed, validate_make_prediction_response,
     validate_typed_claim_bonus_response, validate_typed_claim_drop_response,
     validate_typed_community_goal_response, watch_streak_milestone_from_typed,
@@ -32,8 +33,9 @@ use crate::types::{
     DropCatalogCampaign, DropCatalogData, DropSession, DropSessionData, EmptyMutationData,
     FollowersData, GameDirectoryData, GqlPersistedOperation, InventoryData, InventoryDrop,
     InventorySnapshot, LiveStatusData, MakePredictionData, PlaybackAccessTokenData, RecentClip,
-    RecentClipsData, RewardListData, StreamInfo, StreamInfoData, TwitchClientError,
-    TwitchEndpoints, UserContributionData, UserIdData, UserLoginData, WatchStreakMilestone,
+    RecentClipsData, RewardCampaignsData, RewardListData, RewardProgressData, StreamInfo,
+    StreamInfoData, TwitchClientError, TwitchEndpoints, UserContributionData, UserIdData,
+    UserLoginData, WatchStreakMilestone,
 };
 use crate::{operations, CLIENT_ID};
 
@@ -60,6 +62,8 @@ pub struct TwitchClient {
     device_id: String,
     user_agent: String,
     client_version: Mutex<CachedClientVersion>,
+    client_integrity: std::sync::RwLock<Option<(String, u64)>>,
+    integrity_refusals: tokio::sync::Notify,
     /// Keyed by channel login, so it is bounded by the channels ever watched.
     playback_playlists: Mutex<std::collections::HashMap<String, CachedMediaPlaylist>>,
     playback_full_preflights: AtomicU64,
@@ -84,6 +88,14 @@ impl fmt::Debug for TwitchClient {
             )
             .field("client_session", &"<redacted>")
             .field("device_id", &"<redacted>")
+            .field(
+                "client_integrity",
+                &self
+                    .client_integrity
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|_| "<redacted>")),
+            )
             .field("user_agent", &self.user_agent)
             .finish_non_exhaustive()
     }
@@ -233,6 +245,8 @@ impl TwitchClient {
                 fetched_at: None,
                 ttl: Duration::from_secs(10 * 60 * 60),
             }),
+            client_integrity: std::sync::RwLock::new(None),
+            integrity_refusals: tokio::sync::Notify::new(),
             playback_playlists: Mutex::default(),
             playback_full_preflights: AtomicU64::new(0),
             playback_cached_ticks: AtomicU64::new(0),
@@ -267,6 +281,77 @@ impl TwitchClient {
     #[must_use]
     pub fn user_agent(&self) -> &str {
         &self.user_agent
+    }
+
+    /// Stores a `Client-Integrity` token supplied by an opt-in renewal helper.
+    /// Rejects empty, oversized (> 8 KiB), or non-visible-ASCII tokens so a
+    /// buggy helper cannot inject malformed headers.
+    pub fn set_client_integrity(
+        &self,
+        token: &str,
+        expires_at_unix: u64,
+    ) -> Result<(), TwitchClientError> {
+        let trimmed = token.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 8 * 1024
+            || !trimmed.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        {
+            return Err(TwitchClientError::InvalidField("client_integrity"));
+        }
+        let mut guard = self
+            .client_integrity
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((trimmed.to_string(), expires_at_unix));
+        Ok(())
+    }
+
+    /// Returns the stored `Client-Integrity` token if it is unexpired with a
+    /// 60-second safety margin.
+    #[must_use]
+    pub fn active_client_integrity(&self) -> Option<String> {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default();
+        let guard = self
+            .client_integrity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().and_then(|(token, expires_at_unix)| {
+            (*expires_at_unix > now_unix.saturating_add(60)).then(|| token.clone())
+        })
+    }
+
+    /// Signalled whenever Twitch rejects a GraphQL request with an integrity error.
+    #[must_use]
+    pub fn integrity_refusals(&self) -> &tokio::sync::Notify {
+        &self.integrity_refusals
+    }
+
+    /// Fetches active global reward/quest campaigns using a read-only GQL query.
+    pub async fn fetch_reward_campaigns_typed(
+        &self,
+    ) -> Result<Vec<tm_domain::RewardCampaignSummary>, TwitchClientError> {
+        let payload = self
+            .post_gql_value(operations::reward_campaigns_query())
+            .await?;
+        let data: RewardCampaignsData = decode_gql_data(&payload, "RewardCampaigns")?;
+        reward_campaigns_from_typed(data)
+    }
+
+    /// Fetches account progress on reward/quest campaigns plus owned global
+    /// badges using a read-only GQL query.
+    pub async fn fetch_reward_progress_typed<S: std::hash::BuildHasher>(
+        &self,
+        login: &str,
+        goal_lookup: &std::collections::HashMap<(String, String), i64, S>,
+    ) -> Result<tm_domain::RewardProgressSnapshot, TwitchClientError> {
+        let payload = self
+            .post_gql_value(operations::reward_progress_query(login))
+            .await?;
+        let data: RewardProgressData = decode_gql_data(&payload, "RewardProgress")?;
+        reward_progress_from_typed(data, goal_lookup)
     }
 
     pub async fn update_client_version(&self) -> Result<String, TwitchClientError> {
@@ -1066,6 +1151,7 @@ impl TwitchClient {
         }
         let client_version = self.update_client_version().await?;
         let cookie = self.request_cookie_header(&self.endpoints.gql_url, cookie);
+        let integrity = self.active_client_integrity();
         let build_request = || {
             let mut request = self
                 .client
@@ -1078,22 +1164,32 @@ impl TwitchClient {
                 .header("X-Device-Id", self.device_id())
                 .header("Content-Type", "application/json")
                 .json(&payload);
+            if let Some(token) = integrity.as_deref() {
+                request = request.header("Client-Integrity", token);
+            }
             if let Some(cookie) = cookie.as_deref() {
                 request = request.header("Cookie", cookie);
             }
             request
         };
-        if retry_read_only {
-            return self.send_read_gql_value(build_request, "post gql").await;
+        let result = if retry_read_only {
+            self.send_read_gql_value(build_request, "post gql").await
+        } else {
+            let response = self.send_paced_gql(build_request()).await?;
+            if !response.status().is_success() {
+                return Err(TwitchClientError::UnexpectedStatus {
+                    status: response.status(),
+                    context: "post gql",
+                });
+            }
+            bounded_json(response).await
+        };
+        if let Ok(ref value) = result {
+            if payload_has_integrity_error(value) {
+                self.integrity_refusals.notify_one();
+            }
         }
-        let response = self.send_paced_gql(build_request()).await?;
-        if !response.status().is_success() {
-            return Err(TwitchClientError::UnexpectedStatus {
-                status: response.status(),
-                context: "post gql",
-            });
-        }
-        bounded_json(response).await
+        result
     }
 
     /// Every GQL attempt, retries included, takes a turn: at most

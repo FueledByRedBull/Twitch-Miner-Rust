@@ -55,6 +55,48 @@ struct RuntimeStatus {
     /// Absent from files written by earlier releases, like `earnings`.
     #[serde(default)]
     network: NetworkStatus,
+    /// Benched `(channel, campaign)` Drop stall cooldowns (anonymized keys only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    drops_benched: Vec<DropBenchStatus>,
+    /// Status of the opt-in external Client-Integrity renewal helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integrity_helper: Option<IntegrityHelperStatus>,
+    /// Read-only global Twitch badge/quest tracking summary (opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rewards: Option<RewardsStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct DropBenchStatus {
+    pub(crate) channel: String,
+    pub(crate) campaign: Option<String>,
+    pub(crate) until_unix: u64,
+    pub(crate) strikes: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct IntegrityHelperStatus {
+    pub(crate) configured: bool,
+    pub(crate) renewals: u64,
+    pub(crate) last_outcome: Option<String>,
+    pub(crate) last_run_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct RewardInProgressStatus {
+    pub(crate) campaign_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct RewardsStatus {
+    pub(crate) tracked: usize,
+    pub(crate) in_progress: Vec<RewardInProgressStatus>,
+    pub(crate) completed_today: u64,
+    pub(crate) badges_owned: usize,
 }
 
 /// Whether a proxy carries the connections, and its protocol. The address and
@@ -79,6 +121,11 @@ impl RuntimeStatus {
     fn for_support_bundle(mut self) -> Self {
         self.earnings = self.earnings.without_points();
         self.config_reload = self.config_reload.without_channels();
+        if let Some(rewards) = self.rewards.as_mut() {
+            for entry in &mut rewards.in_progress {
+                entry.name = None;
+            }
+        }
         self
     }
 }
@@ -158,9 +205,37 @@ pub(crate) struct HealthTracker {
     earnings: crate::earnings::EarningsTracker,
     reload: crate::reload::ReloadStatusTracker,
     network: Arc<Mutex<NetworkStatus>>,
+    drops_benched: Arc<Mutex<Vec<DropBenchStatus>>>,
+    integrity_helper: Arc<Mutex<Option<IntegrityHelperStatus>>>,
+    rewards: Arc<Mutex<Option<RewardsStatus>>>,
 }
 
 impl HealthTracker {
+    pub(crate) fn set_drops_benched(&self, benched: Vec<DropBenchStatus>) {
+        *crate::utilities::lock(&self.drops_benched) = benched;
+    }
+
+    pub(crate) fn set_integrity_helper_status(&self, status: IntegrityHelperStatus) {
+        *crate::utilities::lock(&self.integrity_helper) = Some(status);
+    }
+
+    pub(crate) fn record_integrity_helper_result(&self, outcome: &str, renewed: bool) {
+        let mut guard = crate::utilities::lock(&self.integrity_helper);
+        let status = guard.get_or_insert_with(|| IntegrityHelperStatus {
+            configured: true,
+            ..IntegrityHelperStatus::default()
+        });
+        status.configured = true;
+        if renewed {
+            status.renewals = status.renewals.saturating_add(1).min(MAX_COUNTER_VALUE);
+        }
+        status.last_outcome = Some(outcome.to_string());
+        status.last_run_unix = Some(unix_now_infallible());
+    }
+
+    pub(crate) fn set_rewards_status(&self, status: RewardsStatus) {
+        *crate::utilities::lock(&self.rewards) = Some(status);
+    }
     pub(crate) fn set_network(&self, policy: &NetworkPolicy) {
         *self
             .network
@@ -477,8 +552,8 @@ impl HealthTracker {
             let Some(status) = watch_slot_mut(&mut slots, *slot) else {
                 continue;
             };
-            let channel_key = anonymized_key("channel", [*channel_id]);
-            let broadcast_key = anonymized_key("broadcast", [*broadcast_id]);
+            let channel_key = anonymized_key("channel", channel_id);
+            let broadcast_key = anonymized_key("broadcast", broadcast_id);
             let channel_changed = status.channel_key.as_deref() != Some(channel_key.as_str());
             if channel_changed {
                 if let Some(previous) = previous.iter().find(|previous| {
@@ -715,12 +790,10 @@ impl StatusReporter {
                 .transpose()?,
             earnings: self.health.earnings.status(now),
             config_reload: self.health.reload.status(),
-            network: self
-                .health
-                .network
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+            network: crate::utilities::lock(&self.health.network).clone(),
+            drops_benched: crate::utilities::lock(&self.health.drops_benched).clone(),
+            integrity_helper: crate::utilities::lock(&self.health.integrity_helper).clone(),
+            rewards: crate::utilities::lock(&self.health.rewards).clone(),
         };
         atomic_json_write(&self.path, &status)?;
         Ok((status, now))
@@ -896,7 +969,7 @@ fn watch_slot_mut(slots: &mut Vec<WatchSlotStatus>, slot: usize) -> Option<&mut 
 fn stable_drop_key(drop: &InventoryDrop) -> String {
     // The raw drop instance is required for the claim mutation but is viewer
     // scoped. Keep status output useful without publishing that identifier.
-    anonymized_key(
+    anonymized_key_parts(
         "drop",
         [
             &drop.campaign_name,
@@ -912,7 +985,11 @@ fn stable_drop_key(drop: &InventoryDrop) -> String {
     )
 }
 
-fn anonymized_key<const N: usize>(prefix: &str, parts: [&str; N]) -> String {
+pub(crate) fn anonymized_key(prefix: &str, value: &str) -> String {
+    anonymized_key_parts(prefix, [value])
+}
+
+fn anonymized_key_parts<const N: usize>(prefix: &str, parts: [&str; N]) -> String {
     let mut hash = 14_695_981_039_346_656_037_u64;
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {

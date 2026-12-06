@@ -35,6 +35,7 @@ pub(crate) struct AppObservability {
     live: Arc<RwLock<LiveSettings>>,
     pub(crate) discord_client: DiscordClient,
     anonymizer: Arc<Mutex<Anonymizer>>,
+    anonymize_logs: bool,
     pending_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     notification_slots: Arc<tokio::sync::Semaphore>,
     timezone: Option<tm_observability::Timezone>,
@@ -69,6 +70,7 @@ impl AppObservability {
             })),
             discord_client,
             anonymizer: Arc::new(Mutex::new(Anonymizer::new(settings.anonymize_logs))),
+            anonymize_logs: settings.anonymize_logs,
             pending_tasks: Arc::new(Mutex::new(Vec::new())),
             notification_slots: Arc::new(tokio::sync::Semaphore::new(128)),
             timezone: settings.timezone,
@@ -96,6 +98,10 @@ impl AppObservability {
 
     pub(crate) fn show_claimed_bonus(&self) -> bool {
         self.live().show_claimed_bonus
+    }
+
+    pub(crate) fn anonymize_logs(&self) -> bool {
+        self.anonymize_logs
     }
 
     fn live(&self) -> RwLockReadGuard<'_, LiveSettings> {

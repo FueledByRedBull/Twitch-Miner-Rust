@@ -89,6 +89,9 @@ pub enum Event {
     DailyReport,
     ConfigReload,
     DeviceLogin,
+    IntegrityRenewal,
+    RewardProgress,
+    BadgeEarned,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +270,9 @@ pub fn normalize_event_name(raw: &str) -> Option<Event> {
         "DAILY_REPORT" => Some(Event::DailyReport),
         "CONFIG_RELOAD" => Some(Event::ConfigReload),
         "DEVICE_LOGIN" => Some(Event::DeviceLogin),
+        "INTEGRITY_RENEWAL" => Some(Event::IntegrityRenewal),
+        "REWARD_PROGRESS" => Some(Event::RewardProgress),
+        "BADGE_EARNED" => Some(Event::BadgeEarned),
         _ => None,
     }
 }
@@ -302,6 +308,9 @@ pub fn event_name(event: Event) -> &'static str {
         Event::DailyReport => "DAILY_REPORT",
         Event::ConfigReload => "CONFIG_RELOAD",
         Event::DeviceLogin => "DEVICE_LOGIN",
+        Event::IntegrityRenewal => "INTEGRITY_RENEWAL",
+        Event::RewardProgress => "REWARD_PROGRESS",
+        Event::BadgeEarned => "BADGE_EARNED",
     }
 }
 

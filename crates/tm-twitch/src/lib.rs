@@ -35,12 +35,13 @@ pub use parsers::{
     validate_claim_bonus_response, validate_claim_drop_response, validate_community_goal_response,
     validate_gql_mutation_response,
 };
+pub use responses::{parse_reward_campaigns_json, parse_reward_progress_json};
 pub use types::{
     ArchivedVideo, ChannelPointsContext, ClaimBonusOutcome, ClaimDropOutcome, ClaimedDropReward,
-    DropCatalogCampaign, DropSession, FollowersPage, GqlPersistedExtensions, GqlPersistedOperation,
-    GqlPersistedQuery, GqlRequest, InventoryDrop, InventorySnapshot, MinuteWatchedRequest,
-    RecentClip, StreamInfo, TwitchClientError, TwitchContractError, TwitchEndpoints,
-    TwitchFailureClass, ViewerDropsDashboard, WatchStreakMilestone,
+    DropCatalogCampaign, DropCatalogGame, DropSession, FollowersPage, GqlPersistedExtensions,
+    GqlPersistedOperation, GqlPersistedQuery, GqlRequest, InventoryDrop, InventorySnapshot,
+    MinuteWatchedRequest, RecentClip, StreamInfo, TwitchClientError, TwitchContractError,
+    TwitchEndpoints, TwitchFailureClass, ViewerDropsDashboard, WatchStreakMilestone,
 };
 
 #[cfg(test)]

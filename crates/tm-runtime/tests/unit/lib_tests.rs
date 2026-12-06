@@ -2495,11 +2495,7 @@ async fn drop_deadlines_rank_channels_without_overriding_game_preferences() {
         });
     }
     let runtime = spawn_runtime_state(state);
-    let target = tm_domain::DropWatchTarget {
-        ends_at: ts(3600),
-        remaining_minutes: 10,
-        observed_at: ts(0),
-    };
+    let target = tm_domain::DropWatchTarget::new(ts(3600), 10, ts(0));
     assert!(!runtime
         .set_drop_watch_target_if_current(
             "bravo",
