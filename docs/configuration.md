@@ -296,6 +296,77 @@ file.
 }
 ```
 
+## Opt-in v0.4.0 sections
+
+All five sections below are opt-in and are never written into an existing
+`config.json` on load unless you configure them.
+
+### Drop preferences (`drop_preferences`)
+
+Live-reloaded without a restart. Controls which Drop campaigns, rewards, and
+games take priority or are skipped when selecting channels and claiming Drops.
+
+```json
+"drop_preferences": {
+  "priority_campaigns": ["campaign-id-or-name"],
+  "excluded_campaigns": ["unwanted-campaign"],
+  "priority_rewards": ["exclusive-skin"],
+  "excluded_rewards": ["duplicate-spray"],
+  "priority_games": ["Counter-Strike 2"],
+  "excluded_games": ["Just Chatting"]
+}
+```
+
+### Global badge and quest tracking (`track_rewards`)
+
+`false` by default (restart required to change). When `true`, the miner polls
+global Twitch badge and quest campaigns in the existing Drop loop (read-only),
+reports a summary in `--status`, and sends `REWARD_PROGRESS` and `BADGE_EARNED`
+events.
+
+### External Client-Integrity helper (`integrity_helper`)
+
+Opt-in, restart required. When `command` is a non-empty argv array whose first
+element is an absolute executable path, the miner runs it directly (never
+through a shell) with a cleared environment (`env_clear()`), a 30-second
+timeout, and a 64 KiB stdout cap whenever Twitch rejects a request for a
+missing or expired `Client-Integrity` token. The helper prints JSON on stdout:
+`{"token":"...","expiration":1700000000}`.
+
+```json
+"integrity_helper": {
+  "command": ["/usr/local/bin/twitch-integrity-helper"],
+  "min_interval_minutes": 30
+}
+```
+
+### Multi-account supervision (`accounts`)
+
+Opt-in, restart required. Lists up to 8 account IDs (`[a-z0-9_]{1,25}`). Leave
+the root `username` as the placeholder and put each account's normal
+`config.json` under `<data-dir>/accounts/<id>/config.json` (nested `accounts`
+inside an account config are rejected). Each account gets its own `cookies/`,
+`session.key`, proxy, ledger, caches, and restart backoff. Process-wide logging,
+`timezone`, and `web_ui` come from the root file. See
+[Multiple accounts](operations.md#multiple-accounts).
+
+### Local Web UI (`web_ui`)
+
+Disabled by default, restart required. Binds `127.0.0.1:8787` and requires a
+PBKDF2-HMAC-SHA256 `password_hash` generated with `--hash-web-password`.
+
+```json
+"web_ui": {
+  "enabled": false,
+  "bind": "127.0.0.1:8787",
+  "password_hash": "",
+  "allowed_hosts": []
+}
+```
+
+See [Local Web UI](operations.md#local-web-ui) for Docker port mapping and
+reverse-proxy TLS guidance.
+
 ## Schema version
 
 `config_schema_version` is `1`. Migration adds it to older files, and a file

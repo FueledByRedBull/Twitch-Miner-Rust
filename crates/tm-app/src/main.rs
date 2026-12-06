@@ -126,7 +126,7 @@ struct Cli {
     /// Directory holding the configuration, session cookies, logs, and runtime state
     #[arg(long = "data-dir")]
     data_dir: Option<PathBuf>,
-    /// Target one account under accounts/<ID>/ (for --status, --health, --auth-status, --decrypt-session, --import-token, --earnings)
+    /// Target one account under `accounts/<ID>/` (for --status, --health, --auth-status, --decrypt-session, --import-token, --earnings)
     #[arg(long, value_name = "ID", requires = "account_target")]
     account: Option<String>,
     /// Exit successfully only while the running miner's tasks are healthy

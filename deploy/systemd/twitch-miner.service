@@ -32,8 +32,9 @@ UMask=0077
 StateDirectory=twitch-miner
 StateDirectoryMode=0700
 
-# Optional session encryption: put the 64-hex-character key in a root-owned file
-# and uncomment both lines. The key is then readable only by this service.
+# Session encryption is on by default using an auto-generated session.key in the
+# data directory. For stronger separation, put a 64-hex-character key in a
+# root-owned file and uncomment both lines so only this service can read it.
 #LoadCredential=session-key:/etc/twitch-miner/session.key
 #Environment=TCPM_COOKIE_KEY_FILE=%d/session-key
 

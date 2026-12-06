@@ -1569,7 +1569,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tm-app"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "tm-auth"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "reqwest",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "tm-config"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "dirs",
  "serde",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "tm-domain"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -1638,11 +1638,11 @@ dependencies = [
 
 [[package]]
 name = "tm-fs"
-version = "0.3.11"
+version = "0.4.0"
 
 [[package]]
 name = "tm-irc"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "tm-net",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "tm-net"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "tm-observability"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "jiff",
  "reqwest",
@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "tm-pubsub"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "tm-runtime"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "tm-testkit"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "time",
  "tokio",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "tm-twitch"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "reqwest",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "tm-web"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "http",

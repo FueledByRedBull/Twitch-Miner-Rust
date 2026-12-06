@@ -450,15 +450,25 @@ and for a missing or unusable session.
 
 ### Encrypting the saved session
 
-By default `cookies/<username>.json` and its backup `<username>.json.bak` are
-plaintext JSON protected by file permissions. Setting `TCPM_COOKIE_KEY_FILE` to
-the path of a key file encrypts both with AES-256-GCM. The file must hold exactly
-64 hexadecimal characters, a 256-bit key, optionally surrounded by whitespace,
-saved as plain ASCII or UTF-8; anything else is an error that names the variable
-and never shows the content. An unset or blank variable means no encryption, so
-make sure a templated value is really set. Generate a key with
+By default, `cookies/<username>.json` and its backup `<username>.json.bak` are
+encrypted at rest with AES-256-GCM. Resolution order:
+
+1. **`TCPM_COOKIE_KEY_FILE`** (recommended for strongest isolation): path to a
+   file holding exactly 64 hexadecimal characters (a 256-bit key), optionally
+   surrounded by whitespace, kept outside `/data` (for example in a Docker
+   secret or systemd `LoadCredential`).
+2. **`TCPM_ALLOW_PLAINTEXT_SESSION=1`**: explicit opt-out that keeps session
+   files in plaintext JSON protected by `0600` file permissions. Any other
+   non-empty value is rejected.
+3. **Auto-generated `<data-dir>/session.key`**: if neither environment variable
+   is set, the miner creates a private `0600` key file in the data directory
+   after the first validated start and encrypts the session file and its backup.
+   Read-only commands (`--canary`, `--auth-status`) never create `session.key`.
+   On Windows, `session.key` inherits the data directory's ACL.
+
+Generate an external key with
 `(umask 077; openssl rand -hex 32 > session.key)` and keep it private: on Unix
-the miner warns once if the file is readable by group or others.
+the miner warns once if the key file is readable by group or others.
 
 ```yaml
 services:
@@ -472,52 +482,46 @@ secrets:
     file: ./session.key
 ```
 
-| Key file | Session file | Result |
+| Key source | Session file | Result |
 | --- | --- | --- |
-| not set | plaintext | As before. |
-| set | plaintext | Read as is. Once the session is validated at that start, the file and its backup are rewritten encrypted, so the miner leaves no plaintext copy behind. |
-| set | encrypted, right key | Works. |
-| set | encrypted, wrong key or modified | The miner exits with an error that says the file could not be decrypted. It does not fall back to the backup, does not start a device login, and does not change either file. |
-| not set | encrypted | The miner exits with an error that says the file is encrypted and names `TCPM_COOKIE_KEY_FILE`. Nothing is changed. |
+| `TCPM_COOKIE_KEY_FILE` | plaintext | Read as is; once validated, the file and backup are rewritten encrypted. |
+| Auto `session.key` | plaintext | Validated first, then `session.key` is created and the session is encrypted. |
+| `TCPM_ALLOW_PLAINTEXT_SESSION=1` | plaintext | Stays plaintext. |
+| Any key | encrypted, right key | Works. |
+| Wrong key or modified | encrypted | Hard error; never falls back to backup or starts device login. |
+| No key found | encrypted | Hard error naming `TCPM_COOKIE_KEY_FILE`; never generates a new key. |
 
-The same rules apply to `--import-token`, `--canary`, and `--auth-status`, and
-`--support-bundle` only counts the files. Each write uses a new random nonce and
-is atomic, and the files keep `0600` permissions on Unix.
+The same rules apply to `--import-token`, `--canary`, and `--auth-status` (which
+also reports `key_source`: `env`, `auto`, `plaintext`, or `none`), and
+`--support-bundle` reports only the key source string and file counts, never
+key bytes. Each write uses a new random nonce and is atomic, and the files keep
+`0600` permissions on Unix.
 
 **File format.** `TMR-SESS`, a version byte (`1`), a random 96-bit nonce, then
 the ciphertext and its 16-byte tag. The version byte and the login are
 authenticated, so a file copied to another account's path no longer decrypts.
 
-**What this protects.** Someone who gets a copy of the data disk, volume, or
-backup but not the key file gets only ciphertext: they cannot read the tokens
-or forge an encrypted file, though they can delete one. The miner still accepts
-a plaintext session file when a key is set, so that an existing session can be
-migrated, which means an attacker who can write to the data directory could
-substitute one; its token would still have to belong to your login. The
-encryption does not protect against anyone who can read the key file, the miner's memory, or its
-environment, such as another process of the same user or `root`, and the miner
-cannot erase plaintext that earlier writes left in disk blocks, snapshots, or
-backups made before you turned encryption on. Keep the key file somewhere the
-data does not go: a Docker secret, or a separate host directory that your data
-backups skip. If the key file sits on the same disk or in the same backup as
-`cookies/`, one copy yields both and the encryption means nothing.
+**What this protects.** An external `TCPM_COOKIE_KEY_FILE` stored outside `/data`
+protects against copies of the data disk, volume, or backup. The default
+auto-generated `session.key` protects casual copies of `cookies/` alone, though
+anyone who copies the whole `/data` directory gets both the key and the
+ciphertext; move the key into a Docker secret or separate directory if you back
+up `/data` as a unit. Neither mode protects against another process running as
+the same user or `root`.
 
-**Turning it off or rolling back.** Releases before 0.3.8 cannot read an encrypted
-file. They treat it as damaged, start a device login, and replace it. Before you
-roll back, stop the miner and run the following with the key file still
-configured, then roll back as described in the
-[release process](release-process.md#rollback); or skip this and log in again
-after the rollback.
+**Turning it off or rolling back.** Releases 0.3.8–0.3.10 read the exact same
+encrypted format when given `TCPM_COOKIE_KEY_FILE=/data/session.key`. Releases
+before 0.3.8 cannot read encrypted files. To rewrite the session and its backup
+back to plaintext before rolling back, run:
 
 ```sh
 docker compose run --rm -T twitch-miner --decrypt-session --data-dir /data
 ```
 
-`--decrypt-session` needs `TCPM_COOKIE_KEY_FILE`, writes the session file and its
-backup back as plaintext, each atomically and with the same private permissions,
-and refuses when the file is already plaintext. If any existing file does not
-decrypt it writes nothing. If you keep running this release afterwards, unset
-the variable, or the next start encrypts the files again.
+`--decrypt-session` uses `TCPM_COOKIE_KEY_FILE` or `<data-dir>/session.key`,
+rewrites both files atomically as plaintext (`0600`), and refuses if the file is
+already plaintext or fails decryption. If you stay on 0.4.0 afterwards, set
+`TCPM_ALLOW_PLAINTEXT_SESSION=1` or the next start encrypts the files again.
 
 ## Diagnostics
 
@@ -834,6 +838,48 @@ five archives, and prune archives older than 30 days. On flash storage such as
 an SD card, keep `/data` persistent for configuration and sessions, and move it
 to more durable storage if that write rate is still too high. Never put the
 cookie directory on ephemeral storage.
+
+## Multiple accounts
+
+The strongest isolation between accounts is still one container or service per
+account, each with its own mounted data directory and optional proxy:
+
+```yaml
+services:
+  miner-main:
+    image: "${TWITCH_MINER_IMAGE}"
+    volumes: ["./data-main:/data"]
+  miner-alt:
+    image: "${TWITCH_MINER_IMAGE}"
+    volumes: ["./data-alt:/data"]
+```
+
+If you prefer a single process, set `"accounts": ["main", "alt"]` in the root
+`/data/config.json` (leaving `username` as the placeholder) and place each
+account's ordinary `config.json` at `/data/accounts/<id>/config.json`. Each
+account runs in its own directory with its own cookies, `session.key`, proxy,
+ledger, and 30 s to 30 m restart backoff, while the root writes an aggregate
+`runtime-status.json`. Target one account with `--account <ID>` on `--status`,
+`--health`, `--auth-status`, `--decrypt-session`, `--import-token`, or
+`--earnings`.
+
+## Local Web UI
+
+The built-in Web UI is off by default. To enable it:
+
+1. Generate a password hash from standard input (never put a plaintext password
+   in `config.json`):
+
+   ```sh
+   printf '%s\n' 'your-strong-password' | docker compose run --rm -T twitch-miner --hash-web-password
+   ```
+
+2. Add `"web_ui": { "enabled": true, "bind": "127.0.0.1:8787", "password_hash": "pbkdf2-sha256$..." }`
+   to `config.json` and restart.
+3. Inside Docker, bind `"0.0.0.0:8787"` in `config.json` and map only loopback
+   on the host (`ports: ["127.0.0.1:8787:8787"]`). For remote access, put a TLS
+   reverse proxy (Caddy, nginx, or Tailscale) in front of `127.0.0.1:8787` and
+   add the proxy hostname to `web_ui.allowed_hosts`.
 
 ## Building images yourself
 

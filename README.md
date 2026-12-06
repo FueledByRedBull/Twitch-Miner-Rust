@@ -23,14 +23,17 @@ self-supervising service on a Raspberry Pi, a server, or your desktop.
   credits at once) and claims bonus chests automatically.
 - **Watch streaks**: prioritizes channels whose streak is at risk and can
   recover a missed streak from a recent VOD or clip.
-- **Drops**: prefers channels with an unfinished, earnable Drop campaign and
-  claims rewards when they are ready.
+- **Drops**: prioritizes campaigns by expiry urgency and optional
+  `drop_preferences` (priority/excluded campaigns, rewards, and games), benches
+  stalled channels automatically, claims rewards when ready, and can track
+  global Twitch badges and quests (`track_rewards`).
 - **Predictions** (off by default): configurable strategies,
   filters, delays, and stake limits.
-- **Extras**: raid following, moments, community goals, chat presence, and
-  Discord notifications.
-- **Safe defaults**: device-code login (no password), private credential files,
-  always-verified TLS, and a privacy mode for logs.
+- **Extras**: raid following, moments, community goals, chat presence,
+  Discord/webhook notifications, opt-in multi-account supervision (`accounts`),
+  and an opt-in authenticated local Web UI (`web_ui`).
+- **Safe defaults**: device-code login (no password), default-on AES-256-GCM
+  session encryption, always-verified TLS, and a privacy mode for logs.
 - **Unattended operation**: built-in health check, sanitized status output,
   transports that reconnect on their own, and a clean exit for the container's
   restart policy if a task stops. Shipped as a static binary in a `scratch`
@@ -110,6 +113,8 @@ container. Pass `--data-dir` so it finds your configuration and session.
 | `--earnings` | Summarize recorded point rewards by day, channel, or reason without contacting Twitch. Takes `--days N`, `--by`, and `--json`. |
 | `--auth-status` | Check the saved session once with Twitch and print its state, never a token. Add `--json` for scripts. Exits non-zero when the session is rejected or missing. |
 | `--decrypt-session` | Rewrite an [encrypted session](docs/operations.md#encrypting-the-saved-session) as plaintext before a rollback. |
+| `--hash-web-password` | Read a Web UI password from stdin and print its PBKDF2-HMAC-SHA256 hash for `config.json`. |
+| `--account <ID>` | Scope `--status`, `--health`, `--auth-status`, `--decrypt-session`, `--import-token`, or `--earnings` to `accounts/<ID>/`. |
 | `--support-bundle <path>` | Write a privacy-safe support file without cookies, configuration values, or logs. |
 | `--canary` | Run read-only live checks on a dedicated account before a release. |
 

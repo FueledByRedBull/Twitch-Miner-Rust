@@ -31,14 +31,66 @@ that pass.
 
 ## Background tasks: no new supervised tasks by default
 
-The runtime has 13 supervised tasks. New periodic work joins an existing task
-whose cadence fits instead of adding a 14th.
+The runtime has 13 supervised tasks in default single-account mode. New periodic
+work joins an existing task whose cadence fits (`integrity_helper` in
+`session-watch`, `track_rewards` in `drop`) instead of adding a new task. The
+one opt-in exception is `web-ui`, which is spawned only when `web_ui.enabled` is
+true because an HTTP accept loop has no periodic host task.
 
 - Why: each task adds a health timeout, a shutdown slot, a status row and an
   entry in the deploy script's readiness check, which pins task names.
 - Runner-up: merging the low-frequency tasks (`session-watch`, `streak-cache`,
   `earnings-watch`) into one maintenance loop. Not done, because it changes the
   status output and deploy checks without changing what the miner does.
+
+## Private atomic file I/O: zero-dependency `tm-fs` crate
+
+`tm-fs` centralizes private (`0600` on Unix) atomic file replacement, private
+append opens, and non-clobbering file creation (`write_private_new` using
+`hard_link`) for `tm-auth`, `tm-config`, `tm-observability`, and `tm-app`.
+
+- Replaced: seven separate atomic-write and permission helpers across four
+  crates, where `runtime-status.json` previously used default permissions.
+- Runner-up: placing file helpers in `tm-net` or `tm-domain`. Rejected to keep
+  `tm-net` network-only and `tm-domain` pure.
+
+## Session encryption: default-on with auto-generated `session.key`
+
+When `TCPM_COOKIE_KEY_FILE` is unset and `TCPM_ALLOW_PLAINTEXT_SESSION=1` is not
+set, the miner generates a private 256-bit `<work_dir>/session.key` after the
+first validated startup and encrypts the session file and its `.bak` copy using
+the existing AES-256-GCM format.
+
+- Why: casual copies of `cookies/` alone are no longer plaintext, while the
+  on-disk format stays compatible with 0.3.8+ (rolling back to 0.3.x works by
+  pointing `TCPM_COOKIE_KEY_FILE` at `/data/session.key` or running
+  `--decrypt-session`).
+- Runner-up: keeping encryption strictly opt-in or pulling in OS keyring crates.
+  External `TCPM_COOKIE_KEY_FILE` remains recommended for key/data separation
+  and is still required if you want the key outside `/data`.
+
+## Web UI: `hyper` 1.x server in `tm-web`, listener in `tm-net`
+
+The opt-in local Web UI runs in a dedicated `tm-web` crate using `hyper`,
+`hyper-util`, and `http-body-util` (already present in `Cargo.lock`), with TCP
+binding isolated in `tm-net::bind_listener` and PBKDF2/HMAC auth in `tm-auth`.
+Frontend assets are embedded vanilla HTML/CSS/JS with no build step and strict
+CSP.
+
+- Runner-up: `axum` + `tower-http` (adds dozens of transitive crates for eight
+  routes) or a hand-rolled HTTP/1.1 parser (unnecessary parsing attack surface
+  on an authenticated control plane).
+
+## Client-Integrity renewal: opt-in external argv helper
+
+`integrity_helper` executes a user-supplied absolute-path binary with direct
+`Command::new` argv execution (never a shell), `env_clear()`, a 30 s timeout,
+a 64 KiB stdout cap, and strict JSON validation (`token`, `expiration`).
+
+- Why: Twitch's `Client-Integrity` attestation requires browser-side execution
+  that does not belong inside a static `FROM scratch` Rust binary. Keeping it
+  opt-in and external avoids shipping headless Chromium or reverse-engineered
+  challenge scripts while giving operators a clean, bounded hook.
 
 ## Time zones: jiff
 

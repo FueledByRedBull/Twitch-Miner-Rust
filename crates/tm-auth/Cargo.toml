@@ -14,13 +14,13 @@ ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tm-fs = { path = "../tm-fs", version = "0.3.11" }
-tm-net = { path = "../tm-net", version = "0.3.11" }
-tm-twitch = { path = "../tm-twitch", version = "0.3.11" }
+tm-fs = { path = "../tm-fs", version = "0.4.0" }
+tm-net = { path = "../tm-net", version = "0.4.0" }
+tm-twitch = { path = "../tm-twitch", version = "0.4.0" }
 
 [dev-dependencies]
 tempfile = "3.23.0"
-tm-testkit = { path = "../tm-testkit", version = "0.3.11" }
+tm-testkit = { path = "../tm-testkit", version = "0.4.0" }
 tokio.workspace = true
 
 [lints]

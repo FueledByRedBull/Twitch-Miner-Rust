@@ -1174,7 +1174,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tm-auth"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "reqwest",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "tm-config"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "dirs",
  "serde",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "tm-domain"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -1212,11 +1212,11 @@ dependencies = [
 
 [[package]]
 name = "tm-fs"
-version = "0.3.11"
+version = "0.4.0"
 
 [[package]]
 name = "tm-net"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "reqwest",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "tm-pubsub"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "tm-twitch"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "tm-web"
-version = "0.3.11"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "http",

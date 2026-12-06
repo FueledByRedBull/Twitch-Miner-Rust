@@ -3,13 +3,18 @@
 The project runs as a Cargo workspace with crate boundaries split by
 responsibility:
 
-- `tm-app` owns process bootstrap, task wiring, the local earnings ledger,
-  the config reload task, and the immediate `--auth-status` and
-  `--decrypt-session` commands.
+- `tm-app` owns process bootstrap, task wiring, opt-in multi-account supervision,
+  the local earnings ledger, the config reload task, and the immediate
+  `--auth-status`, `--decrypt-session`, and `--hash-web-password` commands.
 - `tm-config` owns config/path resolution and write-back; typed streamer-setting
   composition is isolated from persistence and migration.
-- `tm-auth` owns cookie persistence, including the opt-in AES-256-GCM encryption
-  of the session file (the only direct use of `ring`), and device auth helpers.
+- `tm-auth` owns cookie persistence, including default-on AES-256-GCM encryption
+  of the session file and Web UI PBKDF2/HMAC session crypto (the only direct use
+  of `ring`), plus device auth helpers.
+- `tm-fs` is a zero-dependency standard-library crate owning private (`0600`)
+  atomic file writes and non-clobbering key creation across the workspace.
+- `tm-web` owns the opt-in authenticated local Web UI HTTP/1.1 server, embedded
+  static assets, and SSE stream behind a trait boundary independent of `tm-app`.
 - `tm-domain` owns pure logic, shared types, and the transport-neutral
   `MinerEvent` contract.
 - `tm-twitch` owns Twitch HTTP, GQL, and scraping contracts. HTTP execution and
@@ -21,13 +26,16 @@ responsibility:
   EventSub connection lifecycle, capacity planning, and protocol normalization
   are separate modules behind one facade.
 - `tm-irc` owns IRC protocol handling.
-- `tm-net` owns how the miner reaches the network: the optional proxy setting's
-  parsing, the `NetworkPolicy` built from it at startup, and every HTTP client,
-  TCP stream, and WebSocket connection. It depends on no other workspace crate.
+- `tm-net` owns every socket in the workspace: the optional proxy setting's
+  parsing, the `NetworkPolicy` built from it at startup, every outbound HTTP
+  client, TCP stream, and WebSocket connection, and the opt-in inbound
+  `bind_listener` helper. It depends on no other workspace crate.
   `tm-config` uses it only to validate the setting; `tm-app` builds the policy
   once and hands it to the clients.
 - `tm-runtime` owns the single-writer runtime state model.
 - `tm-observability` owns logging, privacy helpers, and notification payloads.
+- `tm-testkit` is a dev-only crate sharing loopback HTTP test servers and
+  fixtures across workspace test suites.
 
 The built-in outbound notifiers are Discord and one generic JSON webhook, which
 reaches other services without per-provider code. Further notifier backends are
