@@ -4,11 +4,13 @@ members = [
     "crates/tm-auth",
     "crates/tm-config",
     "crates/tm-domain",
+    "crates/tm-fs",
     "crates/tm-irc",
     "crates/tm-net",
     "crates/tm-observability",
     "crates/tm-pubsub",
     "crates/tm-runtime",
+    "crates/tm-testkit",
     "crates/tm-twitch",
 ]
 resolver = "2"

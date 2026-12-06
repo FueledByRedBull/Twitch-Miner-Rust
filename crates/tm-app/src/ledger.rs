@@ -6,7 +6,7 @@
 //! failing disk never delays mining. Lost records are counted and surfaced
 //! through the status file instead of failing the miner.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -224,42 +224,12 @@ fn open_ledger_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-#[cfg(unix)]
 pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
+    tm_fs::create_private_dir(path)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(path)
-}
-
-#[cfg(unix)]
 fn open_private_append(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(file)
-}
-
-#[cfg(not(unix))]
-fn open_private_append(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(path)
+    tm_fs::open_private_append(path)
 }
 
 /// Sending half of the ledger. Cloning is cheap; recording never blocks.

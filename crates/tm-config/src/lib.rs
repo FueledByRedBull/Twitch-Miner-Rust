@@ -10,7 +10,6 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -1117,77 +1116,11 @@ fn config_backup_path(path: &Path) -> PathBuf {
 }
 
 fn atomic_write(path: &Path, payload: &[u8]) -> io::Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("config.json");
-    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = open_private_config_file(&temporary)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        match fs::rename(&temporary, path) {
-            Ok(()) => Ok(()),
-            #[cfg(windows)]
-            Err(_) if path.is_file() => replace_windows_config_file(&temporary, path),
-            Err(error) => Err(error),
-        }
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    tm_fs::write_private_atomic(path, payload, tm_fs::Durability::File)
 }
 
-#[cfg(windows)]
-fn replace_windows_config_file(temporary: &Path, path: &Path) -> io::Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("config.json");
-    let replacement_backup =
-        path.with_file_name(format!(".{file_name}.{}.replace.tmp", std::process::id()));
-
-    fs::rename(path, &replacement_backup)?;
-    if let Err(error) = fs::rename(temporary, path) {
-        let _ = fs::rename(&replacement_backup, path);
-        return Err(error);
-    }
-    let _ = fs::remove_file(replacement_backup);
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_private_config_file(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_private_config_file(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)
-}
-
-#[cfg(unix)]
 fn set_private_config_permissions(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn set_private_config_permissions(path: &Path) -> io::Result<()> {
-    fs::metadata(path).map(|_| ())
+    tm_fs::set_private_permissions(path)
 }
 
 pub fn resolve_app_paths(input: &ResolveAppPathsInput) -> io::Result<AppPaths> {

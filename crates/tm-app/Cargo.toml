@@ -19,6 +19,7 @@ tracing-subscriber.workspace = true
 tm-auth = { path = "../tm-auth", version = "0.3.11" }
 tm-config = { path = "../tm-config", version = "0.3.11" }
 tm-domain = { path = "../tm-domain", version = "0.3.11" }
+tm-fs = { path = "../tm-fs", version = "0.3.11" }
 tm-irc = { path = "../tm-irc", version = "0.3.11" }
 tm-net = { path = "../tm-net", version = "0.3.11" }
 tm-observability = { path = "../tm-observability", version = "0.3.11" }
@@ -28,6 +29,7 @@ tm-twitch = { path = "../tm-twitch", version = "0.3.11" }
 
 [dev-dependencies]
 tempfile = "3.23.0"
+tm-testkit = { path = "../tm-testkit", version = "0.3.11" }
 
 [lints]
 workspace = true

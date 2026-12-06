@@ -68,9 +68,7 @@ impl DropClaimCoordinator {
     }
 
     fn locked(&self) -> std::sync::MutexGuard<'_, DropClaimState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::utilities::lock(&self.state)
     }
 
     /// Twitch pushed progress, so no Drop channel needs a stall check right now.
@@ -206,33 +204,22 @@ impl DropClaimCoordinator {
     }
 
     fn mark_unknown(&self, drop_instance_id: &str) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.locked();
         remember_claim(&mut state.unknown, drop_instance_id, Instant::now());
     }
 
     fn confirm(&self, drop_instance_id: &str) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.unknown.remove(drop_instance_id);
-        // A fresh claimed inventory is the authoritative reconciliation for a
-        // prior successful/unknown mutation. Keep a completed tombstone so a
-        // stale or wrong snapshot cannot replay it.
-        remember_claim(&mut state.completed, drop_instance_id, Instant::now());
+        let mut state = self.locked();
+        complete_claim(&mut state, drop_instance_id);
     }
+}
 
-    fn complete(&self, drop_instance_id: &str) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.unknown.remove(drop_instance_id);
-        remember_claim(&mut state.completed, drop_instance_id, Instant::now());
-    }
+fn complete_claim(state: &mut DropClaimState, drop_instance_id: &str) {
+    state.unknown.remove(drop_instance_id);
+    // A fresh claimed inventory is the authoritative reconciliation for a
+    // prior successful/unknown mutation. Keep a completed tombstone so a
+    // stale or wrong snapshot cannot replay it.
+    remember_claim(&mut state.completed, drop_instance_id, Instant::now());
 }
 
 fn remember_claim(entries: &mut HashMap<String, Instant>, drop_instance_id: &str, now: Instant) {
@@ -250,10 +237,7 @@ fn remember_claim(entries: &mut HashMap<String, Instant>, drop_instance_id: &str
 
 impl Drop for DropClaimLease {
     fn drop(&mut self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = crate::utilities::lock(&self.state);
         state.in_flight.remove(&self.drop_instance_id);
         if !self.resolved {
             remember_claim(&mut state.unknown, &self.drop_instance_id, Instant::now());
@@ -264,11 +248,8 @@ impl Drop for DropClaimLease {
 impl DropClaimLease {
     fn complete(&mut self) {
         self.resolved = true;
-        let coordinator = DropClaimCoordinator {
-            state: Arc::clone(&self.state),
-            account_link: DropAccountLink::default(),
-        };
-        coordinator.complete(&self.drop_instance_id);
+        let mut state = crate::utilities::lock(&self.state);
+        complete_claim(&mut state, &self.drop_instance_id);
     }
 }
 
@@ -311,11 +292,7 @@ pub(crate) fn spawn_drop_claim_loop(
         let mut stop = stop;
         loop {
             tokio::select! {
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        break;
-                    }
-                }
+                () = crate::utilities::stopped(&mut stop) => break,
                 _ = ticker.tick() => {
                     if let Err(error) =
                         claim_available_drops_with_health(

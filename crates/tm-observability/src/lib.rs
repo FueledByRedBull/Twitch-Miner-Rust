@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -881,37 +881,11 @@ fn archive_path(path: &Path, index: usize) -> PathBuf {
 }
 
 fn open_private_log_file(path: &Path) -> io::Result<File> {
-    let file = open_log_append(path)?;
-    set_private_log_permissions(path)?;
-    Ok(file)
+    tm_fs::open_private_append(path)
 }
 
-#[cfg(unix)]
-fn open_log_append(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_log_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
-}
-
-#[cfg(unix)]
 fn set_private_log_permissions(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn set_private_log_permissions(path: &Path) -> io::Result<()> {
-    fs::metadata(path).map(|_| ())
+    tm_fs::set_private_permissions(path)
 }
 
 fn prune_old_log_archives(path: &Path, max_age: Duration) -> io::Result<()> {

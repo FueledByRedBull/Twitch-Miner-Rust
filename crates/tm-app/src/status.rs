@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -929,51 +928,9 @@ fn anonymized_key<const N: usize>(prefix: &str, parts: [&str; N]) -> String {
 }
 
 fn atomic_json_write(path: &Path, value: &impl Serialize) -> Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("runtime-status.json");
-    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = fs::File::create(&temporary)
-            .with_context(|| format!("write {}", temporary.display()))?;
-        file.write_all(&serde_json::to_vec_pretty(value)?)
-            .with_context(|| format!("write {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("sync {}", temporary.display()))?;
-        #[cfg(windows)]
-        if path.is_file() {
-            replace_windows_status_file(&temporary, path)
-                .with_context(|| format!("replace {}", path.display()))?;
-        } else {
-            fs::rename(&temporary, path).with_context(|| format!("publish {}", path.display()))?;
-        }
-        #[cfg(not(windows))]
-        fs::rename(&temporary, path).with_context(|| format!("publish {}", path.display()))?;
-        Ok::<(), anyhow::Error>(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-#[cfg(windows)]
-fn replace_windows_status_file(temporary: &Path, path: &Path) -> std::io::Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("runtime-status.json");
-    let replacement_backup =
-        path.with_file_name(format!(".{file_name}.{}.replace.tmp", std::process::id()));
-
-    fs::rename(path, &replacement_backup)?;
-    if let Err(error) = fs::rename(temporary, path) {
-        let _ = fs::rename(&replacement_backup, path);
-        return Err(error);
-    }
-    let _ = fs::remove_file(replacement_backup);
-    Ok(())
+    let payload = serde_json::to_vec_pretty(value)?;
+    tm_fs::write_private_atomic(path, &payload, tm_fs::Durability::File)
+        .with_context(|| format!("write {}", path.display()))
 }
 
 fn unix_now() -> Result<u64> {
@@ -984,7 +941,7 @@ fn unix_now() -> Result<u64> {
 }
 
 pub(crate) fn unix_now_infallible() -> u64 {
-    unix_now().unwrap_or_default()
+    crate::utilities::unix_now_secs()
 }
 
 #[cfg(test)]

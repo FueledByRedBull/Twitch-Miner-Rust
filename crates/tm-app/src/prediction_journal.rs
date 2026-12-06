@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -493,72 +493,16 @@ fn persist_locked(state: &JournalState) -> Result<()> {
 }
 
 fn atomic_json_write(path: &Path, value: &impl Serialize) -> Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(JOURNAL_FILE_NAME);
-    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = create_private_file(&temporary)
-            .with_context(|| format!("write {}", temporary.display()))?;
-        let bytes = serde_json::to_vec(value)
-            .with_context(|| format!("serialize {}", temporary.display()))?;
-        if bytes.len() >= usize::try_from(MAX_JOURNAL_BYTES).unwrap_or(usize::MAX) {
-            return Err(anyhow!(
-                "prediction placement journal exceeds {MAX_JOURNAL_BYTES} bytes"
-            ));
-        }
-        file.write_all(&bytes)
-            .with_context(|| format!("write {}", temporary.display()))?;
-        file.write_all(b"\n")
-            .with_context(|| format!("write {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("sync {}", temporary.display()))?;
-        drop(file);
-        publish_temporary(&temporary, path)
-            .with_context(|| format!("publish {}", path.display()))?;
-        #[cfg(unix)]
-        sync_parent_directory(path)?;
-        Ok::<(), anyhow::Error>(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    let mut bytes =
+        serde_json::to_vec(value).with_context(|| format!("serialize {}", path.display()))?;
+    if bytes.len() >= usize::try_from(MAX_JOURNAL_BYTES).unwrap_or(usize::MAX) {
+        return Err(anyhow!(
+            "prediction placement journal exceeds {MAX_JOURNAL_BYTES} bytes"
+        ));
     }
-    result
-}
-
-fn publish_temporary(temporary: &Path, path: &Path) -> std::io::Result<()> {
-    // Keep the destination present throughout publication. std::fs::rename
-    // replaces it atomically on the supported targets; moving the old file
-    // away first would create a crash window in which a restart could mistake
-    // the missing journal for an empty one.
-    fs::rename(temporary, path)
-}
-
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    #[cfg(unix)]
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        let mut permissions = file.metadata()?.permissions();
-        permissions.set_mode(0o600);
-        file.set_permissions(permissions)?;
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    fs::File::open(parent)?.sync_all()
+    bytes.push(b'\n');
+    tm_fs::write_private_atomic(path, &bytes, tm_fs::Durability::FileAndDirStrict)
+        .with_context(|| format!("publish {}", path.display()))
 }
 
 #[cfg(test)]

@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -265,45 +264,11 @@ async fn persist_runtime_cache(
 }
 
 pub(crate) fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(STREAK_CACHE_FILE_NAME);
-    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    let result: std::io::Result<()> = (|| {
-        let mut file = open_private_file(&temporary)?;
-        file.write_all(payload)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.with_context(|| format!("write {}", path.display()))
-}
-
-#[cfg(unix)]
-fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)
+    let mut with_newline = Vec::with_capacity(payload.len() + 1);
+    with_newline.extend_from_slice(payload);
+    with_newline.push(b'\n');
+    tm_fs::write_private_atomic(path, &with_newline, tm_fs::Durability::File)
+        .with_context(|| format!("write {}", path.display()))
 }
 
 #[cfg(test)]
