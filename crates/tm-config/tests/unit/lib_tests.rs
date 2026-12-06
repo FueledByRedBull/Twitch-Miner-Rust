@@ -1520,15 +1520,9 @@ fn v040_opt_in_keys_validate_and_are_never_written_into_existing_files() {
     assert!(!loaded.web_ui.enabled);
 
     let on_disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for key in [
-        "drop_preferences",
-        "track_rewards",
-        "integrity_helper",
-        "accounts",
-        "web_ui",
-    ] {
+    for key in OPT_IN_TOP_LEVEL_KEYS {
         assert!(
-            on_disk.get(key).is_none(),
+            on_disk.get(*key).is_none(),
             "opt-in key {key} must not be written into existing files"
         );
     }

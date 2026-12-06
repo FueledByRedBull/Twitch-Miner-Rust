@@ -7,17 +7,13 @@ use std::thread;
 
 use super::*;
 use tm_auth::{AuthEndpoints, CookieStore};
+use tm_testkit::{KEY_HEX, OTHER_KEY_HEX};
 
-const KEY_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-const OTHER_KEY_HEX: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
 const ACCESS_TOKEN: &str = "status-access-token-marker";
 const REFRESH_TOKEN: &str = "status-refresh-token-marker";
 
 fn response(status: &str, body: &str) -> String {
-    format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
+    String::from_utf8(tm_testkit::json_response(status, body)).unwrap()
 }
 
 fn valid_response() -> String {

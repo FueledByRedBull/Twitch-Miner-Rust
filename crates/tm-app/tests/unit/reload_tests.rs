@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -667,40 +667,11 @@ fn quoted_after<'a>(request: &'a str, prefix: &str) -> &'a str {
 }
 
 fn http_json(body: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
+    tm_testkit::json_response("200 OK", body)
 }
 
 fn read_request(stream: &mut TcpStream) -> String {
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 2048];
-    let header_end = loop {
-        let read = stream.read(&mut buffer).unwrap();
-        if read == 0 {
-            return String::new();
-        }
-        request.extend_from_slice(&buffer[..read]);
-        if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-            break index + 4;
-        }
-    };
-    let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
-    let length = headers
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length:"))
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    while request.len() < header_end + length {
-        let read = stream.read(&mut buffer).unwrap();
-        if read == 0 {
-            break;
-        }
-        request.extend_from_slice(&buffer[..read]);
-    }
-    String::from_utf8_lossy(&request).into_owned()
+    tm_testkit::read_http_request(stream)
 }
 
 fn spawn_fake_twitch() -> FakeTwitch {

@@ -254,20 +254,14 @@ impl HealthTracker {
         *crate::utilities::lock(&self.rewards) = Some(status);
     }
     pub(crate) fn set_network(&self, policy: &NetworkPolicy) {
-        *self
-            .network
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = NetworkStatus::from(policy);
+        *crate::utilities::lock(&self.network) = NetworkStatus::from(policy);
     }
 
     pub(crate) fn set_journal(
         &self,
         journal: crate::prediction_journal::PredictionPlacementJournal,
     ) {
-        *self
-            .prediction_journal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(journal);
+        *crate::utilities::lock(&self.prediction_journal) = Some(journal);
     }
 
     pub(crate) fn register(&self, name: &'static str, stale_after: std::time::Duration) {
@@ -307,10 +301,7 @@ impl HealthTracker {
             task.consecutive_failures = task.consecutive_failures.saturating_add(1);
             task.last_error_class = Some(error_class.to_string());
         }
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         counters.last_error_class = Some(error_class.to_string());
         if matches!(name, "eventsub" | "pubsub")
             && matches!(
@@ -335,10 +326,7 @@ impl HealthTracker {
     }
 
     pub(crate) fn record_playback_ticks(&self, (full_preflights, cached_ticks): (u64, u64)) {
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         counters.playback_full_preflights = full_preflights.min(MAX_COUNTER_VALUE);
         counters.playback_cached_ticks = cached_ticks.min(MAX_COUNTER_VALUE);
     }
@@ -348,17 +336,11 @@ impl HealthTracker {
     }
 
     pub(crate) fn record_eventsub_setup(&self, report: tm_pubsub::EventSubSetupReport) {
-        *self
-            .eventsub
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+        *crate::utilities::lock(&self.eventsub) = Some(report);
     }
 
     pub(crate) fn record_pubsub_setup(&self, report: tm_pubsub::PubSubSetupReport) {
-        *self
-            .pubsub
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+        *crate::utilities::lock(&self.pubsub) = Some(report);
     }
 
     pub(crate) fn record_pubsub_acknowledgement(&self, topic_class: &str) -> bool {
@@ -434,10 +416,7 @@ impl HealthTracker {
         let keys: std::collections::HashSet<_> =
             inventory.drops.iter().map(stable_drop_key).collect();
         let now = unix_now_infallible();
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         counters.drop_progress.retain_mut(|entry| {
             if keys.contains(&entry.drop_key) {
                 return true;
@@ -468,10 +447,7 @@ impl HealthTracker {
     }
 
     pub(crate) fn record_drop_progress(&self, drop: &InventoryDrop) {
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         Self::update_drop_progress(&mut counters, drop);
     }
 
@@ -688,10 +664,7 @@ impl HealthTracker {
     }
 
     fn increment(&self, selector: impl FnOnce(&mut StatusCounters) -> &mut u64) {
-        let mut counters = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counters = crate::utilities::lock(&self.counters);
         let value = selector(&mut counters);
         *value = value.saturating_add(1).min(MAX_COUNTER_VALUE);
     }
@@ -713,37 +686,23 @@ impl HealthTracker {
     }
 
     fn counters_snapshot(&self) -> StatusCounters {
-        self.counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        crate::utilities::lock(&self.counters).clone()
     }
 
     fn eventsub_snapshot(&self) -> Option<tm_pubsub::EventSubSetupReport> {
-        self.eventsub
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        crate::utilities::lock(&self.eventsub).clone()
     }
 
     pub(crate) fn pubsub_snapshot(&self) -> Option<tm_pubsub::PubSubSetupReport> {
-        self.pubsub
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        crate::utilities::lock(&self.pubsub).clone()
     }
 
     fn watch_slots_snapshot(&self) -> Vec<WatchSlotStatus> {
-        self.watch_slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        crate::utilities::lock(&self.watch_slots).clone()
     }
 
     fn lock_tasks(&self) -> MutexGuard<'_, BTreeMap<String, TaskStatus>> {
-        self.tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::utilities::lock(&self.tasks)
     }
 }
 

@@ -257,7 +257,7 @@ if ($windowsCacheSteps.Count -ne 1 -or
 # target fails, and saves the corpus from main only.
 $deepQualityWorkflow = Get-Content -Raw .github/workflows/deep-quality.yml
 if ([regex]::Matches($deepQualityWorkflow, '-max_total_time=120\b').Count -ne 1 -or
-    $deepQualityWorkflow -notmatch '(?m)^\s+targets=\(transport_parsers structured_input\)\s*$' -or
+    $deepQualityWorkflow -notmatch '(?m)^\s+targets=\(transport_parsers structured_input web_request\)\s*$' -or
     $deepQualityWorkflow -notmatch 'if ! wait "\$\{pids\[\$i\]\}"' -or
     $deepQualityWorkflow -notmatch '(?m)^\s+exit "\$status"\s*$') {
     throw 'Deep Quality must fuzz both targets for 120 seconds each and fail when either target fails.'

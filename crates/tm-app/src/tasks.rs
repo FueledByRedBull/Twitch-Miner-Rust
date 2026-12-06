@@ -43,9 +43,7 @@ impl TransportSlot {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::utilities::lock(&self.0)
     }
 
     #[cfg(test)]
