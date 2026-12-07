@@ -298,44 +298,64 @@ file.
 
 ## Opt-in v0.4.0 sections
 
-All five sections below are opt-in and are never written into an existing
+All sections below are opt-in and are never written into an existing
 `config.json` on load unless you configure them.
 
 ### Drop preferences (`drop_preferences`)
 
-Live-reloaded without a restart. Controls which Drop campaigns, rewards, and
-games take priority or are skipped when selecting channels and claiming Drops.
+Live-reloaded without a restart. Controls which Drop campaigns and rewards take
+priority or are skipped when selecting channels and claiming Drops.
 
 ```json
 "drop_preferences": {
-  "priority_campaigns": ["campaign-id-or-name"],
-  "excluded_campaigns": ["unwanted-campaign"],
-  "priority_rewards": ["exclusive-skin"],
-  "excluded_rewards": ["duplicate-spray"],
-  "priority_games": ["Counter-Strike 2"],
-  "excluded_games": ["Just Chatting"]
+  "campaign_priority": ["id:campaign-id", "Campaign Name"],
+  "reward_priority": ["Exclusive Skin"],
+  "campaign_exclude": ["Unwanted Campaign"],
+  "reward_exclude": ["Duplicate Spray"]
 }
 ```
 
-### Global badge and quest tracking (`track_rewards`)
+Drop scheduling also skips mathematically unfinishable drops (including
+multi-tier prerequisite chains whose longest remaining prerequisite chain
+exceeds the time left before expiry), checks account-link and prerequisite
+status, and reports actionable warnings in logs, notifications, `--status`
+(`drop_diagnostics`), and the Web UI.
 
-`false` by default (restart required to change). When `true`, the miner polls
-global Twitch badge and quest campaigns in the existing Drop loop (read-only),
-reports a summary in `--status`, and sends `REWARD_PROGRESS` and `BADGE_EARNED`
-events.
+### Global badge and quest tracking (`track_rewards` and `steer_rewards`)
+
+Both default to `false` (restart required to change).
+
+- `track_rewards`: polls global Twitch badge and quest campaigns in the
+  existing Drop loop (read-only), reports a summary in `--status`, and sends
+  `REWARD_PROGRESS` and `BADGE_EARNED` events.
+- `steer_rewards`: polls global quests and steers a watch slot toward eligible,
+  mathematically finishable game-specific watch-minute badge/quest channels
+  (`selection_reason = "reward-quest"` when no Drop campaign holds the primary
+  pin, or prioritizing matching channels on the spare slot when a Drop campaign
+  is active). Sitewide quests already progress on any watched channel and do
+  not lock a slot; subscription-gated quests are never steered. Enable
+  `track_rewards` as well if you also want `REWARD_PROGRESS` / `BADGE_EARNED`
+  notifications.
 
 ### External Client-Integrity helper (`integrity_helper`)
 
 Opt-in, restart required. When `command` is a non-empty argv array whose first
 element is an absolute executable path, the miner runs it directly (never
-through a shell) with a cleared environment (`env_clear()`), a 30-second
-timeout, and a 64 KiB stdout cap whenever Twitch rejects a request for a
-missing or expired `Client-Integrity` token. The helper prints JSON on stdout:
-`{"token":"...","expiration":1700000000}`.
+through a shell) with a cleared environment (`env_clear()`), `timeout_seconds`
+(default `60`, range `5..=300`), and a 16 KiB stdout cap whenever Twitch
+rejects a request for a missing or expired `Client-Integrity` token. The helper
+prints JSON on stdout:
+`{"client_integrity":"...","expires_at_unix":1700000000}`.
+
+Even when `integrity_helper` is not configured, Twitch integrity refusals are
+counted and surfaced in `runtime-status.json` (`integrity_helper`), the Web UI,
+and rate-limited `INTEGRITY_RENEWAL` alerts so you know immediately if Twitch
+starts rejecting Drop claims or other GraphQL calls.
 
 ```json
 "integrity_helper": {
   "command": ["/usr/local/bin/twitch-integrity-helper"],
+  "timeout_seconds": 60,
   "min_interval_minutes": 30
 }
 ```

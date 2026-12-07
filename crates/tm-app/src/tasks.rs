@@ -177,6 +177,10 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
             params.health.clone(),
         )
     });
+    let shared_reward_targets = params
+        .config
+        .steer_rewards
+        .then(crate::rewards::SharedRewardTargets::default);
     let minute = params.user_id.map(|user_id| {
         spawn_minute_watcher_loop(
             params.stop_rx.clone(),
@@ -186,6 +190,7 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
             params.observability.clone(),
             params.health.clone(),
             drop_coordinator.clone(),
+            shared_reward_targets.clone(),
             params.work_dir.to_path_buf(),
         )
     });
@@ -193,24 +198,27 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
         .initial_streamers
         .iter()
         .any(|streamer| streamer.settings.claim_drops);
-    let drop = (claims_enabled || params.config.track_rewards).then(|| {
-        params
-            .health
-            .register("drop", std::time::Duration::from_secs(45 * 60));
-        spawn_drop_claim_loop(
-            params.stop_rx.clone(),
-            Arc::clone(params.twitch),
-            params.observability.clone(),
-            params.health.clone(),
-            drop_coordinator.clone(),
-            DropLoopOptions {
-                claim_drops: claims_enabled,
-                track_rewards: params.config.track_rewards,
-                username: username.clone(),
-                wake: params.drops_wake.clone(),
-            },
-        )
-    });
+    let drop =
+        (claims_enabled || params.config.track_rewards || params.config.steer_rewards).then(|| {
+            params
+                .health
+                .register("drop", std::time::Duration::from_secs(45 * 60));
+            spawn_drop_claim_loop(
+                params.stop_rx.clone(),
+                Arc::clone(params.twitch),
+                params.observability.clone(),
+                params.health.clone(),
+                drop_coordinator.clone(),
+                DropLoopOptions {
+                    claim_drops: claims_enabled,
+                    track_rewards: params.config.track_rewards,
+                    steer_rewards: params.config.steer_rewards,
+                    shared_reward_targets,
+                    username: username.clone(),
+                    wake: params.drops_wake.clone(),
+                },
+            )
+        });
     let chat = Some(spawn_chat_manager_loop(
         params.stop_rx.clone(),
         params.runtime.clone(),
@@ -267,15 +275,11 @@ pub(crate) fn spawn_background_tasks(params: &BackgroundTaskParams<'_>) -> Resul
 }
 
 fn spawn_session_watch(params: &BackgroundTaskParams<'_>) -> Result<tokio::task::JoinHandle<()>> {
-    let integrity = params
-        .config
-        .integrity_helper
-        .is_configured()
-        .then(|| IntegrityWatch {
-            twitch: Arc::clone(params.twitch),
-            config: params.config.integrity_helper.clone(),
-            health: params.health.clone(),
-        });
+    let integrity = Some(IntegrityWatch {
+        twitch: Arc::clone(params.twitch),
+        config: params.config.integrity_helper.clone(),
+        health: params.health.clone(),
+    });
     Ok(spawn_session_watch_loop_with_integrity(
         params.stop_rx.clone(),
         TwitchAuthClient::with_client(build_http_client(params.twitch.network())?),

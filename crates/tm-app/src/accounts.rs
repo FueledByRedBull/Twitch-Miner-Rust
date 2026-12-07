@@ -90,6 +90,9 @@ pub(crate) fn ignored_root_mining_keys(config: &ConfigFile) -> Vec<&'static str>
     if config.track_rewards != defaults.track_rewards {
         ignored.push("track_rewards");
     }
+    if config.steer_rewards != defaults.steer_rewards {
+        ignored.push("steer_rewards");
+    }
     ignored
 }
 
@@ -305,6 +308,7 @@ pub(crate) fn merge_aggregate_status(
             proxy_scheme,
         },
         drops_benched: Vec::new(),
+        drop_diagnostics: None,
         integrity_helper: None,
         rewards: None,
         accounts: summaries,

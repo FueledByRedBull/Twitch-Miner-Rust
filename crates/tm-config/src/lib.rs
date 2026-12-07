@@ -360,6 +360,9 @@ pub struct ConfigFile {
     pub streak_discovery_games: Vec<String>,
     #[serde(default)]
     pub track_rewards: bool,
+    /// Opt-in active watch-slot steering for watch-minute global badge/quest campaigns.
+    #[serde(default)]
+    pub steer_rewards: bool,
     #[serde(default)]
     pub integrity_helper: IntegrityHelperConfig,
     #[serde(default)]
@@ -438,6 +441,7 @@ pub fn default_config_value() -> Value {
         },
         "streak_discovery_games": [],
         "track_rewards": false,
+        "steer_rewards": false,
         "integrity_helper": {
             "command": [],
             "timeout_seconds": 60,
@@ -1266,6 +1270,7 @@ const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "drop_preferences",
     "streak_discovery_games",
     "track_rewards",
+    "steer_rewards",
     "integrity_helper",
     "accounts",
     "web_ui",
@@ -1304,6 +1309,7 @@ const OPT_IN_TOP_LEVEL_KEYS: &[&str] = &[
     "drop_preferences",
     "streak_discovery_games",
     "track_rewards",
+    "steer_rewards",
     "integrity_helper",
     "accounts",
     "web_ui",

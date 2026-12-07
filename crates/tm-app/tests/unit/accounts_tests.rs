@@ -80,6 +80,7 @@ fn ready_child_status(
             proxy_scheme: None,
         },
         drops_benched: Vec::new(),
+        drop_diagnostics: None,
         integrity_helper: None,
         rewards: None,
         accounts: Vec::new(),

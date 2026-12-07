@@ -175,6 +175,7 @@ async fn watcher_pass_dispatches_arrival_first_and_attributes_its_failure() {
         ),
         health: HealthTracker::default(),
         claim_coordinator: crate::drops::DropClaimCoordinator::default(),
+        reward_targets: None,
         spade_urls: tokio::sync::Mutex::new(HashMap::new()),
     };
     let mut state = MinuteWatcherState {

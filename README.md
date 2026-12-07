@@ -24,9 +24,10 @@ self-supervising service on a Raspberry Pi, a server, or your desktop.
 - **Watch streaks**: prioritizes channels whose streak is at risk and can
   recover a missed streak from a recent VOD or clip.
 - **Drops**: prioritizes campaigns by expiry urgency and optional
-  `drop_preferences` (priority/excluded campaigns, rewards, and games), benches
-  stalled channels automatically, claims rewards when ready, and can track
-  global Twitch badges and quests (`track_rewards`).
+  `drop_preferences`, skips mathematically unfinishable drops and surfaces
+  account-link/prerequisite warnings, benches stalled channels automatically,
+  claims rewards when ready, and can track or steer watch slots for global
+  Twitch badges and quests (`track_rewards`, `steer_rewards`).
 - **Predictions** (off by default): configurable strategies,
   filters, delays, and stake limits.
 - **Extras**: raid following, moments, community goals, chat presence,

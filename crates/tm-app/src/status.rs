@@ -72,10 +72,13 @@ pub(crate) struct RuntimeStatus {
     /// Benched `(channel, campaign)` Drop stall cooldowns (anonymized keys only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) drops_benched: Vec<DropBenchStatus>,
-    /// Status of the opt-in external Client-Integrity renewal helper.
+    /// Aggregated Drop feasibility, account-link, and precondition warnings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drop_diagnostics: Option<DropDiagnosticsStatus>,
+    /// Status of the opt-in external Client-Integrity renewal helper and Twitch refusal metrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) integrity_helper: Option<IntegrityHelperStatus>,
-    /// Read-only global Twitch badge/quest tracking summary (opt-in).
+    /// Global Twitch badge/quest tracking and optional slot steering summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rewards: Option<RewardsStatus>,
     /// Per-account supervisor summaries when running in opt-in multi-account mode.
@@ -92,11 +95,47 @@ pub(crate) struct DropBenchStatus {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct DropDiagnosticsStatus {
+    #[serde(default)]
+    pub(crate) unfinishable: usize,
+    #[serde(default)]
+    pub(crate) unlinked_skipped: usize,
+    #[serde(default)]
+    pub(crate) unlinked_farming: usize,
+    #[serde(default)]
+    pub(crate) precondition_blocked: usize,
+    #[serde(default)]
+    pub(crate) precondition_ready_to_claim: usize,
+}
+
+impl DropDiagnosticsStatus {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.unfinishable == 0
+            && self.unlinked_skipped == 0
+            && self.unlinked_farming == 0
+            && self.precondition_blocked == 0
+            && self.precondition_ready_to_claim == 0
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct IntegrityHelperStatus {
     pub(crate) configured: bool,
     pub(crate) renewals: u64,
+    #[serde(default)]
+    pub(crate) refusals: u64,
+    #[serde(default)]
+    pub(crate) consecutive_failures: u32,
     pub(crate) last_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_error_class: Option<String>,
     pub(crate) last_run_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_refusal_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_refusal_operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_expires_at_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -114,6 +153,10 @@ pub(crate) struct RewardsStatus {
     pub(crate) in_progress: Vec<RewardInProgressStatus>,
     pub(crate) completed_today: u64,
     pub(crate) badges_owned: usize,
+    #[serde(default)]
+    pub(crate) steering_enabled: bool,
+    #[serde(default)]
+    pub(crate) steering_targets: usize,
 }
 
 /// Whether a proxy carries the connections, and its protocol. The address and
@@ -223,6 +266,7 @@ pub(crate) struct HealthTracker {
     reload: crate::reload::ReloadStatusTracker,
     network: Arc<Mutex<NetworkStatus>>,
     drops_benched: Arc<Mutex<Vec<DropBenchStatus>>>,
+    drop_diagnostics: Arc<Mutex<Option<DropDiagnosticsStatus>>>,
     integrity_helper: Arc<Mutex<Option<IntegrityHelperStatus>>>,
     rewards: Arc<Mutex<Option<RewardsStatus>>>,
 }
@@ -232,11 +276,47 @@ impl HealthTracker {
         *crate::utilities::lock(&self.drops_benched) = benched;
     }
 
+    pub(crate) fn set_drop_diagnostics(&self, diagnostics: DropDiagnosticsStatus) {
+        *crate::utilities::lock(&self.drop_diagnostics) =
+            (!diagnostics.is_empty()).then_some(diagnostics);
+    }
+
     pub(crate) fn set_integrity_helper_status(&self, status: IntegrityHelperStatus) {
         *crate::utilities::lock(&self.integrity_helper) = Some(status);
     }
 
-    pub(crate) fn record_integrity_helper_result(&self, outcome: &str, renewed: bool) {
+    pub(crate) fn sync_integrity_diagnostics(
+        &self,
+        configured: bool,
+        diag: &tm_twitch::IntegrityDiagnostics,
+    ) {
+        if !configured && diag.refusals == 0 {
+            return;
+        }
+        let mut guard = crate::utilities::lock(&self.integrity_helper);
+        let status = guard.get_or_insert_with(|| IntegrityHelperStatus {
+            configured,
+            ..IntegrityHelperStatus::default()
+        });
+        status.configured = configured;
+        status.refusals = diag.refusals.min(MAX_COUNTER_VALUE);
+        status.last_refusal_unix = diag.last_refusal_unix;
+        status
+            .last_refusal_operation
+            .clone_from(&diag.last_refusal_operation);
+        status.token_expires_at_unix = diag.token_expires_at_unix;
+        if !configured && diag.refusals > 0 && status.last_outcome.is_none() {
+            status.last_outcome = Some(String::from("unconfigured"));
+        }
+    }
+
+    pub(crate) fn record_integrity_helper_result(
+        &self,
+        outcome: &str,
+        renewed: bool,
+        error_class: Option<&str>,
+        token_expires_at_unix: Option<u64>,
+    ) -> u32 {
         let mut guard = crate::utilities::lock(&self.integrity_helper);
         let status = guard.get_or_insert_with(|| IntegrityHelperStatus {
             configured: true,
@@ -245,9 +325,16 @@ impl HealthTracker {
         status.configured = true;
         if renewed {
             status.renewals = status.renewals.saturating_add(1).min(MAX_COUNTER_VALUE);
+            status.consecutive_failures = 0;
+            status.last_error_class = None;
+            status.token_expires_at_unix = token_expires_at_unix;
+        } else if let Some(class) = error_class {
+            status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+            status.last_error_class = Some(class.to_string());
         }
         status.last_outcome = Some(outcome.to_string());
         status.last_run_unix = Some(unix_now_infallible());
+        status.consecutive_failures
     }
 
     pub(crate) fn set_rewards_status(&self, status: RewardsStatus) {
@@ -768,6 +855,7 @@ impl StatusReporter {
             config_reload: self.health.reload.status(),
             network: crate::utilities::lock(&self.health.network).clone(),
             drops_benched: crate::utilities::lock(&self.health.drops_benched).clone(),
+            drop_diagnostics: crate::utilities::lock(&self.health.drop_diagnostics).clone(),
             integrity_helper: crate::utilities::lock(&self.health.integrity_helper).clone(),
             rewards: crate::utilities::lock(&self.health.rewards).clone(),
             accounts: Vec::new(),

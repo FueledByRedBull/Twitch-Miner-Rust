@@ -743,6 +743,18 @@ fn inventory_campaign_drops(
                     .ok()
             })
         };
+        let precondition_ids: Vec<String> = drop
+            .precondition_drops
+            .as_ref()
+            .map(|requirements| {
+                requirements
+                    .iter()
+                    .map(|p| p.id.trim())
+                    .filter(|id| !id.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         let prerequisites_met = self_data.has_preconditions_met.or_else(|| {
             drop.precondition_drops
                 .as_ref()
@@ -762,6 +774,7 @@ fn inventory_campaign_drops(
             starts_at: parse_date(drop.start_at.as_deref().or(campaign.start_at.as_deref())),
             ends_at: parse_date(drop.end_at.as_deref().or(campaign.end_at.as_deref())),
             prerequisites_met,
+            precondition_ids,
             subscription_required: drop.required_subs.is_some_and(|n| n > 0),
             drop_instance_id,
             reward_name: drop

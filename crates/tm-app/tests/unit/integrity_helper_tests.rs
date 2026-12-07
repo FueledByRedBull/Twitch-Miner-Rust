@@ -143,4 +143,25 @@ async fn integrity_helper_rejects_bad_json_expired_token_and_nonzero_exit() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("status 7"), "{err}");
+    assert_eq!(super::classify_helper_error(&err), "non-zero-exit");
+    assert_eq!(
+        super::classify_helper_error(&anyhow::anyhow!("integrity helper timed out after 10s")),
+        "timeout"
+    );
+    assert_eq!(
+        super::classify_helper_error(&anyhow::anyhow!("integrity helper returned invalid JSON")),
+        "invalid-json"
+    );
+    assert_eq!(
+        super::classify_helper_error(&anyhow::anyhow!(
+            "integrity helper returned an already-expired token"
+        )),
+        "expired-token"
+    );
+    assert_eq!(
+        super::classify_helper_error(&anyhow::anyhow!(
+            "integrity helper returned a malformed token"
+        )),
+        "malformed-token"
+    );
 }

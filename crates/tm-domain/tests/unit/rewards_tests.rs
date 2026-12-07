@@ -92,3 +92,103 @@ fn diff_does_not_repeat_unchanged_quarters_or_emit_100_percent_quarter() {
     };
     assert!(diff_reward_snapshots(&previous, &current).is_empty());
 }
+
+#[test]
+fn active_reward_watch_targets_filter_unfinishable_sub_gated_and_completed() {
+    use super::{active_reward_watch_targets, RewardCampaignSummary, RewardGroupGoal};
+    use time::macros::datetime;
+
+    let now = datetime!(2026-12-07 12:00 UTC);
+    let mk_campaign =
+        |id: &str, sitewide: bool, game: Option<&str>, ends_in_mins: i64, goal: i64, subs: i64| {
+            RewardCampaignSummary {
+                id: id.into(),
+                name: id.into(),
+                is_sitewide: sitewide,
+                game_name: game.map(ToString::to_string),
+                starts_at: Some(now - time::Duration::hours(1)),
+                ends_at: Some(now + time::Duration::minutes(ends_in_mins)),
+                groups: vec![RewardGroupGoal {
+                    id: "g1".into(),
+                    minute_watched_goal: goal,
+                    subs_goal: subs,
+                    reward_names: vec!["Badge".into()],
+                }],
+            }
+        };
+
+    let campaigns = vec![
+        // Completed -> skipped
+        mk_campaign("done", true, None, 120, 30, 0),
+        // Sub-gated -> skipped
+        mk_campaign("sub", true, None, 120, 30, 1),
+        // Unfinishable (needs 60m, ends in 30m) -> skipped
+        mk_campaign("impossible", false, Some("Valorant"), 30, 60, 0),
+        // Feasible later deadline
+        mk_campaign("later", true, None, 240, 30, 0),
+        // Feasible earlier deadline (needs 45m, 15m already watched -> 30m left, ends in 60m)
+        mk_campaign("urgent", false, Some("Apex Legends"), 60, 45, 0),
+    ];
+    let progress = RewardProgressSnapshot {
+        in_progress: vec![group("urgent", "g1", 15, 45)],
+        completed_campaign_ids: BTreeSet::from([String::from("done")]),
+        earned_badges: Vec::new(),
+    };
+
+    let targets = active_reward_watch_targets(&campaigns, &progress, now);
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].campaign_id, "urgent");
+    assert_eq!(targets[0].remaining_minutes, 30);
+    assert_eq!(targets[1].campaign_id, "later");
+    assert_eq!(targets[1].remaining_minutes, 30);
+}
+
+#[test]
+fn reward_watch_logins_steers_game_specific_only_and_never_locks_for_sitewide() {
+    use super::{reward_watch_logins, RewardWatchTarget};
+    use crate::{Game, Stream, Streamer};
+    use time::macros::datetime;
+
+    let now = datetime!(2026-12-07 12:00 UTC);
+    let mk_streamer = |login: &str, game: &str, online: bool, discovered: bool| Streamer {
+        username: login.into(),
+        is_online: online,
+        discovered,
+        stream: Some(Stream {
+            game: Some(Game::from_name(game)),
+            ..Stream::default()
+        }),
+        ..Streamer::default()
+    };
+
+    let streamers = vec![
+        mk_streamer("any_game", "Just Chatting", true, false),
+        mk_streamer("discovered_apex", "Apex Legends", true, true),
+        mk_streamer("excluded_game", "BlockedGame", true, false),
+        mk_streamer("apex_streamer", "apex legends", true, false),
+        mk_streamer("offline_apex", "Apex Legends", false, false),
+    ];
+    let sitewide_only = vec![RewardWatchTarget {
+        campaign_id: "site".into(),
+        is_sitewide: true,
+        game_name: None,
+        ends_at: Some(now + time::Duration::hours(2)),
+        remaining_minutes: 15,
+    }];
+    assert!(
+        reward_watch_logins(&streamers, &sitewide_only, &[], now).is_empty(),
+        "sitewide quests already earn from any watched slot and must not pin one"
+    );
+
+    let mut targets = sitewide_only;
+    targets.push(RewardWatchTarget {
+        campaign_id: "apex".into(),
+        is_sitewide: false,
+        game_name: Some("Apex Legends".into()),
+        ends_at: Some(now + time::Duration::hours(4)),
+        remaining_minutes: 30,
+    });
+
+    let logins = reward_watch_logins(&streamers, &targets, &[String::from("blockedgame")], now);
+    assert_eq!(logins, vec!["apex_streamer"]);
+}

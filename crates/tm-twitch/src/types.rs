@@ -958,6 +958,14 @@ pub struct FollowersPage {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntegrityDiagnostics {
+    pub refusals: u64,
+    pub last_refusal_unix: Option<u64>,
+    pub last_refusal_operation: Option<String>,
+    pub token_expires_at_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InventoryDrop {
     pub id: String,
     pub campaign_id: String,
@@ -965,6 +973,7 @@ pub struct InventoryDrop {
     pub starts_at: Option<time::OffsetDateTime>,
     pub ends_at: Option<time::OffsetDateTime>,
     pub prerequisites_met: Option<bool>,
+    pub precondition_ids: Vec<String>,
     pub subscription_required: bool,
     pub drop_instance_id: String,
     pub reward_name: String,

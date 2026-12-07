@@ -38,10 +38,11 @@ pub use parsers::{
 pub use responses::{parse_reward_campaigns_json, parse_reward_progress_json};
 pub use types::{
     ArchivedVideo, ChannelPointsContext, ClaimBonusOutcome, ClaimDropOutcome, ClaimedDropReward,
-    DropCatalogCampaign, DropCatalogGame, DropSession, FollowersPage, GqlPersistedExtensions,
-    GqlPersistedOperation, GqlPersistedQuery, GqlRequest, InventoryDrop, InventorySnapshot,
-    MinuteWatchedRequest, RecentClip, StreamInfo, TwitchClientError, TwitchContractError,
-    TwitchEndpoints, TwitchFailureClass, ViewerDropsDashboard, WatchStreakMilestone,
+    DropCampaignSelf, DropCatalogCampaign, DropCatalogGame, DropSession, FollowersPage,
+    GqlPersistedExtensions, GqlPersistedOperation, GqlPersistedQuery, GqlRequest,
+    IntegrityDiagnostics, InventoryDrop, InventorySnapshot, MinuteWatchedRequest, RecentClip,
+    StreamInfo, TwitchClientError, TwitchContractError, TwitchEndpoints, TwitchFailureClass,
+    ViewerDropsDashboard, WatchStreakMilestone,
 };
 
 #[cfg(test)]

@@ -116,6 +116,7 @@ fn stale_or_repeatedly_failing_tasks_fail_health() {
         config_reload: crate::reload::ConfigReloadStatus::default(),
         network: NetworkStatus::default(),
         drops_benched: Vec::new(),
+        drop_diagnostics: None,
         integrity_helper: None,
         rewards: None,
         accounts: Vec::new(),

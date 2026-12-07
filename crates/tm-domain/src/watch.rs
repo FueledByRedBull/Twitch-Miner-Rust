@@ -419,6 +419,8 @@ pub struct ChannelScore {
     pub uncollected_streak: bool,
     /// The channel has an earnable Drop campaign.
     pub drops: bool,
+    /// The channel can advance an active global badge/quest campaign when opt-in steering is on.
+    pub reward_quest: bool,
     /// The active points multiplier in thousandths, the value `SUBSCRIBED` ranks by.
     pub multiplier_millis: u32,
     /// 1 for a channel in the top quartile of varying rewards in the ledger, else 0.
@@ -435,9 +437,16 @@ impl ChannelScore {
         Self {
             uncollected_streak: should_prioritize_streak(streamer, now),
             drops: streamer.can_watch_drop_campaign(),
+            reward_quest: false,
             multiplier_millis: multiplier_millis(streamer.total_multiplier()),
             yield_tier,
         }
+    }
+
+    #[must_use]
+    pub const fn with_reward_quest(mut self, reward_quest: bool) -> Self {
+        self.reward_quest = reward_quest;
+        self
     }
 }
 
@@ -1269,6 +1278,7 @@ mod tests {
         let score = |uncollected_streak, drops, multiplier_millis, yield_tier| ChannelScore {
             uncollected_streak,
             drops,
+            reward_quest: false,
             multiplier_millis,
             yield_tier,
         };
@@ -1304,6 +1314,7 @@ mod tests {
             ChannelScore {
                 uncollected_streak: true,
                 drops: true,
+                reward_quest: false,
                 multiplier_millis: 500,
                 yield_tier: 1,
             }

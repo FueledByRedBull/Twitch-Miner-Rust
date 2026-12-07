@@ -9,8 +9,8 @@ use tm_observability::Event as DiscordEvent;
 use tm_twitch::{DropCatalogCampaign, InventoryDrop, InventorySnapshot, TwitchClient};
 
 use crate::observability::AppObservability;
-use crate::rewards::RewardCoordinator;
-use crate::status::{anonymized_key, DropBenchStatus, HealthTracker};
+use crate::rewards::{RewardCoordinator, SharedRewardTargets};
+use crate::status::{anonymized_key, DropBenchStatus, DropDiagnosticsStatus, HealthTracker};
 
 const UNKNOWN_CLAIM_RETRY_DELAY: Duration = Duration::from_secs(30 * 60);
 const MAX_TRACKED_CLAIMS: usize = 256;
@@ -50,6 +50,12 @@ struct DropClaimState {
     notified_strikes: HashMap<String, u32>,
     /// Most recently chosen earnable Drop campaign ID for each channel.
     active_campaign_by_channel: HashMap<String, String>,
+    /// Campaigns most recently offered per channel, used to keep unlinked
+    /// campaign diagnostics stable across partial metadata refresh passes.
+    offered_campaigns_by_channel: HashMap<String, Vec<String>>,
+    /// Diagnostic warning keys currently active and already logged/notified so
+    /// repeated metadata passes do not spam the operator.
+    notified_diagnostics: HashSet<String>,
 }
 
 struct DropChannelWatch {
@@ -272,6 +278,62 @@ impl DropClaimCoordinator {
             .cloned()
     }
 
+    /// Updates the cached list of Drop campaigns offered by `channel_id` so
+    /// unlinked-campaign diagnostics stay stable across partial refresh passes.
+    pub(crate) fn set_offered_campaigns(&self, channel_id: &str, campaigns: Vec<String>) {
+        let mut state = self.locked();
+        if campaigns.is_empty() {
+            state.offered_campaigns_by_channel.remove(channel_id);
+        } else {
+            state
+                .offered_campaigns_by_channel
+                .insert(channel_id.to_string(), campaigns);
+        }
+    }
+
+    /// Returns the union of Drop campaigns currently offered across `online_channel_ids`,
+    /// pruning entries for channels that are no longer online/tracked.
+    pub(crate) fn offered_campaigns_for(
+        &self,
+        online_channel_ids: &HashSet<&str>,
+    ) -> HashSet<String> {
+        let mut state = self.locked();
+        state
+            .offered_campaigns_by_channel
+            .retain(|id, _| online_channel_ids.contains(id.as_str()));
+        state
+            .offered_campaigns_by_channel
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Reconciles active diagnostic warnings against previously notified keys:
+    /// clears keys for resolved conditions so a recurrence warns again, and
+    /// returns only newly appeared warnings without bursting on cap.
+    pub(crate) fn take_new_diagnostic_warnings(
+        &self,
+        warnings: Vec<DropDiagnosticWarning>,
+    ) -> Vec<DropDiagnosticWarning> {
+        let active_keys: HashSet<&str> = warnings.iter().map(|w| w.key.as_str()).collect();
+        let mut state = self.locked();
+        state
+            .notified_diagnostics
+            .retain(|key| active_keys.contains(key.as_str()));
+        let mut fresh = Vec::new();
+        for warning in warnings {
+            if state.notified_diagnostics.contains(&warning.key) {
+                continue;
+            }
+            if state.notified_diagnostics.len() < MAX_TRACKED_CLAIMS {
+                state.notified_diagnostics.insert(warning.key.clone());
+                fresh.push(warning);
+            }
+        }
+        fresh
+    }
+
     pub(crate) fn is_benched(&self, channel_id: &str, now: Instant) -> bool {
         let mut state = self.locked();
         state.benched.retain(|_, until| *until > now);
@@ -413,6 +475,8 @@ pub(crate) fn drop_is_claimable(drop: &InventoryDrop) -> bool {
 pub(crate) struct DropLoopOptions {
     pub(crate) claim_drops: bool,
     pub(crate) track_rewards: bool,
+    pub(crate) steer_rewards: bool,
+    pub(crate) shared_reward_targets: Option<SharedRewardTargets>,
     pub(crate) username: String,
     pub(crate) wake: Option<Arc<tokio::sync::Notify>>,
 }
@@ -429,7 +493,13 @@ pub(crate) fn spawn_drop_claim_loop(
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30 * 60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut stop = stop;
-        let mut reward_coordinator = options.track_rewards.then(RewardCoordinator::default);
+        let mut reward_coordinator = (options.track_rewards || options.steer_rewards).then(|| {
+            RewardCoordinator::new(
+                options.track_rewards,
+                options.steer_rewards,
+                options.shared_reward_targets,
+            )
+        });
         loop {
             let wake_fut = async {
                 match options.wake.as_ref() {
@@ -901,10 +971,19 @@ pub(crate) fn channel_drop_target_with_campaign(
         // A campaign the channel offers but the inventory has not listed yet is
         // one the account has not started; finished ones are in `excluded`.
         eligible |= all_rewards.is_empty();
+        let by_id: HashMap<&str, &InventoryDrop> = all_rewards
+            .iter()
+            .copied()
+            .filter(|drop| !drop.id.is_empty())
+            .map(|drop| (drop.id.as_str(), drop))
+            .collect();
         eligible |= rewards.iter().any(|drop| {
+            let prereq_state = precondition_state(drop, &by_id, preferences, now);
             !drop.is_claimed
                 && !drop.subscription_required
-                && drop.prerequisites_met != Some(false)
+                && prereq_state != PreconditionState::Unmet
+                && prereq_state != PreconditionState::Blocked
+                && prereq_state != PreconditionState::ReadyToClaim
                 && drop.starts_at.is_none_or(|start| start <= now)
                 && drop.ends_at.is_none_or(|end| {
                     end > now
@@ -917,9 +996,17 @@ pub(crate) fn channel_drop_target_with_campaign(
                 && drop.current_minutes_watched < drop.required_minutes_watched
                 && (drop.starts_at.is_none()
                     || drop.ends_at.is_none()
-                    || drop.prerequisites_met.is_none())
+                    || prereq_state == PreconditionState::Unknown)
         });
         for target in rewards.into_iter().filter_map(|drop| {
+            if matches!(
+                precondition_state(drop, &by_id, preferences, now),
+                PreconditionState::Unmet
+                    | PreconditionState::Blocked
+                    | PreconditionState::ReadyToClaim
+            ) {
+                return None;
+            }
             let rank = drop_preference_rank(drop, preferences);
             watch_target(drop, now).map(|target| target.with_rank(rank))
         }) {
@@ -972,6 +1059,369 @@ pub(crate) fn watch_target(
         now,
     );
     target.feasible_at(now).then_some(target)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreconditionState {
+    Met,
+    Unknown,
+    Unmet,
+    ReadyToClaim,
+    Blocked,
+}
+
+fn precondition_state(
+    drop: &InventoryDrop,
+    by_id: &HashMap<&str, &InventoryDrop>,
+    preferences: &DropPreferences,
+    now: tm_domain::OffsetDateTime,
+) -> PreconditionState {
+    if !drop.precondition_ids.is_empty() {
+        let mut any_ready_to_claim = false;
+        let mut any_unmet = false;
+        let mut memo: HashMap<&str, bool> = HashMap::new();
+        let mut stack: HashSet<&str> = HashSet::new();
+        if !drop.id.is_empty() {
+            stack.insert(drop.id.as_str());
+        }
+        for prereq_id in &drop.precondition_ids {
+            if let Some(prereq) = by_id.get(prereq_id.as_str()).copied() {
+                if prereq.is_claimed {
+                    continue;
+                }
+                if drop_is_claimable(prereq) {
+                    any_ready_to_claim = true;
+                    continue;
+                }
+                if is_permanently_blocked(prereq, by_id, preferences, now, &mut stack, &mut memo) {
+                    return PreconditionState::Blocked;
+                }
+                any_unmet = true;
+            }
+        }
+        if any_ready_to_claim {
+            return PreconditionState::ReadyToClaim;
+        }
+        if any_unmet {
+            return PreconditionState::Unmet;
+        }
+    }
+    match drop.prerequisites_met {
+        Some(true) => PreconditionState::Met,
+        Some(false) => PreconditionState::Unmet,
+        None => PreconditionState::Unknown,
+    }
+}
+
+fn is_permanently_blocked<'a>(
+    drop: &'a InventoryDrop,
+    by_id: &HashMap<&'a str, &'a InventoryDrop>,
+    preferences: &DropPreferences,
+    now: tm_domain::OffsetDateTime,
+    stack: &mut HashSet<&'a str>,
+    memo: &mut HashMap<&'a str, bool>,
+) -> bool {
+    if drop.is_claimed || drop_is_claimable(drop) {
+        return false;
+    }
+    if !drop.id.is_empty() {
+        if let Some(&cached) = memo.get(drop.id.as_str()) {
+            return cached;
+        }
+        if !stack.insert(drop.id.as_str()) {
+            return true;
+        }
+    }
+    let blocked = if drop.subscription_required
+        || preferences
+            .reward_exclude
+            .iter()
+            .any(|entry| matches_reward_entry(entry, &drop.reward_name))
+    {
+        true
+    } else if let Some(ends_at) = drop.ends_at {
+        let remaining = drop
+            .required_minutes_watched
+            .saturating_sub(drop.current_minutes_watched)
+            .max(0);
+        ends_at <= now || (ends_at - now).whole_seconds() < remaining.saturating_mul(60)
+    } else {
+        false
+    } || drop.precondition_ids.iter().any(|prereq_id| {
+        by_id.get(prereq_id.as_str()).is_some_and(|prereq| {
+            is_permanently_blocked(prereq, by_id, preferences, now, stack, memo)
+        })
+    });
+    if !drop.id.is_empty() {
+        stack.remove(drop.id.as_str());
+        memo.insert(drop.id.as_str(), blocked);
+    }
+    blocked
+}
+
+/// Critical-path watch minutes required for `drop` plus the longest chain of
+/// unclaimed ancestor prerequisites in the same campaign. Sibling prerequisites
+/// progress concurrently from the same watch minutes, so `max` (not sum) gives
+/// the minimum time required.
+fn chain_remaining_minutes<'a>(
+    drop: &'a InventoryDrop,
+    by_id: &HashMap<&'a str, &'a InventoryDrop>,
+    stack: &mut HashSet<&'a str>,
+    memo: &mut HashMap<&'a str, i64>,
+) -> i64 {
+    if drop.is_claimed {
+        return 0;
+    }
+    if !drop.id.is_empty() {
+        if let Some(&cached) = memo.get(drop.id.as_str()) {
+            return cached;
+        }
+        if !stack.insert(drop.id.as_str()) {
+            return 0;
+        }
+    }
+    let own = drop
+        .required_minutes_watched
+        .saturating_sub(drop.current_minutes_watched)
+        .max(0);
+    let longest_prereq = drop
+        .precondition_ids
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()).copied())
+        .map(|prereq| chain_remaining_minutes(prereq, by_id, stack, memo))
+        .max()
+        .unwrap_or(0);
+    let total = own.saturating_add(longest_prereq);
+    if !drop.id.is_empty() {
+        stack.remove(drop.id.as_str());
+        memo.insert(drop.id.as_str(), total);
+    }
+    total
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DropDiagnosticWarning {
+    pub(crate) key: String,
+    pub(crate) error_class: &'static str,
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DropDiagnosticsReport {
+    pub(crate) status: DropDiagnosticsStatus,
+    pub(crate) warnings: Vec<DropDiagnosticWarning>,
+}
+
+/// Evaluates inventory, catalog, and channel-offered metadata for mathematically
+/// unfinishable drops, unlinked game-account campaigns, and precondition-chain
+/// blocks so operators receive actionable warnings instead of silent stalls.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn analyze_drop_diagnostics(
+    snapshot: &InventorySnapshot,
+    catalog: &[DropCatalogCampaign],
+    offered_campaigns: &HashSet<String>,
+    account_link: DropAccountLink,
+    preferences: &DropPreferences,
+    anonymize: bool,
+    now: tm_domain::OffsetDateTime,
+) -> DropDiagnosticsReport {
+    let mut report = DropDiagnosticsReport::default();
+
+    let mut campaign_names: HashMap<&str, &str> = HashMap::new();
+    for campaign in catalog {
+        if let (Some(id), Some(name)) = (
+            campaign.id.as_deref().filter(|id| !id.is_empty()),
+            campaign.name.as_deref().filter(|name| !name.is_empty()),
+        ) {
+            campaign_names.insert(id, name);
+        }
+    }
+    for drop in &snapshot.drops {
+        if !drop.campaign_id.is_empty() && !drop.campaign_name.is_empty() {
+            campaign_names
+                .entry(drop.campaign_id.as_str())
+                .or_insert(drop.campaign_name.as_str());
+        }
+    }
+
+    let label_campaign = |campaign_id: &str| -> String {
+        if !anonymize {
+            if let Some(name) = campaign_names.get(campaign_id) {
+                return (*name).to_string();
+            }
+        }
+        anonymized_key("camp", campaign_id)
+    };
+    let label_drop = |drop: &InventoryDrop| -> String {
+        if !anonymize && !drop.reward_name.trim().is_empty() {
+            return drop.reward_name.trim().to_string();
+        }
+        let id = if drop.id.is_empty() {
+            drop.drop_instance_id.as_str()
+        } else {
+            drop.id.as_str()
+        };
+        anonymized_key("drop", id)
+    };
+
+    // 1. Account-link awareness: warn only on unlinked campaigns the account
+    // already started in inventory or that a watched channel is actively offering.
+    let mut unlinked_ids: HashSet<&str> = snapshot
+        .unlinked_campaign_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .collect();
+    for campaign in catalog {
+        if campaign.is_unlinked() {
+            if let Some(id) = campaign
+                .id
+                .as_deref()
+                .filter(|id| !id.is_empty() && offered_campaigns.contains(*id))
+            {
+                unlinked_ids.insert(id);
+            }
+        }
+    }
+    let pref_excluded = preference_excluded_campaign_ids(snapshot, catalog, preferences);
+    let link_excluded = link_excluded_campaign_ids(snapshot, catalog, account_link);
+    let mut sorted_unlinked: Vec<&str> = unlinked_ids
+        .into_iter()
+        .filter(|id| !pref_excluded.contains(*id))
+        .collect();
+    sorted_unlinked.sort_unstable();
+    match account_link {
+        DropAccountLink::Linked => {
+            report.status.unlinked_skipped = sorted_unlinked.len();
+            for campaign_id in sorted_unlinked {
+                let label = label_campaign(campaign_id);
+                report.warnings.push(DropDiagnosticWarning {
+                    key: format!("unlinked-skip:{campaign_id}"),
+                    error_class: "drop-account-unlinked",
+                    message: format!(
+                        "Skipping Drop campaign {label}: game account is not linked on Twitch (drop_account_link = \"linked\")"
+                    ),
+                });
+            }
+        }
+        DropAccountLink::All => {
+            report.status.unlinked_farming = sorted_unlinked.len();
+            for campaign_id in sorted_unlinked {
+                let label = label_campaign(campaign_id);
+                report.warnings.push(DropDiagnosticWarning {
+                    key: format!("unlinked-farm:{campaign_id}"),
+                    error_class: "drop-account-unlinked",
+                    message: format!(
+                        "Farming Drop campaign {label} while game account is unlinked on Twitch; link it before rewards expire"
+                    ),
+                });
+            }
+        }
+        DropAccountLink::None => {}
+    }
+
+    // 2. Per-campaign feasibility and precondition-chain diagnostics.
+    let mut by_campaign: HashMap<&str, Vec<&InventoryDrop>> = HashMap::new();
+    for drop in &snapshot.drops {
+        if !drop.campaign_id.is_empty()
+            && !pref_excluded.contains(&drop.campaign_id)
+            && !link_excluded.contains(&drop.campaign_id)
+        {
+            by_campaign
+                .entry(drop.campaign_id.as_str())
+                .or_default()
+                .push(drop);
+        }
+    }
+    let mut campaign_keys: Vec<&str> = by_campaign.keys().copied().collect();
+    campaign_keys.sort_unstable();
+
+    for campaign_id in campaign_keys {
+        let Some(drops) = by_campaign.get(campaign_id) else {
+            continue;
+        };
+        let by_id: HashMap<&str, &InventoryDrop> = drops
+            .iter()
+            .copied()
+            .filter(|drop| !drop.id.is_empty())
+            .map(|drop| (drop.id.as_str(), drop))
+            .collect();
+        for drop in drops {
+            if drop.is_claimed
+                || drop.subscription_required
+                || drop.required_minutes_watched <= 0
+                || preferences
+                    .reward_exclude
+                    .iter()
+                    .any(|entry| matches_reward_entry(entry, &drop.reward_name))
+            {
+                continue;
+            }
+            if drop.starts_at.is_some_and(|start| start > now) {
+                continue;
+            }
+            let drop_id_key = if drop.id.is_empty() {
+                drop.drop_instance_id.as_str()
+            } else {
+                drop.id.as_str()
+            };
+            let state = precondition_state(drop, &by_id, preferences, now);
+            match state {
+                PreconditionState::ReadyToClaim => {
+                    report.status.precondition_ready_to_claim += 1;
+                    let drop_label = label_drop(drop);
+                    let camp_label = label_campaign(campaign_id);
+                    report.warnings.push(DropDiagnosticWarning {
+                        key: format!("prereq-claim:{campaign_id}:{drop_id_key}"),
+                        error_class: "drop-precondition-unclaimed",
+                        message: format!(
+                            "Drop {drop_label} ({camp_label}) is waiting for a completed prerequisite Drop to be claimed first"
+                        ),
+                    });
+                    continue;
+                }
+                PreconditionState::Blocked => {
+                    report.status.precondition_blocked += 1;
+                    let drop_label = label_drop(drop);
+                    let camp_label = label_campaign(campaign_id);
+                    report.warnings.push(DropDiagnosticWarning {
+                        key: format!("prereq-blocked:{campaign_id}:{drop_id_key}"),
+                        error_class: "drop-precondition-blocked",
+                        message: format!(
+                            "Skipping Drop {drop_label} ({camp_label}): prerequisite Drop cannot be completed (expired, unfinishable, excluded, or requires subscription)"
+                        ),
+                    });
+                    continue;
+                }
+                PreconditionState::Met | PreconditionState::Unmet | PreconditionState::Unknown => {}
+            }
+
+            if let Some(ends_at) = drop.ends_at {
+                if ends_at > now {
+                    let mut stack = HashSet::new();
+                    let mut memo = HashMap::new();
+                    let needed_minutes =
+                        chain_remaining_minutes(drop, &by_id, &mut stack, &mut memo);
+                    let seconds_left = (ends_at - now).whole_seconds();
+                    if needed_minutes > 0 && seconds_left < needed_minutes.saturating_mul(60) {
+                        report.status.unfinishable += 1;
+                        let mins_left = seconds_left / 60;
+                        let drop_label = label_drop(drop);
+                        let camp_label = label_campaign(campaign_id);
+                        report.warnings.push(DropDiagnosticWarning {
+                            key: format!("unfinishable:{campaign_id}:{drop_id_key}"),
+                            error_class: "drop-unfinishable",
+                            message: format!(
+                                "Skipping mathematically unfinishable Drop {drop_label} ({camp_label}): needs {needed_minutes}m, only {mins_left}m remain before deadline"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    report
 }
 
 #[cfg(test)]
@@ -1352,5 +1802,213 @@ mod tests {
                 assert_eq!(res, Some((1, true)));
             }
         }
+    }
+
+    #[test]
+    fn precondition_chains_and_unfinishable_drops_skip_dead_timers() {
+        use std::collections::HashSet;
+        use tm_config::{DropAccountLink, DropPreferences};
+        use tm_domain::OffsetDateTime;
+
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let make = |id: &str, camp: &str, name: &str, req: i64, cur: i64, ends_secs: u64| {
+            tm_twitch::InventoryDrop {
+                id: id.into(),
+                campaign_id: camp.into(),
+                campaign_name: camp.into(),
+                drop_instance_id: format!("inst-{id}"),
+                reward_name: name.into(),
+                starts_at: Some(now - Duration::from_secs(600)),
+                ends_at: Some(now + Duration::from_secs(ends_secs)),
+                required_minutes_watched: req,
+                current_minutes_watched: cur,
+                prerequisites_met: Some(true),
+                ..Default::default()
+            }
+        };
+
+        // Drop A is complete & unclaimed; Drop B depends on Drop A.
+        let drop_a_ready = make("a", "c-ready", "Tier 1", 30, 30, 7200);
+        let mut drop_b_waiting = make("b", "c-ready", "Tier 2", 60, 0, 7200);
+        drop_b_waiting.prerequisites_met = None;
+        drop_b_waiting.precondition_ids = vec!["a".into()];
+        let (eligible, target, _) = super::channel_drop_target_with_campaign(
+            &[drop_a_ready.clone(), drop_b_waiting.clone()],
+            &["c-ready".into()],
+            &HashSet::new(),
+            &DropPreferences::default(),
+            now,
+        );
+        assert!(!eligible);
+        assert!(target.is_none());
+
+        // Drop C needs 40m (feasible in 60m); Drop D depends on C and needs 40m
+        // (chain needs 80m > 60m left -> unfinishable!).
+        let drop_c = make("c", "c-chain", "Part 1", 40, 0, 3600);
+        let mut drop_d = make("d", "c-chain", "Part 2", 40, 0, 3600);
+        drop_d.prerequisites_met = Some(false);
+        drop_d.precondition_ids = vec!["c".into()];
+
+        // Drop E requires sub; Drop F depends on E -> permanently blocked!
+        let mut drop_e_sub = make("e", "c-blocked", "Sub Only", 15, 0, 7200);
+        drop_e_sub.subscription_required = true;
+        let mut drop_f_blocked = make("f", "c-blocked", "Locked Followup", 15, 0, 7200);
+        drop_f_blocked.prerequisites_met = None;
+        drop_f_blocked.precondition_ids = vec!["e".into()];
+        let (blocked_eligible, _, _) = super::channel_drop_target_with_campaign(
+            &[drop_e_sub.clone(), drop_f_blocked.clone()],
+            &["c-blocked".into()],
+            &HashSet::new(),
+            &DropPreferences::default(),
+            now,
+        );
+        assert!(!blocked_eligible);
+
+        let snapshot = tm_twitch::InventorySnapshot {
+            drops: vec![
+                drop_a_ready,
+                drop_b_waiting,
+                drop_c,
+                drop_d,
+                drop_e_sub,
+                drop_f_blocked,
+            ],
+            ..Default::default()
+        };
+        let report = super::analyze_drop_diagnostics(
+            &snapshot,
+            &[],
+            &HashSet::new(),
+            DropAccountLink::Linked,
+            &DropPreferences::default(),
+            false,
+            now,
+        );
+        assert_eq!(report.status.precondition_ready_to_claim, 1);
+        assert_eq!(report.status.precondition_blocked, 1);
+        assert_eq!(report.status.unfinishable, 1);
+    }
+
+    #[test]
+    fn unlinked_account_diagnostics_warn_only_on_relevant_campaigns() {
+        use std::collections::HashSet;
+        use tm_config::{DropAccountLink, DropPreferences};
+        use tm_domain::OffsetDateTime;
+
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let unlinked_camp = |id: &str, name: &str| tm_twitch::DropCatalogCampaign {
+            id: Some(id.into()),
+            name: Some(name.into()),
+            game: None,
+            status: Some("ACTIVE".into()),
+            self_data: Some(tm_twitch::DropCampaignSelf {
+                is_account_connected: Some(false),
+            }),
+            account_link_url: Some("https://example.invalid/link".into()),
+        };
+        let snapshot = tm_twitch::InventorySnapshot {
+            unlinked_campaign_ids: vec!["c-unlinked-inv".into()],
+            ..Default::default()
+        };
+        let catalog = vec![
+            unlinked_camp("c-unlinked-offered", "Offered Unlinked"),
+            unlinked_camp("c-unlinked-noise", "Random Game"),
+        ];
+        let offered = HashSet::from([String::from("c-unlinked-offered")]);
+        let report = super::analyze_drop_diagnostics(
+            &snapshot,
+            &catalog,
+            &offered,
+            DropAccountLink::Linked,
+            &DropPreferences::default(),
+            false,
+            now,
+        );
+        assert_eq!(report.status.unlinked_skipped, 2);
+        assert_eq!(report.status.unlinked_farming, 0);
+        assert!(!report
+            .warnings
+            .iter()
+            .any(|w| w.key.contains("c-unlinked-noise")));
+
+        let anon = super::analyze_drop_diagnostics(
+            &snapshot,
+            &catalog,
+            &offered,
+            DropAccountLink::All,
+            &DropPreferences::default(),
+            true,
+            now,
+        );
+        assert_eq!(anon.status.unlinked_farming, 2);
+        assert!(anon
+            .warnings
+            .iter()
+            .all(|w| !w.message.contains("Offered Unlinked")));
+    }
+
+    #[test]
+    fn shared_ancestors_and_sibling_prerequisites_use_dag_critical_path() {
+        use std::collections::HashSet;
+        use tm_config::{DropAccountLink, DropPreferences};
+        use tm_domain::OffsetDateTime;
+
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let make = |id: &str, camp: &str, req: i64, cur: i64, ends_mins: u64, prereqs: &[&str]| {
+            tm_twitch::InventoryDrop {
+                id: id.into(),
+                campaign_id: camp.into(),
+                campaign_name: camp.into(),
+                reward_name: id.into(),
+                starts_at: Some(now - Duration::from_secs(600)),
+                ends_at: Some(now + Duration::from_secs(ends_mins * 60)),
+                required_minutes_watched: req,
+                current_minutes_watched: cur,
+                prerequisites_met: Some(prereqs.is_empty()),
+                precondition_ids: prereqs.iter().map(|s| (*s).to_string()).collect(),
+                ..Default::default()
+            }
+        };
+
+        // Transitive DAG: T3 lists [T1, T2] where T2 lists [T1] — NOT a cycle!
+        let t1 = make("t1", "dag", 30, 10, 300, &[]);
+        let t2 = make("t2", "dag", 30, 0, 300, &["t1"]);
+        let t3 = make("t3", "dag", 30, 0, 300, &["t1", "t2"]);
+
+        // Sibling prerequisites: A (60m) and B (60m) progress concurrently, D needs 30m
+        // -> critical path is 60 + 30 = 90m <= 100m remaining (feasible!).
+        let a = make("a", "sib", 60, 0, 100, &[]);
+        let b = make("b", "sib", 60, 0, 100, &[]);
+        let d = make("d", "sib", 30, 0, 100, &["a", "b"]);
+
+        let snapshot = tm_twitch::InventorySnapshot {
+            drops: vec![t1, t2, t3, a, b, d],
+            ..Default::default()
+        };
+        let report = super::analyze_drop_diagnostics(
+            &snapshot,
+            &[],
+            &HashSet::new(),
+            DropAccountLink::Linked,
+            &DropPreferences::default(),
+            false,
+            now,
+        );
+        assert_eq!(report.status.precondition_blocked, 0);
+        assert_eq!(report.status.unfinishable, 0);
+
+        // Diagnostic alert reconciliation drops resolved keys and re-alerts if they recur.
+        let coordinator = DropClaimCoordinator::default();
+        let w = || super::DropDiagnosticWarning {
+            key: "unlinked:camp-1".into(),
+            error_class: "drop-account-unlinked",
+            message: "msg".into(),
+        };
+        assert_eq!(coordinator.take_new_diagnostic_warnings(vec![w()]).len(), 1);
+        assert_eq!(coordinator.take_new_diagnostic_warnings(vec![w()]).len(), 0);
+        // Condition clears:
+        assert_eq!(coordinator.take_new_diagnostic_warnings(vec![]).len(), 0);
+        // Condition recurs -> notifies again:
+        assert_eq!(coordinator.take_new_diagnostic_warnings(vec![w()]).len(), 1);
     }
 }

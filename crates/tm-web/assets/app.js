@@ -248,8 +248,11 @@
     const rewardsBlock = $("rewards-block");
     if (rewards && typeof rewards === "object") {
       rewardsBlock.hidden = false;
+      const steerBit = rewards.steering_enabled
+        ? ` · Steering active (${rewards.steering_targets ?? 0})`
+        : "";
       $("rewards-summary").textContent =
-        `Tracked quests: ${rewards.tracked ?? 0} · Completed today: ${rewards.completed_today ?? 0} · Badges observed: ${rewards.badges_owned ?? 0}`;
+        `Tracked quests: ${rewards.tracked ?? 0} · Completed today: ${rewards.completed_today ?? 0} · Badges observed: ${rewards.badges_owned ?? 0}${steerBit}`;
     } else {
       rewardsBlock.hidden = true;
     }
@@ -286,11 +289,56 @@
         el("span", "badge badge-warn", `Restart needed: ${reload.needs_restart.join(", ")}`)
       );
     }
-    if (s.integrity_helper && s.integrity_helper.configured) {
+    if (s.integrity_helper) {
       const ih = s.integrity_helper;
-      row.appendChild(
-        el("span", "badge", `Integrity helper: ${ih.renewals ?? 0} renewals (${ih.last_outcome || "idle"})`)
-      );
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!ih.configured && (ih.refusals || 0) > 0) {
+        const op = ih.last_refusal_operation ? ` (${ih.last_refusal_operation})` : "";
+        row.appendChild(
+          el("span", "badge badge-warn", `Integrity refusals: ${ih.refusals}${op} · no helper`)
+        );
+      } else if (ih.configured && (ih.consecutive_failures || 0) > 0) {
+        const cls = ih.last_error_class ? `: ${ih.last_error_class}` : "";
+        row.appendChild(
+          el("span", "badge badge-warn", `Integrity helper failing (${ih.consecutive_failures}${cls})`)
+        );
+      } else if (ih.configured && ih.token_expires_at_unix && ih.token_expires_at_unix > nowSec + 60) {
+        row.appendChild(
+          el("span", "badge badge-ok", `Integrity token active · ${ih.renewals ?? 0} renewals`)
+        );
+      } else if (ih.configured) {
+        row.appendChild(
+          el("span", "badge", `Integrity helper: ${ih.renewals ?? 0} renewals (${ih.last_outcome || "idle"})`)
+        );
+      }
+    }
+    if (s.drop_diagnostics) {
+      const dd = s.drop_diagnostics;
+      if ((dd.unfinishable || 0) > 0) {
+        row.appendChild(
+          el("span", "badge badge-warn", `Unfinishable drops skipped: ${dd.unfinishable}`)
+        );
+      }
+      if ((dd.unlinked_skipped || 0) > 0) {
+        row.appendChild(
+          el("span", "badge badge-warn", `Unlinked campaigns skipped: ${dd.unlinked_skipped}`)
+        );
+      }
+      if ((dd.unlinked_farming || 0) > 0) {
+        row.appendChild(
+          el("span", "badge badge-warn", `Unlinked campaigns farming: ${dd.unlinked_farming}`)
+        );
+      }
+      if ((dd.precondition_ready_to_claim || 0) > 0) {
+        row.appendChild(
+          el("span", "badge badge-warn", `Prerequisite drops ready to claim: ${dd.precondition_ready_to_claim}`)
+        );
+      }
+      if ((dd.precondition_blocked || 0) > 0) {
+        row.appendChild(
+          el("span", "badge badge-warn", `Precondition-blocked drops: ${dd.precondition_blocked}`)
+        );
+      }
     }
     if (s.earnings && s.earnings.earnings_stall) {
       row.appendChild(el("span", "badge badge-warn", "Earnings stall"));

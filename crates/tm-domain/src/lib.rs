@@ -23,8 +23,9 @@ pub use prediction::{
     MAX_PREDICTION_POINTS,
 };
 pub use rewards::{
-    diff_reward_snapshots, EarnedBadge, RewardCampaignSummary, RewardChange, RewardGroupGoal,
-    RewardGroupProgress, RewardProgressSnapshot,
+    active_reward_watch_targets, diff_reward_snapshots, reward_watch_logins, EarnedBadge,
+    RewardCampaignSummary, RewardChange, RewardGroupGoal, RewardGroupProgress,
+    RewardProgressSnapshot, RewardWatchTarget,
 };
 pub use time::OffsetDateTime;
 pub use types::{
