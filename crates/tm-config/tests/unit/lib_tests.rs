@@ -1515,6 +1515,7 @@ fn v040_opt_in_keys_validate_and_are_never_written_into_existing_files() {
     let loaded = load_or_create_config(&path).unwrap();
     assert!(loaded.drop_preferences.is_empty());
     assert!(!loaded.track_rewards);
+    assert!(!loaded.steer_rewards);
     assert!(!loaded.integrity_helper.is_configured());
     assert!(loaded.accounts.is_empty());
     assert!(!loaded.web_ui.enabled);

@@ -1,9 +1,11 @@
 //! Pure domain types and diff logic for global Twitch badge and quest tracking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+
+use crate::types::Streamer;
 
 /// Summary of an active Twitch reward/quest campaign.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +168,196 @@ pub fn diff_reward_snapshots(
     }
 
     changes
+}
+
+/// An active, watch-minute-earnable global reward/quest campaign that can still
+/// be completed before its deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewardWatchTarget {
+    pub campaign_id: String,
+    pub is_sitewide: bool,
+    pub game_name: Option<String>,
+    pub ends_at: Option<OffsetDateTime>,
+    pub remaining_minutes: i64,
+}
+
+impl RewardWatchTarget {
+    /// Whether enough time remains before `ends_at` to finish `remaining_minutes`.
+    #[must_use]
+    pub fn feasible_at(&self, now: OffsetDateTime) -> bool {
+        if self.remaining_minutes <= 0 {
+            return false;
+        }
+        self.ends_at.is_none_or(|ends_at| {
+            ends_at > now
+                && (ends_at - now).whole_seconds() >= self.remaining_minutes.saturating_mul(60)
+        })
+    }
+
+    /// Whether `streamer` is playing a game eligible for this reward target.
+    #[must_use]
+    pub fn matches_game(&self, stream_game_name: &str) -> bool {
+        if self.is_sitewide {
+            return true;
+        }
+        let Some(required) = self
+            .game_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return false;
+        };
+        let playing = stream_game_name.trim();
+        !playing.is_empty() && playing.eq_ignore_ascii_case(required)
+    }
+}
+
+/// Computes active, mathematically finishable watch-minute reward targets sorted
+/// by earliest deadline, then shortest remaining watch time, then campaign ID.
+///
+/// Subscription-gated groups (`subs_goal > 0`) and already completed or
+/// unfinishable campaigns are skipped.
+#[must_use]
+pub fn active_reward_watch_targets(
+    campaigns: &[RewardCampaignSummary],
+    progress: &RewardProgressSnapshot,
+    now: OffsetDateTime,
+) -> Vec<RewardWatchTarget> {
+    let progress_by_key: BTreeMap<(&str, &str), &RewardGroupProgress> = progress
+        .in_progress
+        .iter()
+        .map(|entry| ((entry.campaign_id.as_str(), entry.group_id.as_str()), entry))
+        .collect();
+
+    let mut targets = Vec::new();
+    for campaign in campaigns {
+        if campaign.id.trim().is_empty() || progress.completed_campaign_ids.contains(&campaign.id) {
+            continue;
+        }
+        if campaign.starts_at.is_some_and(|start| start > now) {
+            continue;
+        }
+        if campaign.ends_at.is_some_and(|end| end <= now) {
+            continue;
+        }
+        if !campaign.is_sitewide
+            && campaign
+                .game_name
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        let mut best_remaining: Option<i64> = None;
+        for group in &campaign.groups {
+            if group.minute_watched_goal <= 0 || group.subs_goal > 0 {
+                continue;
+            }
+            let current = match progress_by_key.get(&(campaign.id.as_str(), group.id.as_str())) {
+                Some(entry) => {
+                    if matches!(
+                        entry.status.trim().to_ascii_uppercase().as_str(),
+                        "COMPLETED" | "CLAIMED"
+                    ) {
+                        continue;
+                    }
+                    entry.current_minutes_watched.max(0)
+                }
+                None => 0,
+            };
+            let remaining = group.minute_watched_goal.saturating_sub(current);
+            if remaining <= 0 {
+                continue;
+            }
+            let candidate = RewardWatchTarget {
+                campaign_id: campaign.id.clone(),
+                is_sitewide: campaign.is_sitewide,
+                game_name: campaign.game_name.clone(),
+                ends_at: campaign.ends_at,
+                remaining_minutes: remaining,
+            };
+            if candidate.feasible_at(now) && best_remaining.is_none_or(|prev| remaining < prev) {
+                best_remaining = Some(remaining);
+            }
+        }
+        if let Some(remaining_minutes) = best_remaining {
+            targets.push(RewardWatchTarget {
+                campaign_id: campaign.id.clone(),
+                is_sitewide: campaign.is_sitewide,
+                game_name: campaign.game_name.clone(),
+                ends_at: campaign.ends_at,
+                remaining_minutes,
+            });
+        }
+    }
+
+    targets.sort_by(|left, right| {
+        left.ends_at
+            .is_none()
+            .cmp(&right.ends_at.is_none())
+            .then_with(|| left.ends_at.cmp(&right.ends_at))
+            .then_with(|| left.remaining_minutes.cmp(&right.remaining_minutes))
+            .then_with(|| left.campaign_id.cmp(&right.campaign_id))
+    });
+    targets
+}
+
+/// Ordered logins of online, non-discovered, non-suspended configured channels
+/// that can advance at least one feasible game-specific [`RewardWatchTarget`].
+///
+/// Sitewide quests already earn minutes from whichever channel is being watched,
+/// so they intentionally return no steering candidates rather than locking a
+/// watch slot away from fair rotation for no gain.
+#[must_use]
+pub fn reward_watch_logins(
+    streamers: &[Streamer],
+    targets: &[RewardWatchTarget],
+    game_exclusions: &[String],
+    now: OffsetDateTime,
+) -> Vec<String> {
+    let ordered_targets: Vec<&RewardWatchTarget> = targets
+        .iter()
+        .filter(|target| !target.is_sitewide && target.feasible_at(now))
+        .collect();
+    if ordered_targets.is_empty() {
+        return Vec::new();
+    }
+    let excluded: HashSet<String> = game_exclusions
+        .iter()
+        .map(|game| game.trim().to_ascii_lowercase())
+        .filter(|game| !game.is_empty())
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut logins = Vec::new();
+    for target in ordered_targets {
+        for streamer in streamers {
+            if !streamer.is_online
+                || streamer.discovered
+                || streamer
+                    .watch_suspended_until
+                    .is_some_and(|until| until > now)
+                || seen.contains(&streamer.username)
+            {
+                continue;
+            }
+            let game = streamer
+                .stream
+                .as_ref()
+                .map(crate::types::Stream::game_name)
+                .unwrap_or_default();
+            let game_lower = game.trim().to_ascii_lowercase();
+            if !game_lower.is_empty() && excluded.contains(&game_lower) {
+                continue;
+            }
+            if target.matches_game(&game) && seen.insert(streamer.username.clone()) {
+                logins.push(streamer.username.clone());
+            }
+        }
+    }
+    logins
 }
 
 #[cfg(test)]

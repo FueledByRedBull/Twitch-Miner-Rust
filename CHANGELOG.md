@@ -9,18 +9,25 @@
   plaintext. For stronger separation, supply an external key via
   `TCPM_COOKIE_KEY_FILE`.
 - Drops scheduling now accounts for campaign expiry slack (with coarse urgency
-  tiers so equal-deadline channels do not ping-pong), honors a new live-reloaded
-  `drop_preferences` section for priority/excluded campaigns, rewards, and
-  games, and benches stalled `(channel, campaign)` pairs for 30 minutes
-  (doubling up to 4 hours after 20 minutes without progress) with escalation-only
+  tiers so equal-deadline channels do not ping-pong), skips mathematically
+  unfinishable drops (including multi-tier prerequisite chains whose longest
+  prerequisite chain exceeds time until expiry), warns on unlinked game-account
+  campaigns and unclaimed/blocked prerequisites in logs, alerts, `--status`
+  (`drop_diagnostics`), and the Web UI, honors live-reloaded `drop_preferences`,
+  and benches stalled `(channel, campaign)` pairs for 30 minutes (doubling up
+  to 4 hours after 20 minutes without progress) with escalation-only
   notifications.
-- New opt-in `track_rewards` setting tracks global Twitch badge and quest
-  campaigns (read-only), prints a summary in `--status`, and sends
-  `REWARD_PROGRESS` and `BADGE_EARNED` events.
+- New opt-in `track_rewards` and `steer_rewards` settings track global Twitch
+  badge and quest campaigns in the existing Drop loop, print a summary in
+  `--status`, send `REWARD_PROGRESS` and `BADGE_EARNED` events, and optionally
+  steer watch slots toward eligible finishable watch-minute quests without
+  displacing active Drop campaigns.
 - New opt-in `integrity_helper` setting runs a user-supplied absolute-path
   executable (direct argv, no shell) when Twitch rejects a request for a missing
   or expired `Client-Integrity` token, respecting strict timeouts, rate limits,
-  and output limits.
+  and output limits. Twitch integrity refusals, failing operation names, token
+  expiry, and helper failure classes are surfaced in `--status`, the Web UI,
+  and rate-limited alerts even when no helper is configured.
 - New opt-in multi-account supervision (`accounts` list in the root
   `config.json`) runs up to 8 accounts under isolated `accounts/<id>/`
   directories with per-account proxies, keys, restart backoff, an aggregate

@@ -150,6 +150,11 @@ pub(super) async fn refresh_watch_selection_metadata_inner(
     // `None` when the inventory read failed: eligibility then keeps its
     // previous value, because a failed read is not evidence of no rewards.
     let mut inventory_drops = None;
+    let mut diagnostics_inputs: Option<(
+        tm_twitch::InventorySnapshot,
+        Vec<tm_twitch::DropCatalogCampaign>,
+        tm_config::DropPreferences,
+    )> = None;
     let due = due_metadata_refreshes(streamers, now);
     let excluded_campaign_ids = Arc::new(
         if due
@@ -206,9 +211,10 @@ pub(super) async fn refresh_watch_selection_metadata_inner(
                         &catalog,
                         &preferences,
                     );
-                    let mut excluded = excluded_drop_campaign_ids(snapshot);
+                    let mut excluded = excluded_drop_campaign_ids(&snapshot);
                     excluded.extend(link_excluded);
                     excluded.extend(pref_excluded);
+                    diagnostics_inputs = Some((snapshot, catalog, preferences));
                     excluded
                 }
                 Err(error) => {
@@ -321,6 +327,36 @@ pub(super) async fn refresh_watch_selection_metadata_inner(
         failures += usize::from(log_watch_selection_refresh_result(result));
     }
 
+    if let Some((snapshot, catalog, preferences)) = diagnostics_inputs {
+        let online_ids: HashSet<&str> = streamers
+            .iter()
+            .filter(|s| s.is_online && s.settings.farm_drops && !s.channel_id.is_empty())
+            .map(|s| s.channel_id.as_str())
+            .collect();
+        let offered = claim_coordinator.offered_campaigns_for(&online_ids);
+        let report = crate::drops::analyze_drop_diagnostics(
+            &snapshot,
+            &catalog,
+            &offered,
+            claim_coordinator.account_link(),
+            &preferences,
+            observability.anonymize_logs(),
+            now,
+        );
+        if let Some(health) = health.as_ref() {
+            health.set_drop_diagnostics(report.status);
+        }
+        for warning in claim_coordinator.take_new_diagnostic_warnings(report.warnings) {
+            tracing::warn!(
+                task = "drop",
+                error_class = warning.error_class,
+                "{}",
+                warning.message
+            );
+            observability.spawn_event(tm_observability::Event::DropStatus, warning.message);
+        }
+    }
+
     failures
 }
 
@@ -343,7 +379,7 @@ async fn drop_catalog_for_link_check(
         })
 }
 
-fn excluded_drop_campaign_ids(snapshot: tm_twitch::InventorySnapshot) -> HashSet<String> {
+fn excluded_drop_campaign_ids(snapshot: &tm_twitch::InventorySnapshot) -> HashSet<String> {
     // A finished campaign can leave the in-progress list, so a claimed reward
     // with no remaining inventory row also means there is nothing left to earn.
     let in_progress: HashSet<&str> = snapshot
@@ -351,16 +387,16 @@ fn excluded_drop_campaign_ids(snapshot: tm_twitch::InventorySnapshot) -> HashSet
         .iter()
         .map(|drop| drop.campaign_id.as_str())
         .collect();
-    let finished: Vec<String> = snapshot
+    let finished = snapshot
         .claimed_rewards
         .iter()
         .filter(|reward| !in_progress.contains(reward.campaign_id.as_str()))
-        .map(|reward| reward.campaign_id.clone())
-        .collect();
+        .map(|reward| reward.campaign_id.clone());
     snapshot
         .completed_campaign_ids
-        .into_iter()
-        .chain(snapshot.subscription_only_campaign_ids)
+        .iter()
+        .cloned()
+        .chain(snapshot.subscription_only_campaign_ids.iter().cloned())
         .chain(finished)
         .collect()
 }
@@ -413,6 +449,9 @@ async fn refresh_drop_campaign_eligibility(
             .as_deref()
             .is_some_and(|game_id| !game_id.trim().is_empty());
     if !has_game || claim_coordinator.is_benched(&streamer.channel_id, now_instant) {
+        if !has_game {
+            claim_coordinator.set_offered_campaigns(&streamer.channel_id, Vec::new());
+        }
         runtime
             .set_drop_campaign_eligibility_if_current(
                 streamer.channel_id.clone(),
@@ -433,6 +472,14 @@ async fn refresh_drop_campaign_eligibility(
                 streamer.username
             )
         })?;
+    claim_coordinator.set_offered_campaigns(
+        &streamer.channel_id,
+        campaign_ids
+            .iter()
+            .filter(|id| !id.trim().is_empty())
+            .cloned()
+            .collect(),
+    );
     let active_campaigns: Vec<String> = campaign_ids
         .into_iter()
         .filter(|campaign_id| {

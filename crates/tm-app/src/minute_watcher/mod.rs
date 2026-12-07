@@ -49,6 +49,7 @@ struct MinuteWatcherContext {
     observability: AppObservability,
     health: HealthTracker,
     claim_coordinator: crate::drops::DropClaimCoordinator,
+    reward_targets: Option<crate::rewards::SharedRewardTargets>,
     spade_urls: tokio::sync::Mutex<HashMap<String, SpadeCacheEntry>>,
 }
 
@@ -339,6 +340,7 @@ pub(crate) fn spawn_minute_watcher_loop(
     observability: AppObservability,
     health: HealthTracker,
     claim_coordinator: crate::drops::DropClaimCoordinator,
+    reward_targets: Option<crate::rewards::SharedRewardTargets>,
     work_dir: std::path::PathBuf,
 ) -> tokio::task::JoinHandle<()> {
     let context = MinuteWatcherContext {
@@ -348,6 +350,7 @@ pub(crate) fn spawn_minute_watcher_loop(
         observability,
         health,
         claim_coordinator,
+        reward_targets,
         spade_urls: tokio::sync::Mutex::new(HashMap::new()),
     };
     tokio::spawn(run_minute_watcher_loop(stop, context, work_dir))
@@ -506,6 +509,24 @@ async fn select_watch_logins(
         })
         .collect();
     state.yield_tiers.refresh(StdInstant::now()).await;
+    let campaign_logins = snapshot.campaign_watch_logins(now);
+    let reward_logins = context
+        .reward_targets
+        .as_ref()
+        .map(|shared| {
+            let targets = shared.snapshot();
+            tm_domain::reward_watch_logins(
+                &snapshot.streamers,
+                &targets,
+                &snapshot.game_exclusions,
+                now,
+            )
+        })
+        .unwrap_or_default();
+    let pinned_drop_covers_reward = campaign_logins
+        .iter()
+        .find(|login| eligible.iter().any(|candidate| candidate == *login))
+        .is_some_and(|login| reward_logins.contains(login));
     let scores = eligible
         .iter()
         .filter_map(|login| {
@@ -514,12 +535,17 @@ async fn select_watch_logins(
                 .iter()
                 .find(|streamer| &streamer.username == login)?;
             let tier = state.yield_tiers.tier(&streamer.channel_id);
-            Some((login.clone(), ChannelScore::of(streamer, tier, now)))
+            let boost_reward = !pinned_drop_covers_reward && reward_logins.contains(login);
+            Some((
+                login.clone(),
+                ChannelScore::of(streamer, tier, now).with_reward_quest(boost_reward),
+            ))
         })
         .collect::<HashMap<_, _>>();
-    let watch_logins = state.watch_rotation.select_with_progress(
+    let watch_logins = state.watch_rotation.select_with_rewards(
         &eligible,
-        &snapshot.campaign_watch_logins(now),
+        &campaign_logins,
+        &reward_logins,
         &streak_candidates,
         &credit_times,
         &scores,

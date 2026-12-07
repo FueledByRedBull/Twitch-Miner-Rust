@@ -29,6 +29,7 @@ pub(crate) enum SpadeCacheEntry {
 pub(crate) struct WatchRotation {
     queue: VecDeque<String>,
     pinned_campaign: Option<String>,
+    pinned_is_reward: bool,
     spare_since: Option<RuntimeTime>,
     promoted_streak_broadcasts: HashMap<String, String>,
     last_voluntary_switch: Option<RuntimeTime>,
@@ -66,7 +67,7 @@ impl WatchRotation {
 
     /// `scores` break the tie at a fair rotation only: the queue stays FIFO and
     /// a channel without a score counts as the default one.
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     pub(crate) fn select_with_progress(
         &mut self,
         ordered_eligible: &[String],
@@ -76,17 +77,54 @@ impl WatchRotation {
         scores: &HashMap<String, ChannelScore>,
         now: RuntimeTime,
     ) -> Vec<String> {
+        self.select_with_rewards(
+            ordered_eligible,
+            campaign_logins,
+            &[],
+            streak_candidates,
+            credit_times,
+            scores,
+            now,
+        )
+    }
+
+    /// Selects watch slots honoring Drop campaign priority first, then optional
+    /// global reward/quest steering (`reward_logins`) when no Drop campaign holds
+    /// the primary pin, and fair rotation with `scores` on remaining slots.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub(crate) fn select_with_rewards(
+        &mut self,
+        ordered_eligible: &[String],
+        campaign_logins: &[String],
+        reward_logins: &[String],
+        streak_candidates: &[StreakCandidate],
+        credit_times: &HashMap<String, RuntimeTime>,
+        scores: &HashMap<String, ChannelScore>,
+        now: RuntimeTime,
+    ) -> Vec<String> {
         let previous_spare_slots =
             MAX_CONCURRENT_WATCHERS - usize::from(self.pinned_campaign.is_some());
-        let pinned_campaign = campaign_logins
+        let drop_pin = campaign_logins
             .iter()
             .find(|login| ordered_eligible.iter().any(|eligible| eligible == *login))
             .cloned();
+        let (pinned_campaign, pinned_is_reward) = match drop_pin {
+            Some(login) => (Some(login), false),
+            None => match reward_logins
+                .iter()
+                .find(|login| ordered_eligible.iter().any(|eligible| eligible == *login))
+                .cloned()
+            {
+                Some(login) => (Some(login), true),
+                None => (None, false),
+            },
+        };
         let campaign_changed = self.pinned_campaign != pinned_campaign;
         if campaign_changed {
             self.fair_hold = None;
         }
         self.pinned_campaign = pinned_campaign;
+        self.pinned_is_reward = pinned_is_reward;
         // One promotion per broadcast. A record is released only when the
         // channel reports a different broadcast, never when it drops out of the
         // eligible set for a pass, so a suspension or presence blip cannot hand
@@ -109,7 +147,13 @@ impl WatchRotation {
         // queue against that pool instead of rebuilding it on every pass.
         let mut spare_candidates = ordered_eligible
             .iter()
-            .filter(|login| !campaign_logins.contains(login))
+            .filter(|login| {
+                if self.pinned_is_reward {
+                    Some(*login) != self.pinned_campaign.as_ref()
+                } else {
+                    !campaign_logins.contains(login)
+                }
+            })
             .cloned()
             .collect::<Vec<_>>();
         if spare_candidates.is_empty() {
@@ -140,8 +184,12 @@ impl WatchRotation {
             self.watchdog_rotation_pending = false;
             self.fair_hold = None;
             if let Some(pinned) = &self.pinned_campaign {
-                self.selection_reasons
-                    .insert(pinned.clone(), "campaign-priority");
+                let reason = if self.pinned_is_reward {
+                    "reward-quest"
+                } else {
+                    "campaign-priority"
+                };
+                self.selection_reasons.insert(pinned.clone(), reason);
             }
             return self.pinned_campaign.iter().cloned().collect();
         }
@@ -234,7 +282,11 @@ impl WatchRotation {
         self.selection_reasons.clear();
         for login in &selected {
             let reason = if self.pinned_campaign.as_ref() == Some(login) {
-                "campaign-priority"
+                if self.pinned_is_reward {
+                    "reward-quest"
+                } else {
+                    "campaign-priority"
+                }
             } else if !fair_rotated
                 && self
                     .last_voluntary_switch

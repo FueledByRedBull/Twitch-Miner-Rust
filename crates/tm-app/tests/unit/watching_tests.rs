@@ -875,3 +875,35 @@ fn scores_never_change_the_campaign_pin_or_a_streak_promotion() {
     assert_eq!(selected, logins(&["charlie", "alpha"]));
     assert_eq!(promoted.selection_reason("charlie"), "streak-promotion");
 }
+
+#[test]
+fn reward_quest_steering_pins_when_no_drop_campaign_is_active_and_yields_to_drops() {
+    let eligible = logins(&["alpha", "bravo", "charlie"]);
+    let mut rotation = WatchRotation::default();
+
+    // Without an active Drop campaign, reward_logins pins the priority slot.
+    let selected = rotation.select_with_rewards(
+        &eligible,
+        &[],
+        &logins(&["charlie"]),
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        ts(0),
+    );
+    assert_eq!(selected, logins(&["charlie", "alpha"]));
+    assert_eq!(rotation.selection_reason("charlie"), "reward-quest");
+
+    // Once a Drop campaign becomes active on "bravo", Drops take the primary pin.
+    let selected = rotation.select_with_rewards(
+        &eligible,
+        &logins(&["bravo"]),
+        &logins(&["charlie"]),
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        ts(60),
+    );
+    assert_eq!(selected[0], "bravo");
+    assert_eq!(rotation.selection_reason("bravo"), "campaign-priority");
+}

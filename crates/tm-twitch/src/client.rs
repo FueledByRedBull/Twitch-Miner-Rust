@@ -31,11 +31,11 @@ use crate::types::{
     ArchivedVideo, ArchivedVideosData, AvailableDropsData, ChannelPointsContext, ClaimBonusData,
     ClaimBonusOutcome, ClaimDropData, ClaimDropOutcome, CommunityGoalContributionData,
     DropCatalogCampaign, DropCatalogData, DropSession, DropSessionData, EmptyMutationData,
-    FollowersData, GameDirectoryData, GqlPersistedOperation, InventoryData, InventoryDrop,
-    InventorySnapshot, LiveStatusData, MakePredictionData, PlaybackAccessTokenData, RecentClip,
-    RecentClipsData, RewardCampaignsData, RewardListData, RewardProgressData, StreamInfo,
-    StreamInfoData, TwitchClientError, TwitchEndpoints, UserContributionData, UserIdData,
-    UserLoginData, WatchStreakMilestone,
+    FollowersData, GameDirectoryData, GqlPersistedOperation, IntegrityDiagnostics, InventoryData,
+    InventoryDrop, InventorySnapshot, LiveStatusData, MakePredictionData, PlaybackAccessTokenData,
+    RecentClip, RecentClipsData, RewardCampaignsData, RewardListData, RewardProgressData,
+    StreamInfo, StreamInfoData, TwitchClientError, TwitchEndpoints, UserContributionData,
+    UserIdData, UserLoginData, WatchStreakMilestone,
 };
 use crate::{operations, CLIENT_ID};
 
@@ -64,6 +64,8 @@ pub struct TwitchClient {
     client_version: Mutex<CachedClientVersion>,
     client_integrity: std::sync::RwLock<Option<(String, u64)>>,
     integrity_refusals: tokio::sync::Notify,
+    integrity_refusals_count: AtomicU64,
+    integrity_last_refusal: Mutex<Option<(u64, String)>>,
     /// Keyed by channel login, so it is bounded by the channels ever watched.
     playback_playlists: Mutex<std::collections::HashMap<String, CachedMediaPlaylist>>,
     playback_full_preflights: AtomicU64,
@@ -247,6 +249,8 @@ impl TwitchClient {
             }),
             client_integrity: std::sync::RwLock::new(None),
             integrity_refusals: tokio::sync::Notify::new(),
+            integrity_refusals_count: AtomicU64::new(0),
+            integrity_last_refusal: Mutex::new(None),
             playback_playlists: Mutex::default(),
             playback_full_preflights: AtomicU64::new(0),
             playback_cached_ticks: AtomicU64::new(0),
@@ -327,6 +331,34 @@ impl TwitchClient {
     #[must_use]
     pub fn integrity_refusals(&self) -> &tokio::sync::Notify {
         &self.integrity_refusals
+    }
+
+    /// Secret-free diagnostic snapshot of Twitch integrity refusals and active token expiry.
+    #[must_use]
+    pub fn integrity_diagnostics(&self) -> IntegrityDiagnostics {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default();
+        let token_expires_at_unix = self
+            .client_integrity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(_, expires_at_unix)| {
+                (*expires_at_unix > now_unix.saturating_add(60)).then_some(*expires_at_unix)
+            });
+        let last_refusal = self
+            .integrity_last_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        IntegrityDiagnostics {
+            refusals: self.integrity_refusals_count.load(Ordering::Relaxed),
+            last_refusal_unix: last_refusal.as_ref().map(|(ts, _)| *ts),
+            last_refusal_operation: last_refusal.map(|(_, op)| op),
+            token_expires_at_unix,
+        }
     }
 
     /// Fetches active global reward/quest campaigns using a read-only GQL query.
@@ -1186,6 +1218,18 @@ impl TwitchClient {
         };
         if let Ok(ref value) = result {
             if payload_has_integrity_error(value) {
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or_default();
+                let operation = safe_operation_label(&payload);
+                self.integrity_refusals_count
+                    .fetch_add(1, Ordering::Relaxed);
+                *self
+                    .integrity_last_refusal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((now_unix, operation));
                 self.integrity_refusals.notify_one();
             }
         }
@@ -1357,6 +1401,19 @@ impl TwitchClient {
                 failure: crate::types::TwitchFailureClass::Other,
             })
     }
+}
+
+fn safe_operation_label(payload: &serde_json::Value) -> String {
+    crate::parsers::operation_name(payload)
+        .map(|name| name.trim().to_string())
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+        .unwrap_or_else(|| String::from("gql"))
 }
 
 fn is_retryable_read_status(status: StatusCode) -> bool {

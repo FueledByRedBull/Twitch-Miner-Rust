@@ -117,6 +117,7 @@ async fn watch_cadence_includes_request_time_without_catch_up() {
         ),
         health: HealthTracker::default(),
         claim_coordinator: crate::drops::DropClaimCoordinator::default(),
+        reward_targets: None,
         spade_urls: tokio::sync::Mutex::new(HashMap::new()),
     };
     let (sender, mut stop) = tokio::sync::watch::channel(false);
@@ -685,6 +686,7 @@ async fn pending_metadata_does_not_block_watch_selection_and_is_reaped_on_stop()
         ),
         health: HealthTracker::default(),
         claim_coordinator: crate::drops::DropClaimCoordinator::default(),
+        reward_targets: None,
         spade_urls: tokio::sync::Mutex::new(HashMap::new()),
     };
     let mut state = MinuteWatcherState {

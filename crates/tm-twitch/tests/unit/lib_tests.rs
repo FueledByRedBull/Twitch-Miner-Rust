@@ -3198,3 +3198,100 @@ fn parses_reward_campaigns_and_progress_payloads() {
     assert!(snap.completed_campaign_ids.contains("rc-done"));
     assert_eq!(snap.earned_badges.len(), 1);
 }
+
+#[test]
+fn parses_inventory_precondition_ids_and_reports_integrity_token_expiry() {
+    let payload = serde_json::json!({
+        "data": {
+            "currentUser": {
+                "inventory": {
+                    "dropCampaignsInProgress": [{
+                        "id": "camp-1",
+                        "name": "Tiered Camp",
+                        "timeBasedDrops": [
+                            {
+                                "id": "drop-1",
+                                "name": "Tier 1",
+                                "requiredMinutesWatched": 30,
+                                "self": {
+                                    "dropInstanceID": "inst-1",
+                                    "currentMinutesWatched": 30,
+                                    "isClaimed": false
+                                }
+                            },
+                            {
+                                "id": "drop-2",
+                                "name": "Tier 2",
+                                "requiredMinutesWatched": 60,
+                                "preconditionDrops": [{ "id": "drop-1" }],
+                                "self": {
+                                    "dropInstanceID": "inst-2",
+                                    "currentMinutesWatched": 0,
+                                    "isClaimed": false
+                                }
+                            }
+                        ]
+                    }]
+                }
+            }
+        }
+    });
+    let drops = crate::parse_inventory_drops(&payload);
+    assert_eq!(drops.len(), 2);
+    assert!(drops[0].precondition_ids.is_empty());
+    assert_eq!(drops[1].precondition_ids, vec!["drop-1"]);
+    assert_eq!(drops[1].prerequisites_met, Some(false));
+
+    let client = TwitchClient::with_client_and_endpoints(
+        reqwest::Client::new(),
+        "token",
+        "ua",
+        TwitchEndpoints::default(),
+    );
+    let diag = client.integrity_diagnostics();
+    assert_eq!(diag.refusals, 0);
+    assert!(diag.token_expires_at_unix.is_none());
+
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    client.set_client_integrity("v4.valid", future).unwrap();
+    assert_eq!(
+        client.integrity_diagnostics().token_expires_at_unix,
+        Some(future)
+    );
+}
+
+#[tokio::test]
+async fn integrity_refusal_records_count_and_operation_name() {
+    let (base, _requests, server) = spawn_http_server([
+        (
+            200,
+            r#"<script>window.__twilightBuildID = "ef928475-9403-42f2-8a34-55784bd08e16"</script>"#,
+        ),
+        (200, r#"{"errors":[{"message":"failed integrity check"}]}"#),
+    ]);
+    let client = TwitchClient::with_client_and_endpoints(
+        reqwest::Client::new(),
+        "token",
+        "ua",
+        TwitchEndpoints {
+            twitch_url: base.clone(),
+            gql_url: format!("{base}/gql"),
+            playback_url: format!("{base}/hls/"),
+        },
+    );
+    let err = client.claim_drop("drop-instance-1").await.unwrap_err();
+    assert!(matches!(err, TwitchClientError::IntegrityRequired { .. }));
+    server.join().unwrap();
+
+    let diag = client.integrity_diagnostics();
+    assert_eq!(diag.refusals, 1);
+    assert!(diag.last_refusal_unix.is_some());
+    assert_eq!(
+        diag.last_refusal_operation.as_deref(),
+        Some("DropsPage_ClaimDropRewards")
+    );
+}

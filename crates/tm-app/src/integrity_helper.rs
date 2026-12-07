@@ -169,6 +169,29 @@ impl IntegrityHelper {
     }
 }
 
+/// Maps an [`IntegrityHelper::renew_if_allowed`] failure into a bounded,
+/// secret-free diagnostic class for `runtime-status.json`.
+pub(crate) fn classify_helper_error(error: &anyhow::Error) -> &'static str {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    if text.contains("timed out") {
+        "timeout"
+    } else if text.contains("exited with status") {
+        "non-zero-exit"
+    } else if text.contains("exceeded") {
+        "stdout-too-large"
+    } else if text.contains("invalid json") {
+        "invalid-json"
+    } else if text.contains("already-expired") {
+        "expired-token"
+    } else if text.contains("malformed token") {
+        "malformed-token"
+    } else if text.contains("spawn") {
+        "spawn-failed"
+    } else {
+        "helper-error"
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "../tests/unit/integrity_helper_tests.rs"]

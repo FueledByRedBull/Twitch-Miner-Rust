@@ -88,6 +88,7 @@ pub(crate) const SETTING_RULES: &[Rule] = &[
     // Live because the config-watch task reads the running value at each check.
     live("streak_discovery_games", true),
     restart("track_rewards", true),
+    restart("steer_rewards", true),
     restart("integrity_helper", false),
     restart("accounts", false),
     restart("web_ui", false),
