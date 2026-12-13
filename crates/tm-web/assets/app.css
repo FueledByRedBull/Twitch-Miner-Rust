@@ -918,7 +918,7 @@ button, [role="tab"], [role="switch"] {
 
 .accounts-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
   gap: 9px;
   padding: 12px 13px;
 }
@@ -934,7 +934,9 @@ button, [role="tab"], [role="switch"] {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
@@ -964,8 +966,15 @@ button, [role="tab"], [role="switch"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.acct-chip-meta .meta-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 /* Workspace Alert Banners & Onboarding */
