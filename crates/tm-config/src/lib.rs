@@ -22,13 +22,20 @@ use tm_net::NetworkPolicy;
 
 mod reload;
 mod settings;
+mod web_edit;
 
 use settings::{
     parse_chat_presence_value, parse_condition, parse_delay_mode, parse_outcome_key, parse_strategy,
 };
 
-pub use reload::{diff_configs, merge_live_settings, ReloadClass, SettingChange};
+pub use reload::{
+    diff_configs, merge_live_settings, restart_required_keys, ReloadClass, SettingChange,
+};
 pub use settings::{build_base_streamer_settings, build_override_settings, parse_chat_presence};
+pub use web_edit::{
+    apply_redacted_config_update, parse_twitch_login, redacted_config_view, save_config_file,
+    ConfigSaveOutcome, RedactedConfigView, SecretFlags,
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -283,6 +290,12 @@ impl fmt::Debug for WebhookConfig {
 pub struct ProxySetting(String);
 
 impl ProxySetting {
+    /// Returns the raw proxy setting string.
+    #[must_use]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// The network policy this setting selects.
     pub fn network_policy(&self) -> Result<NetworkPolicy, ConfigError> {
         NetworkPolicy::from_setting(&self.0).map_err(|error| {
@@ -520,17 +533,7 @@ fn load_config(path: &Path, write_back: bool) -> Result<ConfigPreview, ConfigErr
 
     migrate_removed_options(&mut value, &mut changed)?;
     migrate_drop_farming_options(&mut value, &mut changed);
-    validate_schema_version(&value)?;
-
-    validate_object_section(&value, "privacy")?;
-    validate_object_section(&value, "discord")?;
-    validate_object_section(&value, "bet")?;
-    validate_object_section(&value, "streamer_overrides")?;
-    validate_nested_object(&value, "bet", "filter_condition")?;
-    validate_streamer_override_shapes(&value)?;
-    validate_known_keys(&value)?;
-    validate_enum_values(&value)?;
-    validate_points_limits(&value)?;
+    validate_raw_config_value(&value)?;
 
     let mut top_level_defaults = default_config_value();
     if existed {
@@ -571,15 +574,7 @@ fn load_config(path: &Path, write_back: bool) -> Result<ConfigPreview, ConfigErr
         set_private_config_permissions(path)?;
     }
     if changed && write_back {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if existed {
-            let backup = config_backup_path(path);
-            fs::copy(path, &backup)?;
-            set_private_config_permissions(&backup)?;
-        }
-        atomic_write(path, &serde_json::to_vec_pretty(&value)?)?;
+        write_config_with_backup(path, &serde_json::to_vec_pretty(&value)?)?;
     }
 
     Ok(ConfigPreview {
@@ -1423,6 +1418,35 @@ fn validate_keys(
         )));
     }
     Ok(())
+}
+
+pub(crate) fn validate_raw_config_value(value: &Value) -> Result<(), ConfigError> {
+    validate_schema_version(value)?;
+    validate_object_section(value, "privacy")?;
+    validate_object_section(value, "discord")?;
+    validate_object_section(value, "bet")?;
+    validate_object_section(value, "streamer_overrides")?;
+    validate_nested_object(value, "bet", "filter_condition")?;
+    validate_streamer_override_shapes(value)?;
+    validate_known_keys(value)?;
+    validate_enum_values(value)?;
+    validate_points_limits(value)?;
+    Ok(())
+}
+
+pub(crate) fn write_config_with_backup(path: &Path, payload: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if path.is_file() {
+        let backup = config_backup_path(path);
+        fs::copy(path, &backup)?;
+        set_private_config_permissions(&backup)?;
+    }
+    atomic_write(path, payload)
 }
 
 fn config_backup_path(path: &Path) -> PathBuf {

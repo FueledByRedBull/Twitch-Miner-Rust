@@ -217,3 +217,135 @@ fn status_without_an_earnings_block_still_loads() {
     let status: EarningsStatus = serde_json::from_str("{}").unwrap();
     assert_eq!(status, EarningsStatus::default());
 }
+
+#[test]
+fn earnings_series_buckets_one_hour_and_categorizes_reasons() {
+    let dir = tempfile::tempdir().unwrap();
+    // 2026-11-02T12:23:45Z -> last 10m bucket starts at 12:20:00Z, first at 11:30:00Z.
+    let now = NOW + 23 * 60 + 45;
+    let first_bucket = NOV_2 + 11 * HOUR + 30 * 60;
+    write_month(
+        dir.path(),
+        "2026-11",
+        &[
+            reward(first_bucket - 1, "alice", "WATCH", 999),
+            reward(first_bucket, "alice", "WATCH", 10),
+            reward(first_bucket + 600, "alice", "CLAIM", 50),
+            reward(first_bucket + 600 + 30, "alice", "MOMENT", 25),
+            reward(first_bucket + 600 + 60, "alice", "COMMUNITY_GOAL", 40),
+            reward(first_bucket + 2 * 600, "alice", "WATCH_STREAK", 300),
+            reward(first_bucket + 2 * 600 + 10, "alice", "STREAK", 150),
+            reward(first_bucket + 3 * 600, "bob", "RAID", 250),
+            reward(first_bucket + 4 * 600, "bob", "BONUS_OTHER", 15),
+            reward(now, "alice", "WATCH", 20),
+        ],
+        "",
+    );
+
+    let series = earnings_series(dir.path(), "1h", now).unwrap();
+    assert_eq!(series.range, "1h");
+    assert_eq!(series.from_unix, first_bucket);
+    assert_eq!(series.to_unix, now + 1);
+    assert_eq!(series.buckets.len(), 6);
+    assert_eq!(
+        series
+            .buckets
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["11:30", "11:40", "11:50", "12:00", "12:10", "12:20"]
+    );
+    assert_eq!(series.buckets[0].watch, 10);
+    assert_eq!(series.buckets[0].total, 10);
+    assert_eq!(series.buckets[1].claim, 115);
+    assert_eq!(series.buckets[1].total, 115);
+    assert_eq!(series.buckets[2].streak, 450);
+    assert_eq!(series.buckets[2].total, 450);
+    assert_eq!(series.buckets[3].raid, 250);
+    assert_eq!(series.buckets[4].other, 15);
+    assert_eq!(series.buckets[5].watch, 20);
+    assert_eq!(series.total_points, 860);
+    assert_eq!(series.peak_bucket, 450);
+    assert_eq!(series.skipped_lines, 0);
+    let expected_rate = 860.0 * 3_600.0 / f64::from(u32::try_from(now + 1 - first_bucket).unwrap());
+    assert!((series.points_per_hour - expected_rate).abs() < 1e-9);
+}
+
+#[test]
+fn earnings_series_supports_24h_7d_and_30d_ranges_and_skips_corrupt_lines() {
+    let dir = fixture();
+    // Add a torn line to 2026-11 so skipped_lines is exercised too.
+    let nov_path = dir
+        .path()
+        .join(crate::ledger::LEDGER_DIR)
+        .join("2026-11.jsonl");
+    let mut existing = fs::read_to_string(&nov_path).unwrap();
+    existing.push_str("{corrupt-line\n");
+    fs::write(&nov_path, existing).unwrap();
+
+    // 24h ending at NOV_2 + 12h (2026-11-02T12:00:00Z): 12 x 2h buckets starting Nov 1 14:00Z.
+    let s24 = earnings_series(dir.path(), "24h", NOW).unwrap();
+    assert_eq!(s24.buckets.len(), 12);
+    assert_eq!(s24.buckets[0].label, "14:00");
+    assert_eq!(s24.buckets[11].label, "12:00");
+    assert_eq!(s24.total_points, 320);
+    assert_eq!(s24.skipped_lines, 1);
+
+    // 7d ending on Monday 2026-11-02: Tue..Mon across 2026-10 and 2026-11.
+    let s7 = earnings_series(dir.path(), "7d", NOW).unwrap();
+    assert_eq!(s7.buckets.len(), 7);
+    assert_eq!(
+        s7.buckets
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon"]
+    );
+    assert_eq!(s7.total_points, 390);
+    assert_eq!(s7.buckets[4].total, 10); // Sat Oct 31
+    assert_eq!(s7.buckets[5].total, 60); // Sun Nov 01
+    assert_eq!(s7.buckets[6].total, 320); // Mon Nov 02
+
+    // 30d: 15 x 2-day buckets labeled MM-DD.
+    let s30 = earnings_series(dir.path(), "30d", NOW).unwrap();
+    assert_eq!(s30.buckets.len(), 15);
+    assert_eq!(s30.buckets[14].label.len(), 5);
+    assert_eq!(s30.total_points, 390);
+}
+
+#[test]
+fn earnings_series_handles_empty_ledger_and_rejects_unknown_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = earnings_series(dir.path(), "24h", NOW).unwrap();
+    assert_eq!(empty.buckets.len(), 12);
+    assert_eq!(empty.total_points, 0);
+    assert_eq!(empty.peak_bucket, 0);
+    assert!(empty.points_per_hour.abs() < f64::EPSILON);
+    assert_eq!(empty.skipped_lines, 0);
+
+    assert!(earnings_series(dir.path(), "90d", NOW).is_err());
+}
+
+#[test]
+fn channel_points_24h_aggregates_lowercase_login_and_channel_id_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let window_start = NOW - 24 * HOUR;
+    write_month(
+        dir.path(),
+        "2026-11",
+        &[
+            reward(window_start - 1, "Alice", "WATCH", 500),
+            reward(window_start, "Alice", "WATCH", 10),
+            reward(window_start + 60, "alice", "CLAIM", 50),
+            LedgerRecord::new(NOW, "chan_999", "", "WATCH_STREAK", 300, None, None),
+            reward(NOW + 1, "bob", "WATCH", 999),
+        ],
+        "",
+    );
+
+    let totals = channel_points_24h(dir.path(), NOW).unwrap();
+    assert_eq!(totals.get("alice"), Some(&60));
+    assert_eq!(totals.get("chan_999"), Some(&300));
+    assert!(!totals.contains_key("bob"));
+    assert_eq!(totals.len(), 2);
+}

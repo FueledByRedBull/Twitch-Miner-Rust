@@ -1563,3 +1563,335 @@ fn v040_opt_in_keys_validate_and_are_never_written_into_existing_files() {
     multi.accounts = vec![String::from("dup"), String::from("dup")];
     assert!(validate_config(&multi).is_err());
 }
+
+#[test]
+fn parse_twitch_login_handles_bare_handles_urls_and_rejections() {
+    assert_eq!(parse_twitch_login("  Alice_1  ").unwrap(), "alice_1");
+    assert_eq!(parse_twitch_login("@Bob_99").unwrap(), "bob_99");
+    assert_eq!(
+        parse_twitch_login("https://twitch.tv/Alice").unwrap(),
+        "alice"
+    );
+    assert_eq!(
+        parse_twitch_login("http://www.twitch.tv/Alice/").unwrap(),
+        "alice"
+    );
+    assert_eq!(
+        parse_twitch_login("HTTPS://M.TWITCH.TV/Alice/videos?filter=archives#top").unwrap(),
+        "alice"
+    );
+    assert_eq!(parse_twitch_login("twitch.tv/charlie").unwrap(), "charlie");
+    assert_eq!(
+        parse_twitch_login("www.twitch.tv/dave?ref=home").unwrap(),
+        "dave"
+    );
+    assert_eq!(parse_twitch_login("m.twitch.tv/eve#chat").unwrap(), "eve");
+    assert_eq!(
+        parse_twitch_login("https://twitch.tv//frank/").unwrap(),
+        "frank"
+    );
+
+    // Malformed / invalid logins
+    for bad in [
+        "",
+        "   ",
+        "@",
+        "@@alice",
+        "alice-bob",
+        "alice.bob",
+        "a".repeat(26).as_str(),
+        "https://example.com/alice",
+        "https://evil.twitch.tv/alice",
+        "https://twitch.tv.evil.com/alice",
+        "https://user@twitch.tv/alice",
+        "https://twitch.tv",
+        "https://twitch.tv/",
+        "https://twitch.tv/?foo=bar",
+    ] {
+        assert!(parse_twitch_login(bad).is_err(), "should reject {bad:?}");
+    }
+
+    // Reserved Twitch route segments
+    for route in [
+        "directory",
+        "downloads",
+        "jobs",
+        "p",
+        "popout",
+        "moderator",
+        "u",
+        "settings",
+        "subscriptions",
+        "inventory",
+        "drops",
+        "wallet",
+        "search",
+        "videos",
+        "clips",
+        "schedule",
+        "about",
+        "login",
+        "signup",
+        "turbo",
+        "prime",
+        "bits",
+    ] {
+        let url = format!("https://twitch.tv/{route}");
+        assert!(parse_twitch_login(&url).is_err(), "should reject {url}");
+        let upper = format!("https://www.twitch.tv/{}/sub", route.to_uppercase());
+        assert!(parse_twitch_login(&upper).is_err(), "should reject {upper}");
+    }
+
+    // Windows reserved device names
+    for device in [
+        "con",
+        "PRN",
+        "aux",
+        "nul",
+        "com1",
+        "com9",
+        "lpt1",
+        "lpt9",
+        "@CON",
+        "https://twitch.tv/nul",
+    ] {
+        assert!(
+            parse_twitch_login(device).is_err(),
+            "should reject Windows device {device:?}"
+        );
+    }
+}
+
+#[test]
+fn redacted_config_view_strips_all_secrets_and_reports_flags_and_restart_keys() {
+    let mut config = ConfigFile {
+        username: String::from("alice"),
+        proxy: serde_json::from_value(json!(PROXY_SECRET)).unwrap(),
+        discord: DiscordConfig {
+            webhook_api: String::from("https://discord.com/api/webhooks/123/discord-secret"),
+            events: vec![String::from("STARTUP")],
+        },
+        webhook: WebhookConfig {
+            url: String::from("https://hooks.example.com/webhook-secret"),
+            events: vec![String::from("STREAM_UP")],
+        },
+        web_ui: WebUiConfig {
+            enabled: true,
+            password_hash: String::from("$pbkdf2$secret-hash"),
+            ..WebUiConfig::default()
+        },
+        ..ConfigFile::default()
+    };
+
+    let view = redacted_config_view(&config).unwrap();
+    assert_eq!(
+        view.secrets_set,
+        SecretFlags {
+            proxy: true,
+            discord_webhook_api: true,
+            webhook_url: true,
+            web_ui_password_hash: true,
+        }
+    );
+    assert_eq!(view.config["proxy"], "");
+    assert_eq!(view.config["discord"]["webhook_api"], "");
+    assert_eq!(view.config["webhook"]["url"], "");
+    assert_eq!(view.config["web_ui"]["password_hash"], "");
+    assert_eq!(view.restart_keys, restart_required_keys());
+    assert!(view.restart_keys.contains(&String::from("proxy")));
+    assert!(view.restart_keys.contains(&String::from("web_ui")));
+    assert!(!view.restart_keys.contains(&String::from("emojis")));
+
+    let serialized = serde_json::to_string(&view).unwrap();
+    for secret in [
+        "proxy-secret",
+        "discord-secret",
+        "webhook-secret",
+        "secret-hash",
+    ] {
+        assert!(!serialized.contains(secret), "{secret} leaked");
+    }
+
+    // Whitespace-only values count as unset.
+    config.proxy = serde_json::from_value(json!("   ")).unwrap();
+    config.discord.webhook_api = String::from("  ");
+    config.webhook.url.clear();
+    config.web_ui.password_hash.clear();
+    let unset_view = redacted_config_view(&config).unwrap();
+    assert_eq!(unset_view.secrets_set, SecretFlags::default());
+}
+
+#[test]
+fn apply_redacted_config_update_preserves_or_clears_secrets_normalizes_and_writes_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested").join("config.json");
+
+    let on_disk = ConfigFile {
+        username: String::from("alice"),
+        proxy: serde_json::from_value(json!(PROXY_SECRET)).unwrap(),
+        discord: DiscordConfig {
+            webhook_api: String::from("https://discord.com/api/webhooks/1/disk-discord-secret"),
+            events: vec![String::from("STARTUP")],
+        },
+        webhook: WebhookConfig {
+            url: String::from("https://hooks.example.com/disk-webhook-secret"),
+            events: vec![],
+        },
+        web_ui: WebUiConfig {
+            enabled: true,
+            password_hash: String::from("pbkdf2$hash"),
+            ..WebUiConfig::default()
+        },
+        ..ConfigFile::default()
+    };
+    save_config_file(&path, &on_disk, |_| Ok(())).unwrap();
+    let initial_bytes = fs::read(&path).unwrap();
+
+    // Running config differs on a restart setting (`debug`), while on-disk holds the secrets.
+    let mut running = on_disk.clone();
+    running.proxy = ProxySetting::default();
+
+    let mut incoming = redacted_config_view(&on_disk).unwrap().config;
+    incoming["emojis"] = json!(!on_disk.emojis);
+    incoming["streamers"] = json!([
+        "https://www.twitch.tv/Bob",
+        "@bob",
+        "twitch.tv/Carol?ref=1",
+        "  Dave_1  "
+    ]);
+    incoming["streamers_exclude"] = json!(["https://m.twitch.tv/Eve/videos", "eve"]);
+    // Keep incoming secrets blank/null/missing to test preservation.
+    incoming["proxy"] = Value::Null;
+    incoming["discord"]["webhook_api"] = json!("   ");
+
+    let outcome =
+        apply_redacted_config_update(&path, &running, incoming, &SecretFlags::default(), |_| {
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(outcome.config.proxy, on_disk.proxy);
+    assert_eq!(
+        outcome.config.discord.webhook_api,
+        on_disk.discord.webhook_api
+    );
+    assert_eq!(outcome.config.webhook.url, on_disk.webhook.url);
+    assert_eq!(
+        outcome.config.web_ui.password_hash,
+        on_disk.web_ui.password_hash
+    );
+    assert_eq!(outcome.config.streamers, vec!["bob", "carol", "dave_1"]);
+    assert_eq!(outcome.config.streamers_exclude, vec!["eve"]);
+    assert!(outcome.live_keys.contains(&String::from("emojis")));
+    assert!(outcome.live_keys.contains(&String::from("streamers")));
+    assert!(outcome
+        .live_keys
+        .contains(&String::from("streamers_exclude")));
+    assert!(outcome.restart_keys.contains(&String::from("proxy")));
+    assert_eq!(outcome.redacted.config["proxy"], "");
+    assert!(outcome.redacted.secrets_set.proxy);
+    assert_eq!(fs::read(config_backup_path(&path)).unwrap(), initial_bytes);
+
+    // Explicitly clearing proxy and webhook_url clears them, while clearing password_hash with enabled=true fails.
+    let mut clear_incoming = outcome.redacted.config.clone();
+    clear_incoming["timezone"] = json!("UTC");
+    let clear_flags = SecretFlags {
+        proxy: true,
+        webhook_url: true,
+        discord_webhook_api: false,
+        web_ui_password_hash: false,
+    };
+    let cleared =
+        apply_redacted_config_update(&path, &running, clear_incoming, &clear_flags, |_| Ok(()))
+            .unwrap();
+    assert_eq!(cleared.config.proxy.as_str(), "");
+    assert_eq!(cleared.config.webhook.url, "");
+    assert_eq!(
+        cleared.config.discord.webhook_api,
+        on_disk.discord.webhook_api
+    );
+    assert!(!cleared.redacted.secrets_set.proxy);
+    assert!(!cleared.redacted.secrets_set.webhook_url);
+    assert!(cleared.restart_keys.contains(&String::from("timezone")));
+
+    let before_invalid = fs::read(&path).unwrap();
+    let clear_pw_flags = SecretFlags {
+        web_ui_password_hash: true,
+        ..SecretFlags::default()
+    };
+    let err = apply_redacted_config_update(
+        &path,
+        &running,
+        cleared.redacted.config.clone(),
+        &clear_pw_flags,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(_)));
+    assert_eq!(fs::read(&path).unwrap(), before_invalid);
+}
+
+#[test]
+fn apply_redacted_config_update_rejects_invalid_inputs_without_touching_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let running = ConfigFile {
+        username: String::from("alice"),
+        ..ConfigFile::default()
+    };
+    save_config_file(&path, &running, |_| Ok(())).unwrap();
+    let original = fs::read(&path).unwrap();
+
+    // Non-object root
+    assert!(apply_redacted_config_update(
+        &path,
+        &running,
+        json!(["not-an-object"]),
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .is_err());
+
+    // Invalid Twitch URL in streamers names the invalid entry
+    let mut bad_streamer = redacted_config_view(&running).unwrap().config;
+    bad_streamer["streamers"] = json!(["https://evil.example/alice"]);
+    let err = apply_redacted_config_update(
+        &path,
+        &running,
+        bad_streamer,
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ConfigError::Validation(ref msg) if msg.contains("https://evil.example/alice")),
+        "{err:?}"
+    );
+
+    // Unknown top-level key rejected
+    let mut unknown_key = redacted_config_view(&running).unwrap().config;
+    unknown_key["unexpected_key"] = json!(true);
+    assert!(apply_redacted_config_update(
+        &path,
+        &running,
+        unknown_key,
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .is_err());
+
+    // extra_validate rejection prevents write
+    let valid_payload = redacted_config_view(&running).unwrap().config;
+    let err = apply_redacted_config_update(
+        &path,
+        &running,
+        valid_payload,
+        &SecretFlags::default(),
+        |_| Err(ConfigError::Validation(String::from("bad timezone"))),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(ref msg) if msg == "bad timezone"));
+
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(!config_backup_path(&path).exists());
+}
