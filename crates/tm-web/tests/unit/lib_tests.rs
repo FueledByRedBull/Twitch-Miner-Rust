@@ -9,6 +9,10 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use super::*;
 
+const INDEX_HTML: &str = include_str!("../../assets/index.html");
+const APP_CSS: &str = include_str!("../../assets/app.css");
+const APP_JS: &str = include_str!("../../assets/app.js");
+
 struct MockBackend {
     tx: broadcast::Sender<WebEvent>,
     reloads: AtomicUsize,
@@ -939,4 +943,202 @@ fn static_assets_satisfy_strict_csp_and_hygiene_invariants() {
     assert_eq!(INDEX_HTML.matches("<script").count(), 1);
     assert!(INDEX_HTML.contains("<script src=\"/app.js\" defer></script>"));
     assert!(!CSP_HEADER.contains("unsafe-inline"));
+    assert!(INDEX_HTML.contains("class=\"mobile-tabs\" role=\"tablist\""));
+    assert!(INDEX_HTML.contains("class=\"m-tab\" role=\"tab\""));
+}
+
+#[tokio::test]
+async fn static_assets_gzip_etag_and_304_not_modified() {
+    let (addr, _backend, stop_tx, handle) = start_test_server().await;
+    let raw_client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let origin = format!("http://{addr}");
+
+    for (path, source, gz_bytes) in [
+        ("/", INDEX_HTML, INDEX_HTML_GZ),
+        ("/app.css", APP_CSS, APP_CSS_GZ),
+        ("/app.js", APP_JS, APP_JS_GZ),
+    ] {
+        let normalized_source = source.replace("\r\n", "\n");
+
+        // Plaintext response when Accept-Encoding omits gzip
+        let plain_resp = raw_client
+            .get(format!("{origin}{path}"))
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status(), reqwest::StatusCode::OK);
+        assert!(plain_resp.headers().get(CONTENT_ENCODING).is_none());
+        assert_eq!(plain_resp.headers().get(VARY).unwrap(), "Accept-Encoding");
+        assert_eq!(plain_resp.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        let etag = plain_resp
+            .headers()
+            .get(ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let plain_body = plain_resp.text().await.unwrap();
+        assert_eq!(plain_body, normalized_source);
+
+        // Gzip response when Accept-Encoding advertises gzip (case-insensitive)
+        let gz_resp = raw_client
+            .get(format!("{origin}{path}"))
+            .header(ACCEPT_ENCODING, "br;q=1.0, GZip;q=0.8")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gz_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(gz_resp.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(gz_resp.headers().get(VARY).unwrap(), "Accept-Encoding");
+        assert_eq!(gz_resp.headers().get(ETAG).unwrap(), etag.as_str());
+        assert_eq!(gz_resp.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        let body_bytes = gz_resp.bytes().await.unwrap();
+        assert_eq!(body_bytes.as_ref(), gz_bytes);
+
+        let mut decoder = flate2::read::GzDecoder::new(body_bytes.as_ref());
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut decoded).unwrap();
+        assert_eq!(decoded, normalized_source);
+
+        // If-None-Match matching ETag returns 304 Not Modified with security headers
+        let not_mod = raw_client
+            .get(format!("{origin}{path}"))
+            .header(ACCEPT_ENCODING, "gzip")
+            .header(IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
+        assert!(not_mod.headers().contains_key(CONTENT_SECURITY_POLICY));
+        assert_eq!(
+            not_mod.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            not_mod.headers().get(REFERRER_POLICY).unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(not_mod.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(not_mod.headers().get(ETAG).unwrap(), etag.as_str());
+        assert_eq!(not_mod.headers().get(VARY).unwrap(), "Accept-Encoding");
+        assert!(not_mod.bytes().await.unwrap().is_empty());
+    }
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
+
+struct CountingSseBackend {
+    tx: broadcast::Sender<WebEvent>,
+    dashboard_calls: AtomicUsize,
+}
+
+impl CountingSseBackend {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(16);
+        Self {
+            tx,
+            dashboard_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl WebBackend for CountingSseBackend {
+    fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({ "schema_version": 6, "state": "ready", "tasks": [] })
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<WebEvent> {
+        self.tx.subscribe()
+    }
+
+    fn request(&self, _action: WebAction) -> Result<(), WebActionError> {
+        Ok(())
+    }
+
+    fn dashboard_json(&self) -> serde_json::Value {
+        self.dashboard_calls.fetch_add(1, Ordering::SeqCst);
+        serde_json::json!({
+            "status": self.status_json(),
+            "host": { "hostname": "coalesce-test" }
+        })
+    }
+}
+
+#[tokio::test]
+async fn sse_snapshot_coalesces_concurrent_streams_within_window() {
+    let encoded = hash_password_with_iterations(b"test-secret", WEB_PBKDF2_MIN_ITERATIONS).unwrap();
+    let hash = PasswordHash::parse(&encoded).unwrap();
+    let backend = Arc::new(CountingSseBackend::new());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let config = WebServerConfig {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        password_hash: hash,
+        allowed_hosts: Vec::new(),
+        allow_non_loopback: false,
+    };
+    let backend_clone: Arc<dyn WebBackend> = backend.clone();
+    let handle = tokio::spawn(async move {
+        serve(config, backend_clone, stop_rx, move |addr| {
+            let _ = bound_tx.send(addr);
+        })
+        .await
+        .unwrap();
+    });
+    let addr = bound_rx.await.unwrap();
+    let client = reqwest::Client::new();
+    let origin = format!("http://{addr}");
+    let (cookie, _csrf) = login_session(&client, &origin).await;
+
+    let mut sse1 = client
+        .get(format!("{origin}/api/events"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    let mut sse2 = client
+        .get(format!("{origin}/api/events"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+
+    let chunk1 = sse1.chunk().await.unwrap().unwrap();
+    let chunk2 = sse2.chunk().await.unwrap().unwrap();
+    assert_eq!(chunk1, chunk2);
+    assert_eq!(backend.dashboard_calls.load(Ordering::SeqCst), 1);
+
+    drop(sse1);
+    drop(sse2);
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn handle_fuzz_bytes_checks_exact_non_utf8_body_length() {
+    let encoded = hash_password_with_iterations(b"pw", WEB_PBKDF2_MIN_ITERATIONS).unwrap();
+    let hash = PasswordHash::parse(&encoded).unwrap();
+    let (_, stop_rx) = watch::channel(false);
+    let config = WebServerConfig {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
+        password_hash: hash,
+        allowed_hosts: Vec::new(),
+        allow_non_loopback: false,
+    };
+    let state =
+        Arc::new(WebServerState::new(&config, Arc::new(MockBackend::new()), stop_rx).unwrap());
+
+    let head = b"POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\n\r\n";
+
+    // Exactly MAX_LOGIN_BODY_BYTES of 0xFF (non-UTF-8) must NOT trip 413; it reaches JSON parse -> 400.
+    let mut exact_limit = head.to_vec();
+    exact_limit.extend(std::iter::repeat_n(0xFF, MAX_LOGIN_BODY_BYTES));
+    assert_eq!(handle_fuzz_bytes(&state, &exact_limit).await, 400);
+
+    // MAX_LOGIN_BODY_BYTES + 1 must trip 413 Payload Too Large.
+    let mut over_limit = head.to_vec();
+    over_limit.extend(std::iter::repeat_n(0xFF, MAX_LOGIN_BODY_BYTES + 1));
+    assert_eq!(handle_fuzz_bytes(&state, &over_limit).await, 413);
 }

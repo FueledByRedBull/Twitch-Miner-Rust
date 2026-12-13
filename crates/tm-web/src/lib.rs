@@ -7,16 +7,18 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY,
-    RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    COOKIE, ETAG, HOST, IF_NONE_MATCH, ORIGIN, REFERRER_POLICY, RETRY_AFTER, SET_COOKIE, VARY,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -46,10 +48,57 @@ const LOGIN_MAX_FAILURES: usize = 5;
 const CLAIM_DROPS_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const SSE_STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const SSE_PING_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_SNAPSHOT_COALESCE_WINDOW: Duration = Duration::from_secs(2);
 
-const INDEX_HTML: &str = include_str!("../assets/index.html");
-const APP_CSS: &str = include_str!("../assets/app.css");
-const APP_JS: &str = include_str!("../assets/app.js");
+const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
+const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
+
+struct StaticAsset {
+    content_type: &'static str,
+    gz: &'static [u8],
+    plain: OnceLock<Bytes>,
+    etag: OnceLock<HeaderValue>,
+}
+
+impl StaticAsset {
+    const fn new(content_type: &'static str, gz: &'static [u8]) -> Self {
+        Self {
+            content_type,
+            gz,
+            plain: OnceLock::new(),
+            etag: OnceLock::new(),
+        }
+    }
+
+    fn etag(&self) -> HeaderValue {
+        self.etag
+            .get_or_init(|| {
+                let tag = format!("\"{:032x}-{:x}\"", fnv1a_128(self.gz), self.gz.len());
+                HeaderValue::from_str(&tag)
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"asset\""))
+            })
+            .clone()
+    }
+
+    fn plain_bytes(&self) -> Bytes {
+        self.plain
+            .get_or_init(|| {
+                let mut decoder = flate2::read::GzDecoder::new(self.gz);
+                let mut out = Vec::with_capacity(self.gz.len().saturating_mul(3));
+                if decoder.read_to_end(&mut out).is_ok() {
+                    Bytes::from(out)
+                } else {
+                    Bytes::new()
+                }
+            })
+            .clone()
+    }
+}
+
+static INDEX_ASSET: StaticAsset = StaticAsset::new("text/html; charset=utf-8", INDEX_HTML_GZ);
+static CSS_ASSET: StaticAsset = StaticAsset::new("text/css; charset=utf-8", APP_CSS_GZ);
+static JS_ASSET: StaticAsset = StaticAsset::new("application/javascript; charset=utf-8", APP_JS_GZ);
 
 const CSP_HEADER: &str =
     "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -183,6 +232,13 @@ pub enum WebServerError {
     Auth(#[from] WebAuthError),
 }
 
+#[derive(Clone)]
+struct CachedSseSnapshot {
+    built_at: Instant,
+    initial_frame: Bytes,
+    periodic_frame: Bytes,
+}
+
 /// Shared state for request handling (also exposed for fuzzing and unit tests).
 pub struct WebServerState {
     password_hash: PasswordHash,
@@ -192,6 +248,7 @@ pub struct WebServerState {
     login_gate: Arc<Semaphore>,
     last_claim_drops: Mutex<Option<Instant>>,
     sse_slots: Arc<Semaphore>,
+    sse_cache: Mutex<Option<CachedSseSnapshot>>,
     backend: Arc<dyn WebBackend>,
     stop_rx: watch::Receiver<bool>,
 }
@@ -228,6 +285,7 @@ impl WebServerState {
             login_gate: Arc::new(Semaphore::new(1)),
             last_claim_drops: Mutex::new(None),
             sse_slots: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
+            sse_cache: Mutex::new(None),
             backend,
             stop_rx,
         })
@@ -444,10 +502,11 @@ async fn handle_incoming(state: Arc<WebServerState>, req: Request<Incoming>) -> 
 /// Fuzz-friendly entry point exercising Host/Origin/Cookie/CSRF/JSON/routing
 /// checks on raw HTTP-like input without opening a socket.
 pub async fn handle_fuzz_bytes(state: &Arc<WebServerState>, input: &[u8]) -> u16 {
-    let text = String::from_utf8_lossy(input);
-    let mut sections = text.splitn(2, "\r\n\r\n");
-    let head = sections.next().unwrap_or("");
-    let body = sections.next().unwrap_or("").as_bytes();
+    let (head_bytes, body) = match input.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(idx) => (&input[..idx], &input[idx + 4..]),
+        None => (input, b"".as_slice()),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
@@ -470,16 +529,15 @@ pub async fn handle_fuzz_bytes(state: &Arc<WebServerState>, input: &[u8]) -> u16
         }
     }
     let limit = body_limit_for_path(path);
-    let body_slice = &body[..body.len().min(limit + 1)];
-    if body_slice.len() > limit {
+    if body.len() > limit {
         return StatusCode::PAYLOAD_TOO_LARGE.as_u16();
     }
-    let response = dispatch_request(state, &method, path, query, &headers, body_slice).await;
+    let response = dispatch_request(state, &method, path, query, &headers, body).await;
     response.status().as_u16()
 }
 
 enum Endpoint<'a> {
-    Static(&'static str, &'static str),
+    Static(&'static StaticAsset),
     Login,
     Logout,
     Status,
@@ -497,12 +555,9 @@ enum Endpoint<'a> {
 
 fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, StatusCode> {
     match (method, path) {
-        (&Method::GET, "/") => Ok(Endpoint::Static("text/html; charset=utf-8", INDEX_HTML)),
-        (&Method::GET, "/app.css") => Ok(Endpoint::Static("text/css; charset=utf-8", APP_CSS)),
-        (&Method::GET, "/app.js") => Ok(Endpoint::Static(
-            "application/javascript; charset=utf-8",
-            APP_JS,
-        )),
+        (&Method::GET, "/") => Ok(Endpoint::Static(&INDEX_ASSET)),
+        (&Method::GET, "/app.css") => Ok(Endpoint::Static(&CSS_ASSET)),
+        (&Method::GET, "/app.js") => Ok(Endpoint::Static(&JS_ASSET)),
         (&Method::POST, "/api/login") => Ok(Endpoint::Login),
         (&Method::POST, "/api/logout") => Ok(Endpoint::Logout),
         (&Method::GET, "/api/status") => Ok(Endpoint::Status),
@@ -590,7 +645,7 @@ async fn dispatch_request(
     }
 
     match endpoint {
-        Endpoint::Static(content_type, payload) => static_response(content_type, payload),
+        Endpoint::Static(asset) => static_response(asset, headers),
         Endpoint::Login => handle_login(state, body).await,
         Endpoint::Logout => handle_logout(state, headers),
         Endpoint::Status => handle_status(state, headers).await,
@@ -817,6 +872,9 @@ async fn handle_set_watch_slots(
         return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload");
     };
     let result = run_backend_blocking(&state.backend, move |b| b.set_watch_slots(payload)).await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
     api_result_response(StatusCode::OK, result)
 }
 
@@ -840,6 +898,9 @@ async fn handle_update_config(
         return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload");
     };
     let result = run_backend_blocking(&state.backend, move |b| b.update_config_json(payload)).await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
     api_result_response(StatusCode::OK, result)
 }
 
@@ -855,6 +916,9 @@ async fn handle_add_channel(
         return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload");
     };
     let result = run_backend_blocking(&state.backend, move |b| b.add_channel(payload)).await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
     api_result_response(StatusCode::CREATED, result)
 }
 
@@ -871,6 +935,9 @@ async fn handle_remove_channel(
     }
     let login = login.to_string();
     let result = run_backend_blocking(&state.backend, move |b| b.remove_channel(&login)).await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
     api_result_response(StatusCode::OK, result)
 }
 
@@ -894,24 +961,55 @@ async fn handle_update_channel_override(
         b.update_channel_override(&login, payload)
     })
     .await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
     api_result_response(StatusCode::OK, result)
 }
 
-async fn build_sse_snapshot(backend: &Arc<dyn WebBackend>) -> Option<Bytes> {
-    let backend = Arc::clone(backend);
-    tokio::task::spawn_blocking(move || {
+fn invalidate_sse_cache(state: &WebServerState) {
+    *lock_mutex(&state.sse_cache) = None;
+}
+
+async fn get_or_build_sse_snapshot(state: &Arc<WebServerState>) -> Option<CachedSseSnapshot> {
+    let now = Instant::now();
+    if let Some(cached) = lock_mutex(&state.sse_cache).as_ref() {
+        if now.saturating_duration_since(cached.built_at) < SSE_SNAPSHOT_COALESCE_WINDOW {
+            return Some(cached.clone());
+        }
+    }
+
+    let backend = Arc::clone(&state.backend);
+    let snapshot = tokio::task::spawn_blocking(move || {
         let dashboard = backend.dashboard_json();
         let status_data = dashboard
             .get("status")
             .map_or_else(|| backend.status_json().to_string(), ToString::to_string)
             .replace(['\r', '\n'], " ");
         let dashboard_data = dashboard.to_string().replace(['\r', '\n'], " ");
-        Bytes::from(format!(
+        let periodic_frame = Bytes::from(format!("event: dashboard\ndata: {dashboard_data}\n\n"));
+        let initial_frame = Bytes::from(format!(
             "event: status\ndata: {status_data}\n\nevent: dashboard\ndata: {dashboard_data}\n\n"
-        ))
+        ));
+        CachedSseSnapshot {
+            built_at: Instant::now(),
+            initial_frame,
+            periodic_frame,
+        }
     })
     .await
-    .ok()
+    .ok()?;
+
+    let mut guard = lock_mutex(&state.sse_cache);
+    if let Some(existing) = guard.as_ref() {
+        if existing.built_at.elapsed() < SSE_SNAPSHOT_COALESCE_WINDOW
+            && existing.built_at >= snapshot.built_at
+        {
+            return Some(existing.clone());
+        }
+    }
+    *guard = Some(snapshot.clone());
+    Some(snapshot)
 }
 
 fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
@@ -936,8 +1034,8 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
     let mut stop_rx = state.stop_rx.clone();
 
     tokio::spawn(async move {
-        if let Some(initial) = build_sse_snapshot(&backend).await {
-            if tx.send(initial).await.is_err() {
+        if let Some(initial) = get_or_build_sse_snapshot(&sse_state).await {
+            if tx.send(initial.initial_frame).await.is_err() {
                 return;
             }
         }
@@ -958,8 +1056,8 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
                     {
                         break;
                     }
-                    if let Some(frame) = build_sse_snapshot(&backend).await {
-                        if tx.send(frame).await.is_err() {
+                    if let Some(snapshot) = get_or_build_sse_snapshot(&sse_state).await {
+                        if tx.send(snapshot.periodic_frame).await.is_err() {
                             break;
                         }
                     }
@@ -1027,11 +1125,14 @@ fn handle_action(
         *guard = Some(now);
     }
     match state.backend.request(action) {
-        Ok(()) => build_response(
-            StatusCode::ACCEPTED,
-            "application/json; charset=utf-8",
-            WebBody::Full(Full::new(Bytes::from_static(br#"{"ok":true}"#))),
-        ),
+        Ok(()) => {
+            invalidate_sse_cache(state);
+            build_response(
+                StatusCode::ACCEPTED,
+                "application/json; charset=utf-8",
+                WebBody::Full(Full::new(Bytes::from_static(br#"{"ok":true}"#))),
+            )
+        }
         Err(WebActionError::RateLimited {
             retry_after_seconds,
         }) => rate_limited_response(retry_after_seconds, "action rate-limited"),
@@ -1074,12 +1175,106 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn static_response(content_type: &'static str, body: &'static str) -> Response<WebBody> {
-    build_response(
+fn fnv1a_128(data: &[u8]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &byte in data {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    for value in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let mut segments = part.split(';');
+            let encoding = segments.next().map_or("", str::trim);
+            if encoding.eq_ignore_ascii_case("gzip") {
+                let rejected = segments.any(|param| {
+                    let Some((k, v)) = param.trim().split_once('=') else {
+                        return false;
+                    };
+                    k.trim().eq_ignore_ascii_case("q")
+                        && v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+                });
+                if !rejected {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    let Ok(target) = etag.to_str() else {
+        return false;
+    };
+    let target_unweak = target.strip_prefix("W/").unwrap_or(target);
+    for value in headers.get_all(IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for candidate in raw.split(',') {
+            let token = candidate.trim();
+            if token == "*" {
+                return true;
+            }
+            let unweak = token.strip_prefix("W/").unwrap_or(token);
+            if unweak == target_unweak {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn static_response(asset: &StaticAsset, headers: &HeaderMap) -> Response<WebBody> {
+    let etag = asset.etag();
+    if if_none_match_matches(headers, &etag) {
+        let mut response = build_response(
+            StatusCode::NOT_MODIFIED,
+            asset.content_type,
+            WebBody::Full(Full::new(Bytes::new())),
+        );
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        response.headers_mut().insert(ETAG, etag);
+        return response;
+    }
+
+    if accepts_gzip(headers) {
+        let mut response = build_response(
+            StatusCode::OK,
+            asset.content_type,
+            WebBody::Full(Full::new(Bytes::from_static(asset.gz))),
+        );
+        response
+            .headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        response.headers_mut().insert(ETAG, etag);
+        return response;
+    }
+
+    let mut response = build_response(
         StatusCode::OK,
-        content_type,
-        WebBody::Full(Full::new(Bytes::from_static(body.as_bytes()))),
-    )
+        asset.content_type,
+        WebBody::Full(Full::new(asset.plain_bytes())),
+    );
+    response
+        .headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    response.headers_mut().insert(ETAG, etag);
+    response
 }
 
 fn json_value_response(status: StatusCode, value: &serde_json::Value) -> Response<WebBody> {

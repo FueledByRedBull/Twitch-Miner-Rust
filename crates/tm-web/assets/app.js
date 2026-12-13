@@ -45,6 +45,7 @@
     "steer_rewards", "integrity_helper", "accounts", "web_ui", "log_format",
     "notify_device_login", "proxy", "timezone", "privacy"
   ]);
+  const SSE_BACKOFF_MS = [2000, 4000, 8000, 15000, 30000];
 
   const $ = (id) => document.getElementById(id);
   const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -68,6 +69,8 @@
     },
     events: [],
     sseConnected: false,
+    sseReconnectAttempt: 0,
+    sseReconnectTimer: 0,
     stream: null,
     tab: "overview",
     range: "24h",
@@ -79,6 +82,22 @@
     cfgSub: "drops",
     feedFilter: "all",
     dirty: false,
+    rawJsonDirty: false,
+    pendingRender: false,
+    receivedDashboardEvent: false,
+    dirtyTabs: new Set(),
+    sig: {
+      header: "",
+      accounts: "",
+      slots: "",
+      metrics: "",
+      vitals: "",
+      overviewChannels: "",
+      channels: "",
+      drops: "",
+      activity: "",
+      chart: ""
+    },
     dirtyRestartKeys: new Set()
   };
 
@@ -547,6 +566,10 @@
   }
 
   function closeStream() {
+    if (state.sseReconnectTimer) {
+      window.clearTimeout(state.sseReconnectTimer);
+      state.sseReconnectTimer = 0;
+    }
     if (state.stream) {
       state.stream.close();
       state.stream = null;
@@ -564,6 +587,12 @@
     state.configOriginal = null;
     state.events = [];
     state.dirty = false;
+    state.rawJsonDirty = false;
+    state.pendingRender = false;
+    state.receivedDashboardEvent = false;
+    state.sseReconnectAttempt = 0;
+    state.dirtyTabs.clear();
+    for (const k of Object.keys(state.sig)) state.sig[k] = "";
     state.dirtyRestartKeys.clear();
     $("save-banner").hidden = true;
     $("console").hidden = true;
@@ -683,27 +712,31 @@
     const out = [];
     for (let i = 0; i < 2; i++) {
       const ws = rawSlots.find((s) => s && s.slot === i) || rawSlots[i] || null;
-      const pin = pins[i];
+      const pin = pins[i] || null;
       const wsLogin = ws && ws.selected ? (ws.login || ws.channel_key || null) : null;
-      const login = wsLogin || pin;
-      const ch = login ? channels.find((c) => c.login === login) : null;
-      const progress = ws && ws.progress ? String(ws.progress) : (login ? "earning" : "idle");
-      const stalled = progress === "stalled" || progress === "first_credit_overdue" || (ch && ch.status === "stalled");
-      const active = Boolean(wsLogin || (ch && ch.live));
+      const active = Boolean(wsLogin);
+      const pinnedActive = Boolean(wsLogin && pin && wsLogin === pin);
+      const pinOffline = Boolean(pin && wsLogin !== pin);
+      const ch = wsLogin ? channels.find((c) => c.login === wsLogin) : null;
+      const progress = ws && ws.progress ? String(ws.progress) : (wsLogin ? "earning" : "idle");
+      const stalled = active && (progress === "stalled" || progress === "first_credit_overdue" || (ch && ch.status === "stalled"));
       out.push({
         slot: i,
-        login: login || null,
+        login: wsLogin,
+        pinnedChannel: pin,
         pinned: Boolean(pin),
+        pinnedActive,
+        pinOffline,
         active,
         stalled,
         progress,
-        game: (ws && ws.game) || (ch && ch.game) || "",
-        rateHr: (ws && typeof ws.rate_per_hour === "number") ? ws.rate_per_hour : (ch ? ch.rateHr : null),
-        dropActive: ch ? ch.dropActive : false,
-        dropPct: ch ? ch.dropPct : null,
-        reason: (ws && ws.selection_reason) || (ch && ch.reason) || (pin ? "manual-pin" : ""),
-        age: (ws && (ws.last_accepted_watch_unix || ws.last_activity_unix)) || (ch ? ch.age : 0),
-        failures: ws ? (ws.consecutive_failures || 0) : 0
+        game: active ? ((ws && ws.game) || (ch && ch.game) || "") : "",
+        rateHr: active ? ((ws && typeof ws.rate_per_hour === "number") ? ws.rate_per_hour : (ch ? ch.rateHr : null)) : null,
+        dropActive: active && ch ? ch.dropActive : false,
+        dropPct: active && ch ? ch.dropPct : null,
+        reason: active ? ((ws && ws.selection_reason) || (ch && ch.reason) || "") : "",
+        age: active ? ((ws && (ws.last_accepted_watch_unix || ws.last_activity_unix)) || (ch ? ch.age : 0)) : 0,
+        failures: active && ws ? (ws.consecutive_failures || 0) : 0
       });
     }
     return out;
@@ -768,8 +801,16 @@
     if (state.events.some((e) => `${e.timestamp_unix || 0}|${e.event || ""}|${e.message || ""}` === key)) return;
     state.events.unshift(ev);
     if (state.events.length > 100) state.events.length = 100;
+    if (document.hidden) {
+      state.pendingRender = true;
+      return;
+    }
     $("nav-count-activity").textContent = String(state.events.length);
-    renderActivityTab();
+    if (state.tab === "activity") {
+      renderActivityTab();
+    } else {
+      state.dirtyTabs.add("activity");
+    }
   }
 
   function applyDashboard(dash) {
@@ -785,11 +826,40 @@
     const st = getStatus();
     const host = getHost();
     const ver = st.version ? `v${st.version}` : "v0.5";
+    const stState = String(st.state || (state.dashboardLoading ? "syncing" : "unknown"));
+    const hostName = host.hostname || host.host || host.name || st.target || "local";
+    const uptimeSec = typeof host.uptime_seconds === "number"
+      ? host.uptime_seconds
+      : (typeof st.started_at_unix === "number" ? Math.max(0, nowUnix() - st.started_at_unix) : null);
+    const uptimeText = fmtDuration(uptimeSec);
+    const storeLabel = host.session_store
+      ? String(host.session_store)
+      : (host.session_store_encrypted === true ? "AES-256-GCM" : host.session_store_encrypted === false ? "Plaintext" : null);
+    const hbText = typeof st.heartbeat_at_unix === "number" ? fmtAge(st.heartbeat_at_unix) : "";
+    const chCount = getChannels().length;
+    const dropsCount = getDrops().length;
+    const evCount = state.events.length;
+
+    const sig = JSON.stringify([
+      state.dashboardLoading,
+      ver,
+      stState,
+      state.sseConnected,
+      hostName,
+      uptimeText,
+      storeLabel,
+      hbText,
+      chCount,
+      dropsCount,
+      evCount
+    ]);
+    if (state.sig.header === sig) return;
+    state.sig.header = sig;
+
     $("side-version").textContent = ver;
 
     const pill = $("status-pill");
     pill.replaceChildren();
-    const stState = String(st.state || (state.dashboardLoading ? "syncing" : "unknown"));
     if (state.dashboardLoading) {
       pill.className = "pill pill-mono";
       pill.appendChild(el("span", "", "Syncing"));
@@ -810,18 +880,11 @@
 
     const hm = $("side-host-meta");
     hm.replaceChildren();
-    const hostName = host.hostname || host.host || host.name || st.target || "local";
     $("vitals-host-label").textContent = String(hostName);
-    const uptimeSec = typeof host.uptime_seconds === "number"
-      ? host.uptime_seconds
-      : (typeof st.started_at_unix === "number" ? Math.max(0, nowUnix() - st.started_at_unix) : null);
-    const storeLabel = host.session_store
-      ? String(host.session_store)
-      : (host.session_store_encrypted === true ? "AES-256-GCM" : host.session_store_encrypted === false ? "Plaintext" : null);
 
-    const metaRows = [["Host", String(hostName)], ["Uptime", fmtDuration(uptimeSec)]];
+    const metaRows = [["Host", String(hostName)], ["Uptime", uptimeText]];
     if (storeLabel) metaRows.push(["Store", storeLabel]);
-    if (typeof st.heartbeat_at_unix === "number") metaRows.push(["Heartbeat", fmtAge(st.heartbeat_at_unix)]);
+    if (hbText) metaRows.push(["Heartbeat", hbText]);
 
     metaRows.forEach(([k, v]) => {
       const row = el("div", "host-row");
@@ -829,51 +892,66 @@
       row.appendChild(el("span", "host-val", v));
       hm.appendChild(row);
     });
-    $("mobile-host-meta").textContent = `${hostName} / ${fmtDuration(uptimeSec)}`;
+    $("mobile-host-meta").textContent = `${hostName} / ${uptimeText}`;
 
-    $("nav-count-channels").textContent = String(getChannels().length);
-    $("nav-count-drops").textContent = String(getDrops().length);
-    $("nav-count-activity").textContent = String(state.events.length);
+    $("nav-count-channels").textContent = String(chCount);
+    $("nav-count-drops").textContent = String(dropsCount);
+    $("nav-count-activity").textContent = String(evCount);
   }
 
   function renderAccounts() {
     const st = getStatus();
     const accounts = Array.isArray(st.accounts) ? st.accounts : [];
+    const accountRows = accounts.map((acc) => {
+      const bits = [`Restarts: ${acc.restarts ?? 0}`];
+      if (acc.last_exit_class) bits.push(acc.last_exit_class);
+      if (acc.heartbeat_at_unix) bits.push(fmtAge(acc.heartbeat_at_unix));
+      return {
+        id: acc.id || "account",
+        state: String(acc.state || "unknown"),
+        meta: bits.join(" / ")
+      };
+    });
+    const sig = JSON.stringify(accountRows);
+    if (state.sig.accounts === sig) return;
+    state.sig.accounts = sig;
+
     const section = $("accounts-section");
     const list = $("accounts-list");
     list.replaceChildren();
-    if (accounts.length === 0) {
+    if (accountRows.length === 0) {
       section.hidden = true;
       return;
     }
     section.hidden = false;
-    $("accounts-count").textContent = `${accounts.length} configured`;
-    for (const acc of accounts) {
+    $("accounts-count").textContent = `${accountRows.length} configured`;
+    for (const acc of accountRows) {
       const chip = el("div", "account-chip");
       const top = el("div", "slot-top");
-      top.appendChild(el("span", "account-id", acc.id || "account"));
-      const accState = String(acc.state || "unknown");
-      if (accState === "ready") {
-        top.appendChild(statusPill("pill-live", null, accState, true));
-      } else if (accState === "restarting") {
-        top.appendChild(statusPill("pill-warn", "warn", accState, false));
+      top.appendChild(el("span", "account-id", acc.id));
+      if (acc.state === "ready") {
+        top.appendChild(statusPill("pill-live", null, acc.state, true));
+      } else if (acc.state === "restarting") {
+        top.appendChild(statusPill("pill-warn", "warn", acc.state, false));
       } else {
-        top.appendChild(statusPill("pill-err", "error", accState, false));
+        top.appendChild(statusPill("pill-err", "error", acc.state, false));
       }
       chip.appendChild(top);
-      const bits = [`Restarts: ${acc.restarts ?? 0}`];
-      if (acc.last_exit_class) bits.push(acc.last_exit_class);
-      if (acc.heartbeat_at_unix) bits.push(fmtAge(acc.heartbeat_at_unix));
-      chip.appendChild(el("span", "meta-text", bits.join(" / ")));
+      chip.appendChild(el("span", "meta-text", acc.meta));
       list.appendChild(chip);
     }
   }
 
   function renderWatchSlots() {
     const grid = $("slots-grid");
-    grid.replaceChildren();
+    const multi = isMultiAccount();
+    $("swap-slots-btn").disabled = multi;
+    $("auto-slots-btn").disabled = multi;
 
     if (state.dashboardLoading) {
+      if (state.sig.slots === "loading") return;
+      state.sig.slots = "loading";
+      grid.replaceChildren();
       $("slots-summary").textContent = "Syncing";
       for (let i = 0; i < 2; i++) {
         const card = el("div", "slot-card");
@@ -897,14 +975,38 @@
     const pins = getSlotPins();
     const channels = getChannels();
     const activeCount = slots.filter((s) => s.active).length;
-    const multi = isMultiAccount();
-    $("swap-slots-btn").disabled = multi;
-    $("auto-slots-btn").disabled = multi;
-    $("slots-summary").textContent = `${activeCount}/2 active (${pins.some(Boolean) ? "manual pin" : "auto priority"})`;
-
     const cfg = state.config || {};
     const prioTag = (Array.isArray(cfg.watch_priority) && cfg.watch_priority[0]) ? cfg.watch_priority[0] : "PRIORITY";
     const singleStreamDrops = Boolean(cfg.watch_one_stream_when_drops_active);
+
+    const sig = JSON.stringify([
+      multi,
+      prioTag,
+      singleStreamDrops,
+      pins,
+      channels.map((c) => [c.login, c.live, c.dropActive]),
+      slots.map((sl) => [
+        sl.login,
+        sl.pinnedChannel,
+        sl.pinnedActive,
+        sl.pinOffline,
+        sl.active,
+        sl.stalled,
+        sl.progress,
+        sl.game,
+        sl.rateHr,
+        sl.dropActive,
+        sl.dropPct,
+        sl.reason,
+        sl.age > 0 ? fmtAge(sl.age) : "",
+        sl.failures
+      ])
+    ]);
+    if (state.sig.slots === sig) return;
+    state.sig.slots = sig;
+
+    grid.replaceChildren();
+    $("slots-summary").textContent = `${activeCount}/2 active (${pins.some(Boolean) ? "manual pin" : "auto priority"})`;
 
     for (let i = 0; i < 2; i++) {
       const sl = slots[i];
@@ -914,17 +1016,22 @@
       const top = el("div", "slot-top");
       const idGroup = el("div", "slot-id-group");
       idGroup.appendChild(el("span", "slot-code", `SLOT 0${i + 1}`));
-      const nm = el("span", "slot-name", sl.login || "Idle");
-      if (sl.login) nm.title = sl.login;
+      const slotTitle = sl.login || sl.pinnedChannel || "Idle";
+      const nm = el("span", "slot-name", slotTitle);
+      if (sl.login || sl.pinnedChannel) nm.title = sl.login || sl.pinnedChannel;
       idGroup.appendChild(nm);
       top.appendChild(idGroup);
 
-      if (!sl.active && !sl.login) {
+      if (!sl.active && !sl.pinnedChannel) {
         top.appendChild(statusPill("", "minus", "Idle", false));
+      } else if (!sl.active && sl.pinnedChannel) {
+        top.appendChild(statusPill("pill-warn", "pin", "Pin Offline", false));
       } else if (sl.stalled) {
         top.appendChild(statusPill("pill-warn", "warn", "Stalled", false));
-      } else if (sl.pinned) {
+      } else if (sl.active && sl.pinnedActive) {
         top.appendChild(statusPill("pill-live", "pin", "Pinned", false));
+      } else if (sl.active && sl.pinnedChannel && !sl.pinnedActive) {
+        top.appendChild(statusPill("pill-live", null, "Auto Fallback", true));
       } else if (sl.progress === "awaiting_first_credit") {
         top.appendChild(statusPill("pill-mono", "drop", "Awaiting", false));
       } else if (sl.progress === "earning") {
@@ -936,11 +1043,8 @@
 
       const well = el("div", `slot-well${sl.stalled ? " is-hatch" : ""}`);
       const r1 = el("div", "slot-row");
-      const fallbackText = i === 1 && singleStreamDrops && slots[0] && slots[0].dropActive
-        ? "Paused for single-stream Drops mode"
-        : "Waiting for live channel";
-      r1.appendChild(el("span", "slot-game", sl.login ? (sl.game || sl.reason || "Watching") : fallbackText));
-      if (sl.login) {
+      if (sl.active) {
+        r1.appendChild(el("span", "slot-game", sl.game || sl.reason || "Watching"));
         const right = el("div", "slot-rate-group");
         if (!sl.stalled) {
           const wave = svgEl("svg", { viewBox: "0 0 48 14", class: "pulse-svg", "aria-hidden": "true" });
@@ -953,11 +1057,18 @@
           right.appendChild(el("span", "slot-rate", `+${numFmt.format(sl.rateHr)}/hr`));
         }
         r1.appendChild(right);
+      } else if (sl.pinnedChannel) {
+        r1.appendChild(el("span", "slot-game", `Pinned channel ${sl.pinnedChannel} is offline`));
+      } else {
+        const fallbackText = i === 1 && singleStreamDrops && slots[0] && slots[0].dropActive
+          ? "Paused for single-stream Drops mode"
+          : "Waiting for live channel";
+        r1.appendChild(el("span", "slot-game", fallbackText));
       }
       well.appendChild(r1);
 
       const r2 = el("div", "slot-row");
-      if (sl.login && sl.dropActive && typeof sl.dropPct === "number") {
+      if (sl.active && sl.dropActive && typeof sl.dropPct === "number") {
         const pct = Math.max(0, Math.min(100, sl.dropPct));
         const mw = el("div", "meter-wrap meter-flex");
         const tk = el("div", "meter-track");
@@ -967,18 +1078,33 @@
         mw.appendChild(tk);
         mw.appendChild(el("span", "meta-text", `Drop ${pct}%`));
         r2.appendChild(mw);
+        well.appendChild(r2);
+        if (sl.pinnedChannel && !sl.pinnedActive) {
+          const r3 = el("div", "slot-row");
+          r3.appendChild(el("span", "meta-text", `pin ${sl.pinnedChannel} offline / ${sl.reason || "auto"}`));
+          well.appendChild(r3);
+        }
       } else {
         const subBits = [];
-        if (sl.login) {
-          subBits.push(sl.pinned ? "manual-pin" : (sl.reason || "auto"));
+        if (sl.active) {
+          if (sl.pinnedActive) {
+            subBits.push("manual-pin");
+          } else if (sl.pinnedChannel && !sl.pinnedActive) {
+            subBits.push(`pin ${sl.pinnedChannel} offline`);
+            subBits.push(sl.reason || "auto");
+          } else {
+            subBits.push(sl.reason || "auto");
+          }
           if (sl.age > 0) subBits.push(`watch ${fmtAge(sl.age)}`);
           if (sl.failures > 0) subBits.push(`${sl.failures} failures`);
+        } else if (sl.pinnedChannel) {
+          subBits.push("Pin active / waiting for live stream");
         } else {
           subBits.push("No stream assigned");
         }
         r2.appendChild(el("span", "meta-text", subBits.join(" / ")));
+        well.appendChild(r2);
       }
-      well.appendChild(r2);
       card.appendChild(well);
 
       const ctrls = el("div", "slot-controls");
@@ -1040,8 +1166,10 @@
 
   function renderMetrics() {
     const strip = $("kpi-strip");
-    strip.replaceChildren();
     if (state.dashboardLoading) {
+      if (state.sig.metrics === "loading") return;
+      state.sig.metrics = "loading";
+      strip.replaceChildren();
       for (let i = 0; i < 4; i++) {
         const c = el("div", "kpi-cell");
         const l1 = el("div", "skel skel-line"); l1.style.width = "58%";
@@ -1098,6 +1226,11 @@
       ["Active Drops", numFmt.format(drops.length), dropsSub],
       ["Transports", `${esA + psA}/${esT + psT}`, `ES ${esA}/${esT} / PS ${psA}/${psT}`]
     ];
+    const sig = JSON.stringify(items);
+    if (state.sig.metrics === sig) return;
+    state.sig.metrics = sig;
+
+    strip.replaceChildren();
     for (const [k, v, sub] of items) {
       const cell = el("div", "kpi-cell");
       cell.appendChild(el("span", "kpi-k", k));
@@ -1188,6 +1321,15 @@
 
   function renderChartFlat(animateReveal) {
     const well = $("chart-well");
+    const rectW = well.getBoundingClientRect().width || 620;
+    const W = Math.max(280, Math.min(880, Math.round(rectW) - 16));
+    const chartSig = state.earningsLoading
+      ? `loading|${state.range}|${state.chartStyle}`
+      : JSON.stringify([state.range, state.chartStyle, W, state.earnings]);
+    if (!animateReveal && state.sig.chart === chartSig && well.childElementCount > 0) {
+      return;
+    }
+    state.sig.chart = chartSig;
     well.replaceChildren();
 
     if (state.earningsLoading) {
@@ -1250,8 +1392,6 @@
     }
 
     const maxVal = niceCeiling(peak);
-    const rectW = well.getBoundingClientRect().width || 620;
-    const W = Math.max(280, Math.min(880, Math.round(rectW) - 16));
     const H = 166;
     const padL = W < 400 ? 34 : 42;
     const padR = 14;
@@ -1496,8 +1636,10 @@
 
   function renderVitals() {
     const list = $("vitals-list");
-    list.replaceChildren();
     if (state.dashboardLoading) {
+      if (state.sig.vitals === "loading") return;
+      state.sig.vitals = "loading";
+      list.replaceChildren();
       for (let i = 0; i < 5; i++) {
         const r = el("div", "vital-row");
         const h = el("div", "vital-head");
@@ -1601,6 +1743,11 @@
       state: "ok"
     });
 
+    const sig = JSON.stringify(items);
+    if (state.sig.vitals === sig) return;
+    state.sig.vitals = sig;
+
+    list.replaceChildren();
     for (const item of items) {
       const r = el("div", "vital-row");
       const h = el("div", "vital-head");
@@ -1619,7 +1766,7 @@
   }
 
   function channelSlotBadge(c, slots) {
-    const idx = slots.findIndex((s) => s.login === c.login);
+    const idx = slots.findIndex((s) => s.active && s.login === c.login);
     if (idx === 0 || idx === 1) {
       if (slots[idx].stalled || c.status === "stalled") return statusPill("pill-warn", "warn", `Slot 0${idx + 1}`, false);
       return statusPill("pill-live", null, `Slot 0${idx + 1}`, true);
@@ -1819,11 +1966,22 @@
   function renderOverviewChannels() {
     const channels = getChannels();
     if (state.dashboardLoading) {
+      if (state.sig.overviewChannels === "loading") return;
+      state.sig.overviewChannels = "loading";
       $("overview-ch-meta").textContent = "Syncing";
-    } else {
-      const live = channels.filter((c) => c.live).length;
-      $("overview-ch-meta").textContent = `${live} live / ${plural(channels.length, "channel", "channels")}`;
+      renderChannelRows($("overview-channels-body"), channels, false);
+      return;
     }
+    const slots = resolveWatchSlots();
+    const live = channels.filter((c) => c.live).length;
+    const sig = JSON.stringify([
+      live,
+      channels.map((c) => [c.login, c.live, c.game, c.dropActive, c.dropPct, c.pts24h, c.balance, c.status]),
+      slots.map((s) => [s.active, s.login, s.stalled])
+    ]);
+    if (state.sig.overviewChannels === sig) return;
+    state.sig.overviewChannels = sig;
+    $("overview-ch-meta").textContent = `${live} live / ${plural(channels.length, "channel", "channels")}`;
     renderChannelRows($("overview-channels-body"), channels, false);
   }
 
@@ -1842,6 +2000,42 @@
       if (q && !c.login.toLowerCase().includes(q) && !(c.game || "").toLowerCase().includes(q)) return false;
       return true;
     });
+
+    if (state.dashboardLoading) {
+      if (state.sig.channels === "loading") return;
+      state.sig.channels = "loading";
+      $("channels-summary").textContent = `${list.length} of ${plural(channels.length, "channel", "channels")}`;
+      renderChannelRows($("channels-table-body"), list, true);
+      return;
+    }
+
+    const slots = resolveWatchSlots();
+    const pins = getSlotPins();
+    const cfg = state.config || {};
+    const expandedOv = state.expandedChannel
+      ? [
+          (cfg.streamer_overrides && cfg.streamer_overrides[state.expandedChannel]) || null,
+          cfg["betting(make_predictions)"],
+          cfg.farm_drops,
+          cfg.claim_drops,
+          cfg.follow_raid,
+          cfg.community_goals
+        ]
+      : null;
+    const sig = JSON.stringify([
+      multi,
+      state.configUnavailable,
+      state.chFilter,
+      state.chSearch,
+      state.expandedChannel,
+      pins,
+      slots.map((s) => [s.active, s.login, s.stalled]),
+      list.map((c) => [c.login, c.live, c.game, c.dropActive, c.dropPct, c.pts24h, c.balance, c.status]),
+      expandedOv
+    ]);
+    if (state.sig.channels === sig) return;
+    state.sig.channels = sig;
+
     $("channels-summary").textContent = `${list.length} of ${plural(channels.length, "channel", "channels")}`;
     renderChannelRows($("channels-table-body"), list, true);
   }
@@ -1849,6 +2043,18 @@
   function renderDropsTab() {
     const st = getStatus();
     const drops = getDrops();
+    const diag = st.drop_diagnostics || {};
+    const benched = Array.isArray(st.drops_benched) ? st.drops_benched : [];
+    const q = st.rewards;
+    const sig = JSON.stringify([
+      drops,
+      diag,
+      benched.map((b) => [b.channel, b.strikes, b.until_unix ? fmtClock(b.until_unix) : ""]),
+      q || null
+    ]);
+    if (state.sig.drops === sig) return;
+    state.sig.drops = sig;
+
     const list = $("drops-list");
     list.replaceChildren();
     $("drops-meta").textContent = plural(drops.length, "drop", "drops");
@@ -1895,8 +2101,6 @@
 
     const dg = $("drops-diag");
     dg.replaceChildren();
-    const diag = st.drop_diagnostics || {};
-    const benched = Array.isArray(st.drops_benched) ? st.drops_benched : [];
     [
       ["Unfinishable chains skipped", String(diag.unfinishable || 0)],
       ["Unlinked campaigns skipped", String(diag.unlinked_skipped || 0)],
@@ -1920,7 +2124,6 @@
       dg.appendChild(el("p", "cfg-desc diag-empty-note", "No stalled (channel, campaign) pairs currently benched."));
     }
 
-    const q = st.rewards;
     const qb = $("quests-body");
     qb.replaceChildren();
     if (!q || typeof q !== "object") {
@@ -2082,9 +2285,35 @@
       if (opts.min !== undefined) ctrl.min = String(opts.min);
       if (opts.max !== undefined) ctrl.max = String(opts.max);
       ctrl.disabled = Boolean(disabled);
-      ctrl.value = value ?? "";
+      let prevValue = value ?? "";
+      ctrl.value = prevValue;
       ctrl.setAttribute("aria-label", label);
       ctrl.addEventListener("change", () => {
+        if (ctrl.type === "number") {
+          const trimmed = ctrl.value.trim();
+          if (trimmed === "") {
+            if (opts.allowEmpty) {
+              prevValue = "";
+              onChange("");
+              markDirty(restartKey || null);
+            } else {
+              ctrl.value = prevValue;
+              showToast(`${label} cannot be blank`);
+            }
+            return;
+          }
+          const num = Number(trimmed);
+          if (!Number.isFinite(num)) {
+            ctrl.value = prevValue;
+            showToast(`${label} must be a valid number`);
+            return;
+          }
+          prevValue = trimmed;
+          onChange(num);
+          markDirty(restartKey || null);
+          return;
+        }
+        prevValue = ctrl.value;
         onChange(ctrl.value);
         markDirty(restartKey || null);
       });
@@ -2124,20 +2353,22 @@
 
     const cfg = state.config;
     const locked = multi;
-    cfg.watch_priority ||= ["ORDER"];
-    cfg.game_priority ||= [];
-    cfg.game_exclude ||= [];
-    cfg.drop_discovery_games ||= [];
-    cfg.streak_discovery_games ||= [];
-    cfg.drop_preferences ||= { campaign_priority: [], reward_priority: [], campaign_exclude: [], reward_exclude: [] };
-    cfg.bet ||= { strategy: "SMART", percentage: 5, percentage_gap: 20, max_points: 50000, minimum_points: 0, delay_mode: "FROM_END", delay: 6, filter_condition: {} };
-    cfg.bet.filter_condition ||= { by: null, where: null, value: null };
-    cfg.privacy ||= { anonymize_logs: false };
-    cfg.discord ||= { webhook_api: "", events: [] };
-    cfg.webhook ||= { url: "", events: [] };
-    cfg.integrity_helper ||= { command: [], timeout_seconds: 60, min_interval_minutes: 30 };
-    cfg.web_ui ||= { enabled: true, bind: "127.0.0.1:8787", password_hash: "", allowed_hosts: [] };
-    cfg.accounts ||= [];
+    const watchPriority = Array.isArray(cfg.watch_priority) ? cfg.watch_priority : ["ORDER"];
+    const dropPrefs = (cfg.drop_preferences && typeof cfg.drop_preferences === "object") ? cfg.drop_preferences : {};
+    const betCfg = (cfg.bet && typeof cfg.bet === "object") ? cfg.bet : {};
+    const filterCond = (betCfg.filter_condition && typeof betCfg.filter_condition === "object") ? betCfg.filter_condition : {};
+    const privacyCfg = (cfg.privacy && typeof cfg.privacy === "object") ? cfg.privacy : {};
+    const discordCfg = (cfg.discord && typeof cfg.discord === "object") ? cfg.discord : {};
+    const ihCfg = (cfg.integrity_helper && typeof cfg.integrity_helper === "object") ? cfg.integrity_helper : {};
+    const webUiCfg = (cfg.web_ui && typeof cfg.web_ui === "object") ? cfg.web_ui : {};
+
+    const ensureDropPrefs = () => { cfg.drop_preferences ||= {}; return cfg.drop_preferences; };
+    const ensureBet = () => { cfg.bet ||= {}; return cfg.bet; };
+    const ensureFilterCond = () => {
+      cfg.bet ||= {};
+      cfg.bet.filter_condition ||= {};
+      return cfg.bet.filter_condition;
+    };
 
     if (state.cfgSub === "drops") {
       const grid = el("div", "cfg-grid");
@@ -2149,7 +2380,7 @@
       pTitleRow.appendChild(el("code", "cfg-key", "watch_priority"));
       pHead.appendChild(pTitleRow);
       const addWrap = el("div", "btn-row-tight");
-      const remaining = ALL_PRIORITIES.filter((p) => !cfg.watch_priority.includes(p));
+      const remaining = ALL_PRIORITIES.filter((p) => !watchPriority.includes(p));
       if (remaining.length > 0) {
         const sel = createSelect({
           variant: "compact",
@@ -2163,7 +2394,7 @@
         addB.type = "button";
         addB.disabled = locked;
         addB.addEventListener("click", () => {
-          cfg.watch_priority.push(sel.value);
+          cfg.watch_priority = [...watchPriority, sel.value];
           markDirty();
           renderConfigTab();
         });
@@ -2174,7 +2405,7 @@
       pCard.appendChild(pHead);
 
       const ol = el("ol", "prio-list");
-      cfg.watch_priority.forEach((key, idx) => {
+      watchPriority.forEach((key, idx) => {
         const li = el("li", "prio-item");
         const left = el("div", "prio-left");
         left.appendChild(el("span", "prio-rank", String(idx + 1)));
@@ -2186,13 +2417,31 @@
         const ctrls = el("div", "btn-row-xs");
         const up = el("button", "key3d key3d-sm", "Up");
         up.type = "button"; up.disabled = locked || idx === 0; up.setAttribute("aria-label", `Move ${PRIORITY_LABELS[key] || key} up`);
-        up.addEventListener("click", () => { [cfg.watch_priority[idx - 1], cfg.watch_priority[idx]] = [cfg.watch_priority[idx], cfg.watch_priority[idx - 1]]; markDirty(); renderConfigTab(); });
+        up.addEventListener("click", () => {
+          const next = [...watchPriority];
+          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+          cfg.watch_priority = next;
+          markDirty();
+          renderConfigTab();
+        });
         const dn = el("button", "key3d key3d-sm", "Down");
-        dn.type = "button"; dn.disabled = locked || idx === cfg.watch_priority.length - 1; dn.setAttribute("aria-label", `Move ${PRIORITY_LABELS[key] || key} down`);
-        dn.addEventListener("click", () => { [cfg.watch_priority[idx + 1], cfg.watch_priority[idx]] = [cfg.watch_priority[idx], cfg.watch_priority[idx + 1]]; markDirty(); renderConfigTab(); });
+        dn.type = "button"; dn.disabled = locked || idx === watchPriority.length - 1; dn.setAttribute("aria-label", `Move ${PRIORITY_LABELS[key] || key} down`);
+        dn.addEventListener("click", () => {
+          const next = [...watchPriority];
+          [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+          cfg.watch_priority = next;
+          markDirty();
+          renderConfigTab();
+        });
         const rm = el("button", "key3d key3d-sm key3d-danger", "Remove");
-        rm.type = "button"; rm.disabled = locked || cfg.watch_priority.length <= 1; rm.setAttribute("aria-label", `Remove ${PRIORITY_LABELS[key] || key}`);
-        rm.addEventListener("click", () => { cfg.watch_priority.splice(idx, 1); markDirty(); renderConfigTab(); });
+        rm.type = "button"; rm.disabled = locked || watchPriority.length <= 1; rm.setAttribute("aria-label", `Remove ${PRIORITY_LABELS[key] || key}`);
+        rm.addEventListener("click", () => {
+          const next = [...watchPriority];
+          next.splice(idx, 1);
+          cfg.watch_priority = next;
+          markDirty();
+          renderConfigTab();
+        });
         ctrls.appendChild(up); ctrls.appendChild(dn); ctrls.appendChild(rm);
         li.appendChild(ctrls);
         ol.appendChild(li);
@@ -2228,10 +2477,10 @@
       lCard.appendChild(makeInputRow("Excluded Games", "game_exclude", "Games never watched.", (cfg.game_exclude || []).join(", "), { placeholder: "Just Chatting" }, null, locked, (v) => { cfg.game_exclude = parseCsv(v); }));
       lCard.appendChild(makeInputRow("Drop Discovery Games", "drop_discovery_games", "Twitch directory slugs for Drop auto-discovery.", (cfg.drop_discovery_games || []).join(", "), { placeholder: "rocket-league" }, "drop_discovery_games", locked, (v) => { cfg.drop_discovery_games = parseCsv(v); }));
       lCard.appendChild(makeInputRow("Streak Discovery Games", "streak_discovery_games", "Slugs refreshed every 6h for streak hunting.", (cfg.streak_discovery_games || []).join(", "), { placeholder: "valorant" }, null, locked, (v) => { cfg.streak_discovery_games = parseCsv(v); }));
-      lCard.appendChild(makeInputRow("Preferred Drop Campaigns", "drop_preferences.campaign_priority", "Campaign names or id:<uuid> to prefer.", (cfg.drop_preferences.campaign_priority || []).join(", "), {}, null, locked, (v) => { cfg.drop_preferences.campaign_priority = parseCsv(v); }));
-      lCard.appendChild(makeInputRow("Preferred Drop Rewards", "drop_preferences.reward_priority", "Specific reward names to prioritize.", (cfg.drop_preferences.reward_priority || []).join(", "), {}, null, locked, (v) => { cfg.drop_preferences.reward_priority = parseCsv(v); }));
-      lCard.appendChild(makeInputRow("Excluded Drop Campaigns", "drop_preferences.campaign_exclude", "Campaigns to skip.", (cfg.drop_preferences.campaign_exclude || []).join(", "), {}, null, locked, (v) => { cfg.drop_preferences.campaign_exclude = parseCsv(v); }));
-      lCard.appendChild(makeInputRow("Excluded Drop Rewards", "drop_preferences.reward_exclude", "Rewards to skip.", (cfg.drop_preferences.reward_exclude || []).join(", "), {}, null, locked, (v) => { cfg.drop_preferences.reward_exclude = parseCsv(v); }));
+      lCard.appendChild(makeInputRow("Preferred Drop Campaigns", "drop_preferences.campaign_priority", "Campaign names or id:<uuid> to prefer.", (dropPrefs.campaign_priority || []).join(", "), {}, null, locked, (v) => { ensureDropPrefs().campaign_priority = parseCsv(v); }));
+      lCard.appendChild(makeInputRow("Preferred Drop Rewards", "drop_preferences.reward_priority", "Specific reward names to prioritize.", (dropPrefs.reward_priority || []).join(", "), {}, null, locked, (v) => { ensureDropPrefs().reward_priority = parseCsv(v); }));
+      lCard.appendChild(makeInputRow("Excluded Drop Campaigns", "drop_preferences.campaign_exclude", "Campaigns to skip.", (dropPrefs.campaign_exclude || []).join(", "), {}, null, locked, (v) => { ensureDropPrefs().campaign_exclude = parseCsv(v); }));
+      lCard.appendChild(makeInputRow("Excluded Drop Rewards", "drop_preferences.reward_exclude", "Rewards to skip.", (dropPrefs.reward_exclude || []).join(", "), {}, null, locked, (v) => { ensureDropPrefs().reward_exclude = parseCsv(v); }));
       host.appendChild(lCard);
       return;
     }
@@ -2256,18 +2505,18 @@
       bHead.appendChild(el("h2", "panel-title", "Predictions & Betting"));
       bCard.appendChild(bHead);
       bCard.appendChild(makeSwitchRow("Automatic Predictions", "betting(make_predictions)", "Place automatic prediction bets.", cfg["betting(make_predictions)"], null, locked, (v) => { cfg["betting(make_predictions)"] = v; }));
-      bCard.appendChild(makeInputRow("Bet Strategy", "bet.strategy", "Outcome selection strategy.", cfg.bet.strategy || "SMART", { options: BET_STRATEGIES }, null, locked, (v) => { cfg.bet.strategy = v; }));
-      bCard.appendChild(makeInputRow("Stake Percentage", "bet.percentage", "Stake percent of balance (0-100).", cfg.bet.percentage ?? 5, { type: "number", min: 0, max: 100 }, null, locked, (v) => { cfg.bet.percentage = Number(v); }));
-      bCard.appendChild(makeInputRow("Smart Gap Threshold", "bet.percentage_gap", "SMART strategy gap threshold (0-100).", cfg.bet.percentage_gap ?? 20, { type: "number", min: 0, max: 100 }, null, locked, (v) => { cfg.bet.percentage_gap = Number(v); }));
-      bCard.appendChild(makeInputRow("Maximum Stake", "bet.max_points", "Max stake per bet (<= 250,000).", cfg.bet.max_points ?? 50000, { type: "number", min: 10, max: 250000 }, null, locked, (v) => { cfg.bet.max_points = Number(v); }));
-      bCard.appendChild(makeInputRow("Minimum Balance", "bet.minimum_points", "Minimum balance before betting.", cfg.bet.minimum_points ?? 0, { type: "number", min: 0 }, null, locked, (v) => { cfg.bet.minimum_points = Number(v); }));
-      bCard.appendChild(makeSwitchRow("Stealth Mode", "bet.stealth_mode", "Stay 1-5 pts below top predictor.", Boolean(cfg.bet.stealth_mode), null, locked, (v) => { cfg.bet.stealth_mode = v; }));
-      bCard.appendChild(makeSwitchRow("Deduct Stake Immediately", "bet.deduct_stake_on_place", "Subtract stake immediately on place.", Boolean(cfg.bet.deduct_stake_on_place), null, locked, (v) => { cfg.bet.deduct_stake_on_place = v; }));
-      bCard.appendChild(makeInputRow("Delay Mode", "bet.delay_mode", "Timing mode for bet placement.", cfg.bet.delay_mode || "FROM_END", { options: ["FROM_END", "FROM_START", "PERCENTAGE"] }, null, locked, (v) => { cfg.bet.delay_mode = v; }));
-      bCard.appendChild(makeInputRow("Placement Delay", "bet.delay", "Seconds (or 0-1 fraction for PERCENTAGE).", cfg.bet.delay ?? 6, { type: "number", min: 0 }, null, locked, (v) => { cfg.bet.delay = Number(v); }));
-      bCard.appendChild(makeInputRow("Filter Metric", "bet.filter_condition.by", "Optional prediction filter metric.", cfg.bet.filter_condition.by || "", { options: FILTER_BY }, null, locked, (v) => { cfg.bet.filter_condition.by = v || null; }));
-      bCard.appendChild(makeInputRow("Filter Operator", "bet.filter_condition.where", "Comparison operator.", cfg.bet.filter_condition.where || "", { options: ["", "GT", "LT", "GTE", "LTE"] }, null, locked, (v) => { cfg.bet.filter_condition.where = v || null; }));
-      bCard.appendChild(makeInputRow("Filter Threshold", "bet.filter_condition.value", "Numeric filter threshold.", cfg.bet.filter_condition.value ?? "", { type: "number", placeholder: "Disabled" }, null, locked, (v) => { cfg.bet.filter_condition.value = v === "" ? null : Number(v); }));
+      bCard.appendChild(makeInputRow("Bet Strategy", "bet.strategy", "Outcome selection strategy.", betCfg.strategy || "SMART", { options: BET_STRATEGIES }, null, locked, (v) => { ensureBet().strategy = v; }));
+      bCard.appendChild(makeInputRow("Stake Percentage", "bet.percentage", "Stake percent of balance (0-100).", betCfg.percentage ?? 5, { type: "number", min: 0, max: 100 }, null, locked, (v) => { ensureBet().percentage = Number(v); }));
+      bCard.appendChild(makeInputRow("Smart Gap Threshold", "bet.percentage_gap", "SMART strategy gap threshold (0-100).", betCfg.percentage_gap ?? 20, { type: "number", min: 0, max: 100 }, null, locked, (v) => { ensureBet().percentage_gap = Number(v); }));
+      bCard.appendChild(makeInputRow("Maximum Stake", "bet.max_points", "Max stake per bet (<= 250,000).", betCfg.max_points ?? 50000, { type: "number", min: 10, max: 250000 }, null, locked, (v) => { ensureBet().max_points = Number(v); }));
+      bCard.appendChild(makeInputRow("Minimum Balance", "bet.minimum_points", "Minimum balance before betting.", betCfg.minimum_points ?? 0, { type: "number", min: 0 }, null, locked, (v) => { ensureBet().minimum_points = Number(v); }));
+      bCard.appendChild(makeSwitchRow("Stealth Mode", "bet.stealth_mode", "Stay 1-5 pts below top predictor.", Boolean(betCfg.stealth_mode), null, locked, (v) => { ensureBet().stealth_mode = v; }));
+      bCard.appendChild(makeSwitchRow("Deduct Stake Immediately", "bet.deduct_stake_on_place", "Subtract stake immediately on place.", Boolean(betCfg.deduct_stake_on_place), null, locked, (v) => { ensureBet().deduct_stake_on_place = v; }));
+      bCard.appendChild(makeInputRow("Delay Mode", "bet.delay_mode", "Timing mode for bet placement.", betCfg.delay_mode || "FROM_END", { options: ["FROM_END", "FROM_START", "PERCENTAGE"] }, null, locked, (v) => { ensureBet().delay_mode = v; }));
+      bCard.appendChild(makeInputRow("Placement Delay", "bet.delay", "Seconds (or 0-1 fraction for PERCENTAGE).", betCfg.delay ?? 6, { type: "number", min: 0 }, null, locked, (v) => { ensureBet().delay = Number(v); }));
+      bCard.appendChild(makeInputRow("Filter Metric", "bet.filter_condition.by", "Optional prediction filter metric.", filterCond.by || "", { options: FILTER_BY }, null, locked, (v) => { ensureFilterCond().by = v || null; }));
+      bCard.appendChild(makeInputRow("Filter Operator", "bet.filter_condition.where", "Comparison operator.", filterCond.where || "", { options: ["", "GT", "LT", "GTE", "LTE"] }, null, locked, (v) => { ensureFilterCond().where = v || null; }));
+      bCard.appendChild(makeInputRow("Filter Threshold", "bet.filter_condition.value", "Numeric filter threshold.", filterCond.value ?? "", { type: "number", placeholder: "Disabled", allowEmpty: true }, null, locked, (v) => { ensureFilterCond().value = v === "" ? null : Number(v); }));
       grid.appendChild(bCard);
       host.appendChild(grid);
       return;
@@ -2282,7 +2531,7 @@
       sCard.appendChild(makeInputRow("Twitch Username", "username", "Twitch login (lowercase, <=25 chars).", cfg.username || "", {}, "username", locked, (v) => { cfg.username = v.trim().toLowerCase(); }));
       sCard.appendChild(makeInputRow("Timezone", "timezone", "IANA timezone for daily boundaries.", cfg.timezone || "", { placeholder: "Europe/Athens" }, "timezone", locked, (v) => { cfg.timezone = v.trim() || null; }));
       sCard.appendChild(makeInputRow("Log Format", "log_format", "Console and file log encoding.", cfg.log_format || "text", { options: ["text", "json"] }, "log_format", locked, (v) => { cfg.log_format = v; }));
-      sCard.appendChild(makeSwitchRow("Anonymize Logs", "privacy.anonymize_logs", "Redact streamer names and balances in logs.", Boolean(cfg.privacy.anonymize_logs), "privacy", locked, (v) => { cfg.privacy.anonymize_logs = v; }));
+      sCard.appendChild(makeSwitchRow("Anonymize Logs", "privacy.anonymize_logs", "Redact streamer names and balances in logs.", Boolean(privacyCfg.anonymize_logs), "privacy", locked, (v) => { cfg.privacy ||= {}; cfg.privacy.anonymize_logs = v; }));
       sCard.appendChild(makeSwitchRow("Save Rotating Logs", "save_logs", "Write rotating 10 MiB logs to /data/log/.", Boolean(cfg.save_logs), "save_logs", locked, (v) => { cfg.save_logs = v; }));
       sCard.appendChild(makeSwitchRow("Debug Logging", "debug", "Verbose diagnostic logging.", Boolean(cfg.debug), "debug", locked, (v) => { cfg.debug = v; }));
       sCard.appendChild(makeSwitchRow("Log Claimed Bonuses", "show_claimed_bonus_msg", "Log each claimed bonus chest.", Boolean(cfg.show_claimed_bonus_msg), null, locked, (v) => { cfg.show_claimed_bonus_msg = v; }));
@@ -2295,12 +2544,12 @@
       nHead.appendChild(el("h2", "panel-title", "Notifications, Network & Opt-In"));
       nCard.appendChild(nHead);
       nCard.appendChild(makeInputRow("Discord Webhook", "discord.webhook_api", "Write-only secret (never returned in plaintext).", "", { secretKey: "discord.webhook_api", placeholder: "Enter Discord webhook URL" }, null, locked, () => {}));
-      nCard.appendChild(makeInputRow("Discord Events", "discord.events", "Comma-separated events (empty = all).", (cfg.discord.events || []).join(", "), {}, null, locked, (v) => { cfg.discord.events = v.split(",").map((x) => x.trim()).filter(Boolean); }));
+      nCard.appendChild(makeInputRow("Discord Events", "discord.events", "Comma-separated events (empty = all).", (discordCfg.events || []).join(", "), {}, null, locked, (v) => { cfg.discord ||= {}; cfg.discord.events = v.split(",").map((x) => x.trim()).filter(Boolean); }));
       nCard.appendChild(makeInputRow("Generic Webhook URL", "webhook.url", "HTTP(S) webhook for ntfy, Gotify, or Home Assistant.", "", { secretKey: "webhook.url", placeholder: "Enter webhook URL" }, null, locked, () => {}));
       nCard.appendChild(makeSwitchRow("Device Login Alerts", "notify_device_login", "Send device-login verification code to alerts.", Boolean(cfg.notify_device_login), "notify_device_login", locked, (v) => { cfg.notify_device_login = v; }));
       nCard.appendChild(makeInputRow("Outbound Proxy", "proxy", "socks5h:// or http:// proxy (write-only secret).", "", { secretKey: "proxy", placeholder: "socks5h://host:port" }, "proxy", locked, () => {}));
-      nCard.appendChild(makeInputRow("Integrity Helper Timeout", "integrity_helper.timeout_seconds", "Helper timeout in seconds (5-300s).", cfg.integrity_helper.timeout_seconds ?? 60, { type: "number", min: 5, max: 300 }, "integrity_helper", locked, (v) => { cfg.integrity_helper.timeout_seconds = Number(v); }));
-      nCard.appendChild(makeInputRow("Web UI Bind Address", "web_ui.bind", "Bind address inside container.", cfg.web_ui.bind || "", {}, "web_ui", locked, (v) => { cfg.web_ui.bind = v.trim(); }));
+      nCard.appendChild(makeInputRow("Integrity Helper Timeout", "integrity_helper.timeout_seconds", "Helper timeout in seconds (5-300s).", ihCfg.timeout_seconds ?? 60, { type: "number", min: 5, max: 300 }, "integrity_helper", locked, (v) => { cfg.integrity_helper ||= {}; cfg.integrity_helper.timeout_seconds = Number(v); }));
+      nCard.appendChild(makeInputRow("Web UI Bind Address", "web_ui.bind", "Bind address inside container.", webUiCfg.bind || "", {}, "web_ui", locked, (v) => { cfg.web_ui ||= {}; cfg.web_ui.bind = v.trim(); }));
       nCard.appendChild(makeInputRow("Multi-Account IDs", "accounts", "Account IDs (up to 8, comma-separated).", (cfg.accounts || []).join(", "), { placeholder: "Single-account mode" }, "accounts", locked, (v) => { cfg.accounts = v.split(",").map((x) => x.trim()).filter(Boolean); }));
       grid.appendChild(nCard);
       host.appendChild(grid);
@@ -2330,7 +2579,11 @@
     ta.id = "raw-json-editor";
     ta.spellcheck = false;
     ta.disabled = locked;
-    ta.value = JSON.stringify(buildConfigPayloadForSave(), null, 2);
+    ta.value = JSON.stringify(buildFlatConfigDraft(), null, 2);
+    state.rawJsonDirty = false;
+    ta.addEventListener("input", () => {
+      state.rawJsonDirty = true;
+    });
     const err = el("p", "field-error raw-json-err");
     err.setAttribute("role", "alert");
     err.hidden = true;
@@ -2340,6 +2593,9 @@
         const parsed = JSON.parse(ta.value);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           throw new Error("Root must be a JSON object.");
+        }
+        if ("clear_secrets" in parsed && "config" in parsed && typeof parsed.config === "object") {
+          throw new Error("Root must be a flat config.json object, not an API save wrapper.");
         }
         if (parsed.bet && typeof parsed.bet.max_points === "number" && parsed.bet.max_points > 250000) {
           throw new Error("bet.max_points exceeds Twitch maximum (250000).");
@@ -2365,7 +2621,40 @@
     applyBtn.addEventListener("click", () => {
       const p = validateAndParse();
       if (p) {
+        const syncSecret = (rawVal, secretKey, clearOnDraft) => {
+          const s = typeof rawVal === "string" ? rawVal.trim() : "";
+          if (s && s !== "[REDACTED]") {
+            state.secretEdits[secretKey] = { value: s, clear: false };
+          } else {
+            state.secretEdits[secretKey].value = "";
+          }
+          clearOnDraft();
+        };
+
+        syncSecret(p.proxy, "proxy", () => {
+          if (typeof p.proxy === "string") p.proxy = "";
+        });
+        syncSecret(
+          p.discord && typeof p.discord === "object" ? p.discord.webhook_api : "",
+          "discord.webhook_api",
+          () => {
+            if (p.discord && typeof p.discord === "object" && typeof p.discord.webhook_api === "string") {
+              p.discord.webhook_api = "";
+            }
+          }
+        );
+        syncSecret(
+          p.webhook && typeof p.webhook === "object" ? p.webhook.url : "",
+          "webhook.url",
+          () => {
+            if (p.webhook && typeof p.webhook === "object" && typeof p.webhook.url === "string") {
+              p.webhook.url = "";
+            }
+          }
+        );
+
         state.config = p;
+        state.rawJsonDirty = false;
         markDirty();
         renderAll();
         showToast("Validated & synced config.json to UI");
@@ -2379,43 +2668,56 @@
     host.appendChild(jCard);
   }
 
-  function buildConfigPayloadForSave() {
+  function buildFlatConfigDraft() {
     const payload = JSON.parse(JSON.stringify(state.config || {}));
-    const clearSecrets = {
-      proxy: Boolean(state.secretEdits.proxy.clear),
-      discord_webhook_api: Boolean(state.secretEdits["discord.webhook_api"].clear),
-      webhook_url: Boolean(state.secretEdits["webhook.url"].clear),
-      web_ui_password_hash: false
-    };
-    if (clearSecrets.proxy) {
+    if (state.secretEdits.proxy.clear) {
       payload.proxy = "";
     } else if (state.secretEdits.proxy.value) {
       payload.proxy = state.secretEdits.proxy.value;
     }
-    if (clearSecrets.discord_webhook_api) {
+    if (state.secretEdits["discord.webhook_api"].clear) {
       payload.discord ||= {};
       payload.discord.webhook_api = "";
     } else if (state.secretEdits["discord.webhook_api"].value) {
       payload.discord ||= {};
       payload.discord.webhook_api = state.secretEdits["discord.webhook_api"].value;
     }
-    if (clearSecrets.webhook_url) {
+    if (state.secretEdits["webhook.url"].clear) {
       payload.webhook ||= {};
       payload.webhook.url = "";
     } else if (state.secretEdits["webhook.url"].value) {
       payload.webhook ||= {};
       payload.webhook.url = state.secretEdits["webhook.url"].value;
     }
+    return payload;
+  }
+
+  function buildConfigPayloadForSave() {
     return {
-      config: payload,
-      clear_secrets: clearSecrets
+      config: buildFlatConfigDraft(),
+      clear_secrets: {
+        proxy: Boolean(state.secretEdits.proxy.clear),
+        discord_webhook_api: Boolean(state.secretEdits["discord.webhook_api"].clear),
+        webhook_url: Boolean(state.secretEdits["webhook.url"].clear),
+        web_ui_password_hash: false
+      }
     };
   }
 
   function renderActivityTab() {
+    const filtered = state.events.filter((e) => state.feedFilter === "all" || classifyEvent(e.event) === state.feedFilter);
+    const st = getStatus();
+    const tasks = Array.isArray(st.tasks) ? st.tasks : [];
+    const sig = JSON.stringify([
+      state.feedFilter,
+      filtered.map((ev) => [ev.event || "event", ev.timestamp_unix || 0, ev.message || ""]),
+      tasks.map((t) => [t.name || "task", fmtAge(t.last_success_unix), t.consecutive_failures || 0, t.last_error_class || "OK"])
+    ]);
+    if (state.sig.activity === sig) return;
+    state.sig.activity = sig;
+
     const list = $("feed-list");
     list.replaceChildren();
-    const filtered = state.events.filter((e) => state.feedFilter === "all" || classifyEvent(e.event) === state.feedFilter);
     if (filtered.length === 0) {
       const li = document.createElement("li");
       const emp = el("div", "empty-state");
@@ -2435,8 +2737,6 @@
       });
     }
 
-    const st = getStatus();
-    const tasks = Array.isArray(st.tasks) ? st.tasks : [];
     const tb = $("tasks-body");
     tb.replaceChildren();
     const failing = tasks.filter((t) => (t.consecutive_failures || 0) > 0).length;
@@ -2463,26 +2763,51 @@
     });
   }
 
+  function renderTabContent(tab, options = {}) {
+    const fromSse = Boolean(options.fromSse);
+    const preserveMenu = Boolean(fromSse && activeMenu);
+    if (tab === "overview") {
+      renderAccounts();
+      if (!preserveMenu) renderWatchSlots();
+      renderMetrics();
+      if (!fromSse) renderChartFlat();
+      renderVitals();
+      renderOverviewChannels();
+    } else if (tab === "channels") {
+      if (!fromSse || !$("channels-table-body").contains(document.activeElement)) {
+        renderChannelsTab();
+      }
+    } else if (tab === "drops") {
+      renderDropsTab();
+    } else if (tab === "config") {
+      if (!fromSse && !options.skipConfig) {
+        renderConfigTab();
+      }
+    } else if (tab === "activity") {
+      renderActivityTab();
+    }
+  }
+
   function renderAll(options = {}) {
-    const preserveConfigFocus = Boolean(options.fromSse && state.tab === "config" && (state.dirty || $("cfg-sub-body").contains(document.activeElement)));
-    const preserveMenu = Boolean(options.fromSse && activeMenu);
+    if (document.hidden) {
+      state.pendingRender = true;
+      return;
+    }
+    state.pendingRender = false;
+    const fromSse = Boolean(options.fromSse);
+    const preserveMenu = Boolean(fromSse && activeMenu);
     if (!preserveMenu) closeActiveMenu(false, true);
 
     renderHeader();
-    renderAccounts();
-    if (!preserveMenu) renderWatchSlots();
-    renderMetrics();
-    renderChartFlat();
-    renderVitals();
-    renderOverviewChannels();
-    if (!options.fromSse || !$("channels-table-body").contains(document.activeElement)) {
-      renderChannelsTab();
+
+    const tabs = ["overview", "channels", "drops", "config", "activity"];
+    for (const t of tabs) {
+      if (t !== state.tab && !(fromSse && t === "config") && !(t === "config" && options.skipConfig)) {
+        state.dirtyTabs.add(t);
+      }
     }
-    renderDropsTab();
-    if (!preserveConfigFocus && !options.skipConfig) {
-      renderConfigTab();
-    }
-    renderActivityTab();
+    state.dirtyTabs.delete(state.tab);
+    renderTabContent(state.tab, options);
   }
 
   // API actions
@@ -2520,8 +2845,17 @@
       state.earnings = { buckets: [], unavailable: true };
     } finally {
       state.earningsLoading = false;
-      renderMetrics();
-      renderChartFlat(true);
+      if (document.hidden) {
+        state.sig.chart = "";
+        state.dirtyTabs.add("overview");
+        state.pendingRender = true;
+      } else if (state.tab === "overview") {
+        renderMetrics();
+        renderChartFlat(true);
+      } else {
+        state.sig.chart = "";
+        state.dirtyTabs.add("overview");
+      }
     }
   }
 
@@ -2549,14 +2883,57 @@
           "webhook.url": { value: "", clear: false }
         };
         state.dirty = false;
+        state.rawJsonDirty = false;
         state.dirtyRestartKeys.clear();
         $("save-banner").hidden = true;
       }
     } catch (_) {
       state.configUnavailable = true;
     }
-    renderConfigTab();
-    renderWatchSlots();
+    if (document.hidden) {
+      state.dirtyTabs.add("config");
+      state.dirtyTabs.add("overview");
+      state.pendingRender = true;
+      return;
+    }
+    if (state.tab === "config") renderConfigTab();
+    else state.dirtyTabs.add("config");
+    if (state.tab === "overview") renderWatchSlots();
+    else state.dirtyTabs.add("overview");
+  }
+
+  async function syncChannelConfigFields() {
+    if (!state.dirty) {
+      await fetchConfig();
+      return;
+    }
+    try {
+      const resp = await apiFetch("/api/config");
+      if (resp.status === 401) {
+        showAuth("Session expired. Please sign in again.");
+        return;
+      }
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const cfgObj = (data && data.config && typeof data.config === "object") ? data.config : data;
+      if (!cfgObj || typeof cfgObj !== "object") return;
+      const freshStreamers = Array.isArray(cfgObj.streamers) ? JSON.parse(JSON.stringify(cfgObj.streamers)) : [];
+      const freshOverrides = (cfgObj.streamer_overrides && typeof cfgObj.streamer_overrides === "object")
+        ? JSON.parse(JSON.stringify(cfgObj.streamer_overrides))
+        : {};
+      if (state.config && typeof state.config === "object") {
+        state.config.streamers = JSON.parse(JSON.stringify(freshStreamers));
+        state.config.streamer_overrides = JSON.parse(JSON.stringify(freshOverrides));
+      }
+      if (state.configOriginal && typeof state.configOriginal === "object") {
+        state.configOriginal.streamers = JSON.parse(JSON.stringify(freshStreamers));
+        state.configOriginal.streamer_overrides = JSON.parse(JSON.stringify(freshOverrides));
+      }
+      if (data && data.secrets_set && typeof data.secrets_set === "object") {
+        state.secretsSet = data.secrets_set;
+      }
+      recomputeDirtyBanner();
+    } catch (_) {}
   }
 
   async function updateSlots(payload, okMessage) {
@@ -2596,7 +2973,7 @@
         return false;
       }
       await fetchDashboard();
-      if (!state.dirty) await fetchConfig();
+      await syncChannelConfigFields();
       renderAll({ skipConfig: state.dirty });
       showToast(okMessage || `Added ${login} to roster`);
       return true;
@@ -2619,7 +2996,7 @@
       }
       state.expandedChannel = null;
       await fetchDashboard();
-      if (!state.dirty) await fetchConfig();
+      await syncChannelConfigFields();
       renderAll({ skipConfig: state.dirty });
       showToast(`Removed ${login}`, () => {
         addChannel(login, `Restored ${login}`);
@@ -2643,7 +3020,7 @@
         showToast(await readErrorMsg(resp, `Failed to update override for ${login}.`));
         return;
       }
-      if (!state.dirty) await fetchConfig();
+      await syncChannelConfigFields();
       renderChannelsTab();
       showToast(okMessage);
     } catch (_) {
@@ -2693,13 +3070,17 @@
     state.stream = es;
 
     es.onopen = () => {
+      state.sseReconnectAttempt = 0;
       state.sseConnected = true;
-      renderHeader();
+      if (!document.hidden) renderHeader();
+      else state.pendingRender = true;
     };
 
     es.addEventListener("status", (evt) => {
+      if (state.receivedDashboardEvent) return;
       try {
         const parsed = JSON.parse(evt.data);
+        state.sseReconnectAttempt = 0;
         state.sseConnected = true;
         if (!state.dashboard || typeof state.dashboard !== "object") state.dashboard = {};
         state.dashboard.status = parsed;
@@ -2711,6 +3092,8 @@
     es.addEventListener("dashboard", (evt) => {
       try {
         const parsed = JSON.parse(evt.data);
+        state.sseReconnectAttempt = 0;
+        state.receivedDashboardEvent = true;
         state.sseConnected = true;
         applyDashboard(parsed);
         renderAll({ fromSse: true });
@@ -2725,9 +3108,18 @@
 
     es.onerror = () => {
       state.sseConnected = false;
-      renderHeader();
+      if (!document.hidden) renderHeader();
+      else state.pendingRender = true;
       if (es.readyState === EventSource.CLOSED) {
-        bootstrapSession();
+        closeStream();
+        if (!state.authenticated || state.sseReconnectTimer) return;
+        const delay = SSE_BACKOFF_MS[Math.min(state.sseReconnectAttempt, SSE_BACKOFF_MS.length - 1)];
+        state.sseReconnectAttempt += 1;
+        state.sseReconnectTimer = window.setTimeout(() => {
+          state.sseReconnectTimer = 0;
+          if (!state.authenticated) return;
+          openStream();
+        }, delay);
       }
     };
   }
@@ -2773,7 +3165,12 @@
       if (p) p.hidden = !act;
     });
     mobTabs.forEach((t) => t.setAttribute("aria-selected", String(t.dataset.mtab === next)));
-    if (next === "overview") renderChartFlat();
+    if (state.dirtyTabs.has(next)) {
+      state.dirtyTabs.delete(next);
+      renderTabContent(next, { fromSse: false, skipConfig: next === "config" && state.dirty });
+    } else if (next === "overview") {
+      renderChartFlat();
+    }
   }
 
   sideTabs.forEach((tab, idx) => {
@@ -3012,6 +3409,7 @@
   if (typeof ResizeObserver !== "undefined") {
     let lastW = 0;
     new ResizeObserver(() => {
+      if (document.hidden || state.tab !== "overview") return;
       const well = $("chart-well");
       if (!well) return;
       const w = Math.round(well.getBoundingClientRect().width || 0);
@@ -3021,6 +3419,13 @@
       }
     }).observe($("chart-well"));
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.authenticated && state.pendingRender) {
+      state.pendingRender = false;
+      renderAll({ fromSse: true });
+    }
+  });
 
   initTheme();
   bootstrapSession();

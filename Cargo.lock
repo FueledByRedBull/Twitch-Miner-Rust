@@ -1739,6 +1739,7 @@ name = "tm-web"
 version = "0.4.0"
 dependencies = [
  "bytes",
+ "flate2",
  "http",
  "http-body-util",
  "hyper",
