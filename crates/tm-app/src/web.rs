@@ -21,11 +21,14 @@ use tm_runtime::{RuntimeHandle, WebDashboardSnapshot, WebStreamerView};
 use tm_web::{WebAction, WebActionError, WebApiError, WebBackend, WebEvent, WebServerConfig};
 use tokio::sync::{broadcast, watch, Notify};
 
-use crate::bootstrap::{validate_app_config, validate_timezone_override, TimezoneValidation};
+use crate::bootstrap::{
+    validate_account_config, validate_app_config, validate_timezone_override, TimezoneValidation,
+};
 use crate::earnings::{channel_points_24h, earnings_series, earnings_series_window};
 use crate::ledger::{ledger_file_name, utc_month, LEDGER_DIR};
 use crate::status::{anonymized_key, unix_now_infallible, HealthTracker};
 use crate::utilities::{lock, stopped};
+use crate::web_supervisor::{AccountCardInfo, PublicAuthFlow, WebControlHub};
 
 pub(crate) const TASK_NAME: &str = "web-ui";
 const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -72,7 +75,7 @@ struct FileStamp {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct LedgerFingerprint(Vec<((i32, u8), FileStamp)>);
+pub(crate) struct LedgerFingerprint(Vec<((i32, u8), FileStamp)>);
 
 fn ledger_fingerprint(work_dir: &Path, since: u64, until: u64) -> LedgerFingerprint {
     let (Some(first), Some(last)) = (utc_month(since), utc_month(until)) else {
@@ -128,8 +131,90 @@ pub(crate) struct AppWebBackendParams {
     pub(crate) drops_wake: Option<Arc<Notify>>,
 }
 
-type Points24hCache = Option<(u64, LedgerFingerprint, Arc<BTreeMap<String, i64>>)>;
-type EarningsSeriesCache = BTreeMap<&'static str, (u64, LedgerFingerprint, Value)>;
+pub(crate) type Points24hCache = Option<(u64, LedgerFingerprint, Arc<BTreeMap<String, i64>>)>;
+pub(crate) type EarningsSeriesCache = BTreeMap<&'static str, (u64, LedgerFingerprint, Value)>;
+
+pub(crate) struct AccountWebTarget<'a> {
+    pub(crate) work_dir: &'a Path,
+    pub(crate) config_path: &'a Path,
+    pub(crate) config_write_lock: &'a Mutex<()>,
+    pub(crate) earnings_series_cache: &'a Mutex<EarningsSeriesCache>,
+    pub(crate) tokio_handle: &'a tokio::runtime::Handle,
+    pub(crate) runtime: Option<&'a RuntimeHandle>,
+    pub(crate) running_config: Option<&'a ConfigFile>,
+    pub(crate) reload_wake: Option<&'a Arc<Notify>>,
+    pub(crate) validate_config_fn: fn(&ConfigFile) -> Result<(), ConfigError>,
+}
+
+pub(crate) fn cached_channel_points_24h(
+    work_dir: &Path,
+    cache: &Mutex<Points24hCache>,
+    now_unix: u64,
+) -> Arc<BTreeMap<String, i64>> {
+    let minute_bucket = now_unix / 60;
+    let since = now_unix.saturating_sub(SECONDS_PER_DAY);
+    let until = now_unix.saturating_add(1);
+    let fingerprint = ledger_fingerprint(work_dir, since, until);
+    {
+        let guard = lock(cache);
+        if let Some((cached_min, cached_fp, cached_map)) = &*guard {
+            if *cached_min == minute_bucket && *cached_fp == fingerprint {
+                return Arc::clone(cached_map);
+            }
+        }
+    }
+    let Ok(computed) = channel_points_24h(work_dir, now_unix) else {
+        return Arc::new(BTreeMap::new());
+    };
+    let arc = Arc::new(computed);
+    let mut guard = lock(cache);
+    *guard = Some((minute_bucket, fingerprint, Arc::clone(&arc)));
+    arc
+}
+
+pub(crate) fn cached_earnings_series_json(
+    work_dir: &Path,
+    cache: &Mutex<EarningsSeriesCache>,
+    range: &str,
+    now_unix: u64,
+) -> Result<Value, WebApiError> {
+    let range_key: &'static str = match range {
+        "1h" => "1h",
+        "24h" => "24h",
+        "7d" => "7d",
+        "30d" => "30d",
+        _ => {
+            return Err(WebApiError::BadRequest(format!(
+                "unsupported earnings range: {range}"
+            )));
+        }
+    };
+    let minute_bucket = now_unix / 60;
+    let (since, until) = earnings_series_window(range_key, now_unix)
+        .map_err(|err| WebApiError::Internal(err.to_string()))?;
+    let fingerprint = ledger_fingerprint(work_dir, since, until);
+    {
+        let guard = lock(cache);
+        if let Some((cached_min, cached_fp, cached_val)) = guard.get(range_key) {
+            if *cached_min == minute_bucket && *cached_fp == fingerprint {
+                return Ok(cached_val.clone());
+            }
+        }
+    }
+    let series = earnings_series(work_dir, range_key, now_unix).map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("unsupported earnings range") {
+            WebApiError::BadRequest(msg)
+        } else {
+            WebApiError::Internal(msg)
+        }
+    })?;
+    let value =
+        serde_json::to_value(series).map_err(|err| WebApiError::Internal(err.to_string()))?;
+    let mut guard = lock(cache);
+    guard.insert(range_key, (minute_bucket, fingerprint, value.clone()));
+    Ok(value)
+}
 
 struct SingleAccountContext {
     runtime: RuntimeHandle,
@@ -144,69 +229,32 @@ struct SingleAccountContext {
 }
 
 impl SingleAccountContext {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn cached_channel_points_24h(&self, now_unix: u64) -> Arc<BTreeMap<String, i64>> {
-        let minute_bucket = now_unix / 60;
-        let since = now_unix.saturating_sub(SECONDS_PER_DAY);
-        let until = now_unix.saturating_add(1);
-        let fingerprint = ledger_fingerprint(&self.work_dir, since, until);
-        {
-            let guard = lock(&self.points_24h_cache);
-            if let Some((cached_min, cached_fp, cached_map)) = &*guard {
-                if *cached_min == minute_bucket && *cached_fp == fingerprint {
-                    return Arc::clone(cached_map);
-                }
-            }
-        }
-        let Ok(computed) = channel_points_24h(&self.work_dir, now_unix) else {
-            return Arc::new(BTreeMap::new());
-        };
-        let arc = Arc::new(computed);
-        let mut guard = lock(&self.points_24h_cache);
-        *guard = Some((minute_bucket, fingerprint, Arc::clone(&arc)));
-        arc
+        cached_channel_points_24h(&self.work_dir, &self.points_24h_cache, now_unix)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn cached_earnings_series_json(
         &self,
         range: &str,
         now_unix: u64,
     ) -> Result<Value, WebApiError> {
-        let range_key: &'static str = match range {
-            "1h" => "1h",
-            "24h" => "24h",
-            "7d" => "7d",
-            "30d" => "30d",
-            _ => {
-                return Err(WebApiError::BadRequest(format!(
-                    "unsupported earnings range: {range}"
-                )));
-            }
-        };
-        let minute_bucket = now_unix / 60;
-        let (since, until) = earnings_series_window(range_key, now_unix)
-            .map_err(|err| WebApiError::Internal(err.to_string()))?;
-        let fingerprint = ledger_fingerprint(&self.work_dir, since, until);
-        {
-            let guard = lock(&self.earnings_series_cache);
-            if let Some((cached_min, cached_fp, cached_val)) = guard.get(range_key) {
-                if *cached_min == minute_bucket && *cached_fp == fingerprint {
-                    return Ok(cached_val.clone());
-                }
-            }
+        cached_earnings_series_json(&self.work_dir, &self.earnings_series_cache, range, now_unix)
+    }
+
+    fn as_target<'a>(&'a self, reload_wake: Option<&'a Arc<Notify>>) -> AccountWebTarget<'a> {
+        AccountWebTarget {
+            work_dir: &self.work_dir,
+            config_path: &self.config_path,
+            config_write_lock: &self.config_write_lock,
+            earnings_series_cache: &self.earnings_series_cache,
+            tokio_handle: &self.tokio_handle,
+            runtime: Some(&self.runtime),
+            running_config: Some(&self.running_config),
+            reload_wake,
+            validate_config_fn: validate_web_saved_config,
         }
-        let series = earnings_series(&self.work_dir, range_key, now_unix).map_err(|err| {
-            let msg = err.to_string();
-            if msg.contains("unsupported earnings range") {
-                WebApiError::BadRequest(msg)
-            } else {
-                WebApiError::Internal(msg)
-            }
-        })?;
-        let value =
-            serde_json::to_value(series).map_err(|err| WebApiError::Internal(err.to_string()))?;
-        let mut guard = lock(&self.earnings_series_cache);
-        guard.insert(range_key, (minute_bucket, fingerprint, value.clone()));
-        Ok(value)
     }
 }
 
@@ -218,6 +266,7 @@ pub(crate) struct AppWebBackend {
     reload_wake: Option<Arc<Notify>>,
     drops_wake: Option<Arc<Notify>>,
     single: Option<SingleAccountContext>,
+    managed: Option<Arc<WebControlHub>>,
 }
 
 impl AppWebBackend {
@@ -241,6 +290,7 @@ impl AppWebBackend {
                 points_24h_cache: Mutex::new(None),
                 earnings_series_cache: Mutex::new(BTreeMap::new()),
             }),
+            managed: None,
         }
     }
 
@@ -257,6 +307,23 @@ impl AppWebBackend {
             reload_wake: None,
             drops_wake: None,
             single: None,
+            managed: None,
+        }
+    }
+
+    pub(crate) fn managed(hub: Arc<WebControlHub>) -> Self {
+        let events_tx = hub.events_tx.clone();
+        let events_rx = events_tx.subscribe();
+        let hub_status = Arc::clone(&hub);
+        Self {
+            status_provider: Arc::new(move || hub_status.status_json_for(None)),
+            hostname: hub.hostname.clone(),
+            events_tx,
+            recent_events: Mutex::new((events_rx, VecDeque::with_capacity(RECENT_EVENTS_CAP))),
+            reload_wake: None,
+            drops_wake: None,
+            single: None,
+            managed: Some(hub),
         }
     }
 
@@ -264,12 +331,6 @@ impl AppWebBackend {
         self.single.as_ref().ok_or_else(|| {
             WebApiError::Unavailable(format!("{feature} unavailable in multi-account mode"))
         })
-    }
-
-    fn wake_reload(&self) {
-        if let Some(wake) = &self.reload_wake {
-            wake.notify_one();
-        }
     }
 
     fn drain_recent_events(&self) -> Vec<WebEvent> {
@@ -295,7 +356,17 @@ impl AppWebBackend {
 
 impl WebBackend for AppWebBackend {
     fn status_json(&self) -> Value {
+        if let Some(hub) = &self.managed {
+            return hub.status_json_for(None);
+        }
         (self.status_provider)()
+    }
+
+    fn status_json_for(&self, account: Option<&str>) -> Value {
+        if let Some(hub) = &self.managed {
+            return hub.status_json_for(account);
+        }
+        self.status_json()
     }
 
     fn subscribe(&self) -> broadcast::Receiver<WebEvent> {
@@ -303,6 +374,9 @@ impl WebBackend for AppWebBackend {
     }
 
     fn request(&self, action: WebAction) -> Result<(), WebActionError> {
+        if let Some(hub) = &self.managed {
+            return hub.request_for(action, None);
+        }
         match action {
             WebAction::ReloadConfig => match &self.reload_wake {
                 Some(wake) => {
@@ -325,7 +399,17 @@ impl WebBackend for AppWebBackend {
         }
     }
 
+    fn request_for(&self, action: WebAction, account: Option<&str>) -> Result<(), WebActionError> {
+        if let Some(hub) = &self.managed {
+            return hub.request_for(action, account);
+        }
+        self.request(action)
+    }
+
     fn dashboard_json(&self) -> Value {
+        if let Some(hub) = &self.managed {
+            return hub.dashboard_json_for(None, self.drain_recent_events());
+        }
         let status_val = (self.status_provider)();
         let recent_events = self.drain_recent_events();
         let now_unix = unix_now_infallible();
@@ -334,7 +418,15 @@ impl WebBackend for AppWebBackend {
             let host = build_host_meta(&self.hostname, &status_val, now_unix, None);
             return serde_json::to_value(DashboardPayload {
                 status: status_val,
+                mode: "multi",
+                setup_required: false,
                 multi_account: true,
+                selected_account: None,
+                selected_username: None,
+                account_state: None,
+                account_auth_error: None,
+                accounts: Vec::new(),
+                pending_new_auth: None,
                 host,
                 slot_pins: [None, None],
                 watch_slots: Vec::new(),
@@ -374,7 +466,15 @@ impl WebBackend for AppWebBackend {
 
         serde_json::to_value(DashboardPayload {
             status: status_val,
+            mode: "single",
+            setup_required: false,
             multi_account: false,
+            selected_account: Some(single.running_config.username.clone()),
+            selected_username: Some(single.running_config.username.clone()),
+            account_state: Some(String::from("ready")),
+            account_auth_error: None,
+            accounts: Vec::new(),
+            pending_new_auth: None,
             host,
             slot_pins,
             watch_slots: resolved_slots,
@@ -384,69 +484,37 @@ impl WebBackend for AppWebBackend {
         .unwrap_or_else(|_| serde_json::json!({}))
     }
 
+    fn dashboard_json_for(&self, account: Option<&str>) -> Value {
+        if let Some(hub) = &self.managed {
+            return hub.dashboard_json_for(account, self.drain_recent_events());
+        }
+        self.dashboard_json()
+    }
+
     fn earnings_json(&self, range: &str) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.earnings_json_for(range, None);
+        }
         let single = self.require_single("earnings telemetry")?;
         let now_unix = unix_now_infallible();
         single.cached_earnings_series_json(range, now_unix)
     }
 
+    fn earnings_json_for(&self, range: &str, account: Option<&str>) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.earnings_json_for(range, account);
+        }
+        self.earnings_json(range)
+    }
+
     fn set_watch_slots(&self, body: Value) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.set_watch_slots_for(&body, None, self.drain_recent_events());
+        }
         let single = self.require_single("watch slot controls")?;
-        let Some(obj) = body.as_object() else {
-            return Err(WebApiError::BadRequest(String::from(
-                "request body must be a JSON object",
-            )));
-        };
-
-        let snapshot = single
-            .tokio_handle
-            .block_on(single.runtime.web_dashboard_snapshot())
-            .map_err(|err| WebApiError::Internal(err.to_string()))?;
-
-        let pins = if let Some(action) = obj.get("action").and_then(Value::as_str) {
-            match action {
-                "auto" => [None, None],
-                "swap" => {
-                    let status_val = (self.status_provider)();
-                    let current_pins = &snapshot.manual_slot_pins;
-                    let resolved = resolve_watch_slots(&status_val, Some(&snapshot), current_pins);
-                    let cur0 = current_pins[0]
-                        .clone()
-                        .or_else(|| resolved.first().and_then(|s| s.login.clone()));
-                    let cur1 = current_pins[1]
-                        .clone()
-                        .or_else(|| resolved.get(1).and_then(|s| s.login.clone()));
-                    [cur1, cur0]
-                }
-                other => {
-                    return Err(WebApiError::BadRequest(format!(
-                        "unsupported slot action: {other}"
-                    )));
-                }
-            }
-        } else if let Some(slots) = obj.get("slots").and_then(Value::as_array) {
-            if slots.len() != 2 {
-                return Err(WebApiError::BadRequest(String::from(
-                    "slots must be a 2-element array",
-                )));
-            }
-            let disk_cfg = load_disk_or_running_config(single)?;
-            let mut next = [None, None];
-            for (idx, item) in slots.iter().enumerate() {
-                next[idx] = parse_slot_entry(item, &snapshot, &disk_cfg)?;
-            }
-            next
-        } else {
-            return Err(WebApiError::BadRequest(String::from(
-                "expected 'action' or 'slots' in request body",
-            )));
-        };
-
-        let normalized = single
-            .tokio_handle
-            .block_on(single.runtime.set_manual_slot_pins(pins))
-            .map_err(|err| WebApiError::Internal(err.to_string()))?;
-
+        let status_val = (self.status_provider)();
+        let target = single.as_target(self.reload_wake.as_ref());
+        let normalized = set_watch_slots_for_target(&target, &body, &status_val)?;
         Ok(serde_json::json!({
             "ok": true,
             "slot_pins": normalized,
@@ -454,179 +522,458 @@ impl WebBackend for AppWebBackend {
         }))
     }
 
+    fn set_watch_slots_for(
+        &self,
+        body: Value,
+        account: Option<&str>,
+    ) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.set_watch_slots_for(&body, account, self.drain_recent_events());
+        }
+        self.set_watch_slots(body)
+    }
+
     fn get_config_json(&self) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.get_config_json_for(None);
+        }
         let single = self.require_single("config editor")?;
-        let cfg = load_disk_or_running_config(single)?;
-        let view = redacted_config_view(&cfg).map_err(map_config_error)?;
-        serde_json::to_value(view).map_err(|err| WebApiError::Internal(err.to_string()))
+        let target = single.as_target(self.reload_wake.as_ref());
+        get_config_json_for_target(&target)
+    }
+
+    fn get_config_json_for(&self, account: Option<&str>) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.get_config_json_for(account);
+        }
+        self.get_config_json()
     }
 
     fn update_config_json(&self, body: Value) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.update_config_json_for(&body, None);
+        }
         let single = self.require_single("config editor")?;
-        let (config_val, clear_secrets) = parse_config_update_body(body)?;
-        let _guard = lock(&single.config_write_lock);
-        let previous_disk = load_disk_or_running_config(single)?;
-        let outcome = apply_redacted_config_update(
-            &single.config_path,
-            &previous_disk,
-            config_val,
-            &clear_secrets,
-            validate_web_saved_config,
-        )
-        .map_err(map_config_error)?;
-        let restart_keys: Vec<String> = diff_configs(&single.running_config, &outcome.config)
+        let target = single.as_target(self.reload_wake.as_ref());
+        let (val, _) = update_config_json_for_target(&target, &body)?;
+        Ok(val)
+    }
+
+    fn update_config_json_for(
+        &self,
+        body: Value,
+        account: Option<&str>,
+    ) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.update_config_json_for(&body, account);
+        }
+        self.update_config_json(body)
+    }
+
+    fn add_channel(&self, body: Value) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.add_channel_for(&body, None);
+        }
+        let single = self.require_single("channel management")?;
+        let target = single.as_target(self.reload_wake.as_ref());
+        let (val, _) = add_channel_for_target(&target, &body)?;
+        Ok(val)
+    }
+
+    fn add_channel_for(&self, body: Value, account: Option<&str>) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.add_channel_for(&body, account);
+        }
+        self.add_channel(body)
+    }
+
+    fn remove_channel(&self, login: &str) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.remove_channel_for(login, None);
+        }
+        let single = self.require_single("channel management")?;
+        let target = single.as_target(self.reload_wake.as_ref());
+        let (val, _) = remove_channel_for_target(&target, login)?;
+        Ok(val)
+    }
+
+    fn remove_channel_for(&self, login: &str, account: Option<&str>) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.remove_channel_for(login, account);
+        }
+        self.remove_channel(login)
+    }
+
+    fn update_channel_override(&self, login: &str, body: Value) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.update_channel_override_for(login, body, None);
+        }
+        let single = self.require_single("channel overrides")?;
+        let target = single.as_target(self.reload_wake.as_ref());
+        update_channel_override_for_target(&target, login, body)
+    }
+
+    fn update_channel_override_for(
+        &self,
+        login: &str,
+        body: Value,
+        account: Option<&str>,
+    ) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.update_channel_override_for(login, body, account);
+        }
+        self.update_channel_override(login, body)
+    }
+
+    fn list_accounts(&self) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return Ok(hub.list_accounts());
+        }
+        Err(WebApiError::Unavailable(String::from(
+            "account management unavailable",
+        )))
+    }
+
+    fn start_account(&self, account_id: &str) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.tokio_handle.block_on(hub.start_account_arc(account_id));
+        }
+        Err(WebApiError::Unavailable(String::from(
+            "account management unavailable",
+        )))
+    }
+
+    fn stop_account(&self, account_id: &str) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.tokio_handle.block_on(hub.stop_account_arc(account_id));
+        }
+        Err(WebApiError::Unavailable(String::from(
+            "account management unavailable",
+        )))
+    }
+
+    fn remove_account(&self, account_id: &str, delete_data: bool) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub
+                .tokio_handle
+                .block_on(hub.remove_account_arc(account_id, delete_data));
+        }
+        Err(WebApiError::Unavailable(String::from(
+            "account management unavailable",
+        )))
+    }
+
+    fn start_device_auth(&self, body: Value) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.tokio_handle.block_on(hub.start_device_auth(body));
+        }
+        Err(WebApiError::Unavailable(String::from(
+            "device auth unavailable",
+        )))
+    }
+
+    fn device_auth_status(&self, target: Option<&str>) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return Ok(hub.device_auth_status(target));
+        }
+        Err(WebApiError::Unavailable(String::from(
+            "device auth unavailable",
+        )))
+    }
+
+    fn cancel_device_auth(&self, body: Value) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.cancel_device_auth(&body);
+        }
+        Err(WebApiError::Unavailable(String::from(
+            "device auth unavailable",
+        )))
+    }
+
+    fn import_auth_token(&self, body: Value) -> Result<Value, WebApiError> {
+        if let Some(hub) = &self.managed {
+            return hub.tokio_handle.block_on(hub.import_auth_token(body));
+        }
+        Err(WebApiError::Unavailable(String::from(
+            "token import unavailable",
+        )))
+    }
+}
+
+pub(crate) fn set_watch_slots_for_target(
+    target: &AccountWebTarget<'_>,
+    body: &Value,
+    status_val: &Value,
+) -> Result<[Option<String>; 2], WebApiError> {
+    let runtime = target.runtime.ok_or_else(|| {
+        WebApiError::Unavailable(String::from(
+            "watch slot controls unavailable while account is not running",
+        ))
+    })?;
+    let Some(obj) = body.as_object() else {
+        return Err(WebApiError::BadRequest(String::from(
+            "request body must be a JSON object",
+        )));
+    };
+
+    let snapshot = target
+        .tokio_handle
+        .block_on(runtime.web_dashboard_snapshot())
+        .map_err(|err| WebApiError::Internal(err.to_string()))?;
+
+    let pins = if let Some(action) = obj.get("action").and_then(Value::as_str) {
+        match action {
+            "auto" => [None, None],
+            "swap" => {
+                let current_pins = &snapshot.manual_slot_pins;
+                let resolved = resolve_watch_slots(status_val, Some(&snapshot), current_pins);
+                let cur0 = current_pins[0]
+                    .clone()
+                    .or_else(|| resolved.first().and_then(|s| s.login.clone()));
+                let cur1 = current_pins[1]
+                    .clone()
+                    .or_else(|| resolved.get(1).and_then(|s| s.login.clone()));
+                [cur1, cur0]
+            }
+            other => {
+                return Err(WebApiError::BadRequest(format!(
+                    "unsupported slot action: {other}"
+                )));
+            }
+        }
+    } else if let Some(slots) = obj.get("slots").and_then(Value::as_array) {
+        if slots.len() != 2 {
+            return Err(WebApiError::BadRequest(String::from(
+                "slots must be a 2-element array",
+            )));
+        }
+        let disk_cfg = load_disk_or_running_config(target)?;
+        let mut next = [None, None];
+        for (idx, item) in slots.iter().enumerate() {
+            next[idx] = parse_slot_entry(item, &snapshot, &disk_cfg)?;
+        }
+        next
+    } else {
+        return Err(WebApiError::BadRequest(String::from(
+            "expected 'action' or 'slots' in request body",
+        )));
+    };
+
+    target
+        .tokio_handle
+        .block_on(runtime.set_manual_slot_pins(pins))
+        .map_err(|err| WebApiError::Internal(err.to_string()))
+}
+
+pub(crate) fn get_config_json_for_target(
+    target: &AccountWebTarget<'_>,
+) -> Result<Value, WebApiError> {
+    let cfg = load_disk_or_running_config(target)?;
+    let view = redacted_config_view(&cfg).map_err(map_config_error)?;
+    serde_json::to_value(view).map_err(|err| WebApiError::Internal(err.to_string()))
+}
+
+pub(crate) fn update_config_json_for_target(
+    target: &AccountWebTarget<'_>,
+    body: &Value,
+) -> Result<(Value, ConfigFile), WebApiError> {
+    let (config_val, clear_secrets) = parse_config_update_body(body.clone())?;
+    let _guard = lock(target.config_write_lock);
+    let previous_disk = load_disk_or_running_config(target)?;
+    let outcome = apply_redacted_config_update(
+        target.config_path,
+        &previous_disk,
+        config_val,
+        &clear_secrets,
+        target.validate_config_fn,
+    )
+    .map_err(map_config_error)?;
+    let restart_keys: Vec<String> = match target.running_config {
+        Some(running) => diff_configs(running, &outcome.config)
             .map_err(map_config_error)?
             .into_iter()
             .filter(|change| matches!(change.class, ReloadClass::NeedsRestart))
             .map(|change| change.name)
-            .collect();
-        self.wake_reload();
-        Ok(serde_json::json!({
-            "ok": true,
-            "config": outcome.redacted.config,
-            "secrets_set": outcome.redacted.secrets_set,
-            "live_keys": outcome.live_keys,
-            "restart_keys": restart_keys,
-        }))
+            .collect(),
+        None => Vec::new(),
+    };
+    if let Some(wake) = target.reload_wake {
+        wake.notify_one();
     }
+    let response = serde_json::json!({
+        "ok": true,
+        "config": outcome.redacted.config,
+        "secrets_set": outcome.redacted.secrets_set,
+        "live_keys": outcome.live_keys,
+        "restart_keys": restart_keys,
+    });
+    Ok((response, outcome.config))
+}
 
-    fn add_channel(&self, body: Value) -> Result<Value, WebApiError> {
-        let single = self.require_single("channel management")?;
-        let raw = body
-            .get("input")
-            .or_else(|| body.get("login"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| WebApiError::BadRequest(String::from("missing 'input' or 'login'")))?;
-        let login =
-            parse_twitch_login(raw).map_err(|err| WebApiError::BadRequest(err.to_string()))?;
+pub(crate) fn add_channel_for_target(
+    target: &AccountWebTarget<'_>,
+    body: &Value,
+) -> Result<(Value, usize), WebApiError> {
+    let raw = body
+        .get("input")
+        .or_else(|| body.get("login"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| WebApiError::BadRequest(String::from("missing 'input' or 'login'")))?;
+    let login = parse_twitch_login(raw).map_err(|err| WebApiError::BadRequest(err.to_string()))?;
 
-        let _guard = lock(&single.config_write_lock);
-        let mut cfg = load_disk_or_running_config(single)?;
-        if cfg
-            .streamers
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&login))
-        {
-            return Err(WebApiError::Conflict(format!(
-                "channel {login} is already monitored"
-            )));
-        }
-        cfg.streamers.push(login.clone());
-        save_config_file(&single.config_path, &cfg, validate_web_saved_config)
-            .map_err(map_config_error)?;
-        self.wake_reload();
-        Ok(serde_json::json!({
+    let _guard = lock(target.config_write_lock);
+    let mut cfg = load_disk_or_running_config(target)?;
+    if cfg
+        .streamers
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&login))
+    {
+        return Err(WebApiError::Conflict(format!(
+            "channel {login} is already monitored"
+        )));
+    }
+    cfg.streamers.push(login.clone());
+    let count = cfg.streamers.len();
+    save_config_file(target.config_path, &cfg, target.validate_config_fn)
+        .map_err(map_config_error)?;
+    if let Some(wake) = target.reload_wake {
+        wake.notify_one();
+    }
+    Ok((
+        serde_json::json!({
             "ok": true,
             "login": login,
-        }))
+        }),
+        count,
+    ))
+}
+
+pub(crate) fn remove_channel_for_target(
+    target: &AccountWebTarget<'_>,
+    login: &str,
+) -> Result<(Value, usize), WebApiError> {
+    let login =
+        parse_twitch_login(login).map_err(|err| WebApiError::BadRequest(err.to_string()))?;
+
+    let _guard = lock(target.config_write_lock);
+    let mut cfg = load_disk_or_running_config(target)?;
+    let before = cfg.streamers.len();
+    cfg.streamers
+        .retain(|existing| !existing.eq_ignore_ascii_case(&login));
+    if cfg.streamers.len() == before {
+        return Err(WebApiError::NotFound(format!(
+            "channel {login} is not in configuration"
+        )));
     }
+    cfg.streamer_overrides
+        .retain(|key, _| !key.eq_ignore_ascii_case(&login));
+    let count = cfg.streamers.len();
+    save_config_file(target.config_path, &cfg, target.validate_config_fn)
+        .map_err(map_config_error)?;
 
-    fn remove_channel(&self, login: &str) -> Result<Value, WebApiError> {
-        let single = self.require_single("channel management")?;
-        let login =
-            parse_twitch_login(login).map_err(|err| WebApiError::BadRequest(err.to_string()))?;
-
-        let _guard = lock(&single.config_write_lock);
-        let mut cfg = load_disk_or_running_config(single)?;
-        let before = cfg.streamers.len();
-        cfg.streamers
-            .retain(|existing| !existing.eq_ignore_ascii_case(&login));
-        if cfg.streamers.len() == before {
-            return Err(WebApiError::NotFound(format!(
-                "channel {login} is not in configuration"
-            )));
-        }
-        cfg.streamer_overrides
-            .retain(|key, _| !key.eq_ignore_ascii_case(&login));
-        save_config_file(&single.config_path, &cfg, validate_web_saved_config)
-            .map_err(map_config_error)?;
-
-        let pins = single
+    if let Some(runtime) = target.runtime {
+        let pins = target
             .tokio_handle
-            .block_on(single.runtime.manual_slot_pins())
+            .block_on(runtime.manual_slot_pins())
             .map_err(|err| WebApiError::Internal(err.to_string()))?;
         if pins.iter().any(|pin| {
             pin.as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(&login))
         }) {
             let cleared = pins.map(|pin| pin.filter(|p| !p.eq_ignore_ascii_case(&login)));
-            single
+            target
                 .tokio_handle
-                .block_on(single.runtime.set_manual_slot_pins(cleared))
+                .block_on(runtime.set_manual_slot_pins(cleared))
                 .map_err(|err| WebApiError::Internal(err.to_string()))?;
         }
+    }
 
-        self.wake_reload();
-        Ok(serde_json::json!({
+    if let Some(wake) = target.reload_wake {
+        wake.notify_one();
+    }
+    Ok((
+        serde_json::json!({
             "ok": true,
             "removed": login,
-        }))
-    }
-
-    fn update_channel_override(&self, login: &str, body: Value) -> Result<Value, WebApiError> {
-        let single = self.require_single("channel overrides")?;
-        let login =
-            parse_twitch_login(login).map_err(|err| WebApiError::BadRequest(err.to_string()))?;
-        let override_cfg = parse_streamer_override(body)?;
-
-        let _guard = lock(&single.config_write_lock);
-        let mut cfg = load_disk_or_running_config(single)?;
-        let in_config = cfg
-            .streamers
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&login));
-        let in_runtime = if in_config {
-            true
-        } else {
-            single
-                .tokio_handle
-                .block_on(single.runtime.web_dashboard_snapshot())
-                .ok()
-                .is_some_and(|snap| {
-                    snap.streamers
-                        .iter()
-                        .any(|s| s.username.eq_ignore_ascii_case(&login))
-                })
-        };
-        if !in_runtime {
-            return Err(WebApiError::NotFound(format!(
-                "channel {login} is not monitored"
-            )));
-        }
-
-        cfg.streamer_overrides
-            .retain(|key, _| !key.eq_ignore_ascii_case(&login));
-        let stored = if override_cfg == StreamerSettingsOverride::default() {
-            Value::Null
-        } else {
-            let value = serde_json::to_value(&override_cfg)
-                .map_err(|err| WebApiError::Internal(err.to_string()))?;
-            cfg.streamer_overrides.insert(login.clone(), override_cfg);
-            value
-        };
-
-        save_config_file(&single.config_path, &cfg, validate_web_saved_config)
-            .map_err(map_config_error)?;
-        self.wake_reload();
-        Ok(serde_json::json!({
-            "ok": true,
-            "login": login,
-            "override": stored,
-        }))
-    }
+        }),
+        count,
+    ))
 }
 
-fn load_disk_or_running_config(single: &SingleAccountContext) -> Result<ConfigFile, WebApiError> {
-    match preview_config(&single.config_path) {
+pub(crate) fn update_channel_override_for_target(
+    target: &AccountWebTarget<'_>,
+    login: &str,
+    body: Value,
+) -> Result<Value, WebApiError> {
+    let login =
+        parse_twitch_login(login).map_err(|err| WebApiError::BadRequest(err.to_string()))?;
+    let override_cfg = parse_streamer_override(body)?;
+
+    let _guard = lock(target.config_write_lock);
+    let mut cfg = load_disk_or_running_config(target)?;
+    let in_config = cfg
+        .streamers
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&login));
+    let in_runtime = if in_config {
+        true
+    } else if let Some(runtime) = target.runtime {
+        target
+            .tokio_handle
+            .block_on(runtime.web_dashboard_snapshot())
+            .ok()
+            .is_some_and(|snap| {
+                snap.streamers
+                    .iter()
+                    .any(|s| s.username.eq_ignore_ascii_case(&login))
+            })
+    } else {
+        false
+    };
+    if !in_runtime {
+        return Err(WebApiError::NotFound(format!(
+            "channel {login} is not monitored"
+        )));
+    }
+
+    cfg.streamer_overrides
+        .retain(|key, _| !key.eq_ignore_ascii_case(&login));
+    let stored = if override_cfg == StreamerSettingsOverride::default() {
+        Value::Null
+    } else {
+        let value = serde_json::to_value(&override_cfg)
+            .map_err(|err| WebApiError::Internal(err.to_string()))?;
+        cfg.streamer_overrides.insert(login.clone(), override_cfg);
+        value
+    };
+
+    save_config_file(target.config_path, &cfg, target.validate_config_fn)
+        .map_err(map_config_error)?;
+    if let Some(wake) = target.reload_wake {
+        wake.notify_one();
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "login": login,
+        "override": stored,
+    }))
+}
+
+fn load_disk_or_running_config(target: &AccountWebTarget<'_>) -> Result<ConfigFile, WebApiError> {
+    match preview_config(target.config_path) {
         Ok(preview) => Ok(preview.config),
         Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-            Ok((*single.running_config).clone())
+            if let Some(running) = target.running_config {
+                Ok(running.clone())
+            } else {
+                Err(map_config_error(ConfigError::Io(err)))
+            }
         }
         Err(err) => Err(map_config_error(err)),
     }
 }
 
-fn validate_web_saved_config(cfg: &ConfigFile) -> Result<(), ConfigError> {
+pub(crate) fn validate_web_saved_config(cfg: &ConfigFile) -> Result<(), ConfigError> {
     validate_app_config(cfg)?;
     if let Some(TimezoneValidation::Invalid(zone)) =
         validate_timezone_override(cfg.timezone.as_deref())
@@ -638,7 +985,19 @@ fn validate_web_saved_config(cfg: &ConfigFile) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn map_config_error(error: ConfigError) -> WebApiError {
+pub(crate) fn validate_web_saved_account_config(cfg: &ConfigFile) -> Result<(), ConfigError> {
+    validate_account_config(cfg)?;
+    if let Some(TimezoneValidation::Invalid(zone)) =
+        validate_timezone_override(cfg.timezone.as_deref())
+    {
+        return Err(ConfigError::Validation(format!(
+            "config.timezone ({zone:?}) is not a valid IANA timezone"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn map_config_error(error: ConfigError) -> WebApiError {
     match error {
         ConfigError::InvalidConfig(err) => WebApiError::BadRequest(err.to_string()),
         ConfigError::Validation(msg) => WebApiError::BadRequest(msg),
@@ -778,7 +1137,7 @@ fn validate_override_keys(obj: &Map<String, Value>) -> Result<(), WebApiError> {
 }
 
 #[derive(Serialize)]
-struct HostMeta<'a> {
+pub(crate) struct HostMeta<'a> {
     hostname: &'a str,
     memory_rss_bytes: Option<u64>,
     uptime_seconds: Option<u64>,
@@ -788,7 +1147,7 @@ struct HostMeta<'a> {
     session_store: Option<&'static str>,
 }
 
-fn build_host_meta<'a>(
+pub(crate) fn build_host_meta<'a>(
     hostname: &'a str,
     status_val: &Value,
     now_unix: u64,
@@ -815,7 +1174,7 @@ fn build_host_meta<'a>(
     }
 }
 
-fn resolve_hostname() -> String {
+pub(crate) fn resolve_hostname() -> String {
     for key in ["COMPUTERNAME", "HOSTNAME"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
@@ -853,7 +1212,7 @@ fn read_memory_rss_bytes() -> Option<u64> {
 }
 
 #[derive(Serialize)]
-struct ResolvedSlot {
+pub(crate) struct ResolvedSlot {
     slot: usize,
     selected: bool,
     login: Option<String>,
@@ -870,7 +1229,7 @@ struct ResolvedSlot {
 }
 
 #[derive(Serialize)]
-struct ChannelView<'a> {
+pub(crate) struct ChannelView<'a> {
     login: &'a str,
     live: bool,
     game: &'a str,
@@ -887,14 +1246,22 @@ struct ChannelView<'a> {
 }
 
 #[derive(Serialize)]
-struct DashboardPayload<'a> {
-    status: Value,
-    multi_account: bool,
-    host: HostMeta<'a>,
-    slot_pins: [Option<String>; 2],
-    watch_slots: Vec<ResolvedSlot>,
-    channels: Vec<ChannelView<'a>>,
-    recent_events: Vec<WebEvent>,
+pub(crate) struct DashboardPayload<'a> {
+    pub(crate) status: Value,
+    pub(crate) mode: &'static str,
+    pub(crate) setup_required: bool,
+    pub(crate) multi_account: bool,
+    pub(crate) selected_account: Option<String>,
+    pub(crate) selected_username: Option<String>,
+    pub(crate) account_state: Option<String>,
+    pub(crate) account_auth_error: Option<String>,
+    pub(crate) accounts: Vec<AccountCardInfo>,
+    pub(crate) pending_new_auth: Option<PublicAuthFlow>,
+    pub(crate) host: HostMeta<'a>,
+    pub(crate) slot_pins: [Option<String>; 2],
+    pub(crate) watch_slots: Vec<ResolvedSlot>,
+    pub(crate) channels: Vec<ChannelView<'a>>,
+    pub(crate) recent_events: Vec<WebEvent>,
 }
 
 fn resolve_slot_streamer<'a>(
@@ -920,7 +1287,7 @@ fn resolve_slot_streamer<'a>(
     })
 }
 
-fn resolve_watch_slots(
+pub(crate) fn resolve_watch_slots(
     status_val: &Value,
     snapshot: Option<&WebDashboardSnapshot>,
     slot_pins: &[Option<String>; 2],
@@ -999,14 +1366,14 @@ fn resolve_watch_slots(
 }
 
 #[derive(Clone, Copy)]
-struct DropProgressEntry<'a> {
+pub(crate) struct DropProgressEntry<'a> {
     campaign_name: &'a str,
     current_minutes: i64,
     required_minutes: i64,
     is_claimed: bool,
 }
 
-fn extract_drop_progress(status_val: &Value) -> Vec<DropProgressEntry<'_>> {
+pub(crate) fn extract_drop_progress(status_val: &Value) -> Vec<DropProgressEntry<'_>> {
     let Some(items) = status_val
         .get("counters")
         .and_then(|c| c.get("drop_progress"))
@@ -1087,7 +1454,7 @@ fn compute_drop_pct(
     None
 }
 
-fn build_channels<'a>(
+pub(crate) fn build_channels<'a>(
     streamers: &'a [WebStreamerView],
     resolved_slots: &[ResolvedSlot],
     points_24h: &BTreeMap<String, i64>,

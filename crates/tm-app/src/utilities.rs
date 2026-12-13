@@ -9,6 +9,18 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Acquires `lock` for reading, recovering the inner value if a previous writer panicked.
+pub(crate) fn read_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Acquires `lock` for writing, recovering the inner value if a previous writer panicked.
+pub(crate) fn write_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Resolves once `stop` becomes `true` or its sender is dropped.
 pub(crate) async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
     loop {

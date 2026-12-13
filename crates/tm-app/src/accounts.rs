@@ -31,9 +31,9 @@ use crate::{build_info, prepare_miner_for_account, run_prepared_miner_with_shutd
 
 const RESTART_BACKOFF_BASE_SECONDS: u64 = 30;
 const RESTART_BACKOFF_MAX_SECONDS: u64 = 30 * 60;
-const HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60 * 60);
-const AGGREGATE_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
-const AGGREGATE_CACHE_TTL: Duration = Duration::from_secs(2);
+pub(crate) const HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60 * 60);
+pub(crate) const AGGREGATE_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const AGGREGATE_CACHE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AccountSupervisorSnapshot {
@@ -592,7 +592,7 @@ fn update_snapshot(
     }
 }
 
-fn classify_exit_error(error: &anyhow::Error) -> String {
+pub(crate) fn classify_exit_error(error: &anyhow::Error) -> String {
     let text = format!("{error:#}").to_ascii_lowercase();
     if text.contains("session") || text.contains("auth") || text.contains("login") {
         String::from("auth")

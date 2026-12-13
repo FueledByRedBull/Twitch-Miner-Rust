@@ -5120,4 +5120,189 @@ mod tests {
         assert!(output.is_none());
         assert!(!started.load(Ordering::SeqCst));
     }
+
+    #[test]
+    fn placeholder_username_validates_only_when_web_ui_is_enabled() {
+        let pw_hash = tm_auth::hash_password_with_iterations(
+            b"web-test-secret",
+            tm_auth::WEB_PBKDF2_MIN_ITERATIONS,
+        )
+        .unwrap();
+        for username in ["", "your-twitch-username"] {
+            let mut disabled = ConfigFile {
+                username: username.to_string(),
+                ..ConfigFile::default()
+            };
+            disabled.web_ui.enabled = false;
+            assert!(
+                validate_app_config(&disabled).is_err(),
+                "placeholder {username:?} must fail when web_ui.enabled = false"
+            );
+
+            let mut enabled = ConfigFile {
+                username: username.to_string(),
+                ..ConfigFile::default()
+            };
+            enabled.web_ui.enabled = true;
+            enabled.web_ui.password_hash.clone_from(&pw_hash);
+            assert!(
+                validate_app_config(&enabled).is_ok(),
+                "placeholder {username:?} should pass when web_ui.enabled = true"
+            );
+        }
+
+        let mut invalid_enabled = ConfigFile {
+            username: String::from("bad-user!"),
+            ..ConfigFile::default()
+        };
+        invalid_enabled.web_ui.enabled = true;
+        invalid_enabled.web_ui.password_hash = pw_hash;
+        assert!(validate_app_config(&invalid_enabled).is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn try_load_valid_or_refreshed_session_handles_missing_invalid_refreshed_and_encrypted() {
+        use crate::bootstrap::try_load_valid_or_refreshed_session_with_retry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigFile {
+            username: String::from("tester"),
+            ..ConfigFile::default()
+        };
+
+        // 1. Missing session -> Ok(None)
+        let (endpoints, _req, server) = spawn_auth_validation_server(vec![]);
+        let client = TwitchAuthClient::with_client_and_endpoints(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            endpoints,
+        );
+        assert!(try_load_valid_or_refreshed_session_with_retry(
+            &config,
+            dir.path(),
+            &client,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        server.join().unwrap();
+
+        // 2. Corrupted cookie store -> Ok(None)
+        let cookies_dir = dir.path().join("cookies");
+        fs::create_dir_all(&cookies_dir).unwrap();
+        fs::write(cookies_dir.join("tester.json"), b"{bad-json").unwrap();
+        let (endpoints, _req, server) = spawn_auth_validation_server(vec![]);
+        let client = TwitchAuthClient::with_client_and_endpoints(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            endpoints,
+        );
+        assert!(try_load_valid_or_refreshed_session_with_retry(
+            &config,
+            dir.path(),
+            &client,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        server.join().unwrap();
+
+        // 3. Definitively rejected without refresh -> Ok(None)
+        let mut session = AuthSession::new("tester", CookieStore::new());
+        session.set_auth_token("stale-token");
+        session.save_to_dir(dir.path(), None).unwrap();
+        let (endpoints, _req, server) =
+            spawn_auth_validation_server(vec![empty_http_response("401 Unauthorized")]);
+        let client = TwitchAuthClient::with_client_and_endpoints(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            endpoints,
+        );
+        assert!(try_load_valid_or_refreshed_session_with_retry(
+            &config,
+            dir.path(),
+            &client,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        server.join().unwrap();
+
+        // 4. Rejected token with refresh_token -> refreshes cleanly and returns Ok(Some)
+        session.set_refresh_token("refresh-1");
+        session.save_to_dir(dir.path(), None).unwrap();
+        let (endpoints, _req, server) = spawn_auth_validation_server(vec![
+            empty_http_response("401 Unauthorized"),
+            http_response(
+                "200 OK",
+                r#"{"access_token":"new-tok","refresh_token":"refresh-2"}"#,
+            ),
+            http_response(
+                "200 OK",
+                r#"{"login":"tester","user_id":"user-99","scopes":[]}"#,
+            ),
+        ]);
+        let client = TwitchAuthClient::with_client_and_endpoints(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            endpoints,
+        );
+        let refreshed = try_load_valid_or_refreshed_session_with_retry(
+            &config,
+            dir.path(),
+            &client,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(refreshed.auth_token(), Some("new-tok"));
+        assert_eq!(refreshed.refresh_token(), Some("refresh-2"));
+        server.join().unwrap();
+
+        // 5. Encrypted session without key -> Err
+        let key_path = dir.path().join("tmp.key");
+        fs::write(&key_path, SESSION_KEY_HEX).unwrap();
+        let key = tm_auth::SessionKey::from_file(&key_path).unwrap();
+        refreshed.save_to_dir(dir.path(), Some(&key)).unwrap();
+        let (endpoints, _req, server) = spawn_auth_validation_server(vec![]);
+        let client = TwitchAuthClient::with_client_and_endpoints(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            endpoints,
+        );
+        assert!(try_load_valid_or_refreshed_session_with_retry(
+            &config,
+            dir.path(),
+            &client,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await
+        .is_err());
+        server.join().unwrap();
+    }
 }

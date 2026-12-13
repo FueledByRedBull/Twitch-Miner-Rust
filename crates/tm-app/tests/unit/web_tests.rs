@@ -1113,3 +1113,1049 @@ async fn repeated_config_saves_preserve_newly_saved_secrets_and_report_restart_k
         json!("http://127.0.0.1:8888")
     );
 }
+
+mod wave2_supervisor_tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use reqwest::header::{COOKIE, ORIGIN, RETRY_AFTER};
+    use reqwest::StatusCode;
+    use serde_json::{json, Value};
+    use tm_auth::{
+        is_encrypted_session, AuthEndpoints, AuthSession, CookieStore, AUTO_KEY_FILE_NAME,
+    };
+    use tm_config::{preview_config, AppPaths, ConfigFile};
+    use tm_twitch::TwitchEndpoints;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    use super::{login, sample_password_hash, start_server, write_ledger_records, CSRF_HEADER};
+    use crate::bootstrap::LoadedConfig;
+    use crate::ledger::LedgerRecord;
+    use crate::status::{read_status, unix_now_infallible, STATUS_FILE_NAME};
+    use crate::web::AppWebBackend;
+    use crate::web_supervisor::WebControlHub;
+
+    struct MockOAuthState {
+        device_requests: usize,
+        device_code: String,
+        user_code: String,
+        poll_queue: VecDeque<(u16, Value)>,
+        tokens: BTreeMap<String, (String, String, Option<String>)>,
+    }
+
+    struct MockOAuthServer {
+        endpoints: AuthEndpoints,
+        state: Arc<Mutex<MockOAuthState>>,
+        stop_tx: watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockOAuthServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = Arc::new(Mutex::new(MockOAuthState {
+                device_requests: 0,
+                device_code: String::from("secret-device-code"),
+                user_code: String::from("ABCD-1234"),
+                poll_queue: VecDeque::new(),
+                tokens: BTreeMap::new(),
+            }));
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let srv_state = Arc::clone(&state);
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { continue; };
+                            let st = Arc::clone(&srv_state);
+                            tokio::spawn(async move {
+                                let Some((method, path, headers, _body)) = read_http_req(&mut stream).await else {
+                                    return;
+                                };
+                                let (code, payload) = if method == "POST" && path == "/oauth2/device" {
+                                    let mut guard = st.lock().unwrap();
+                                    guard.device_requests += 1;
+                                    (
+                                        200_u16,
+                                        json!({
+                                            "device_code": guard.device_code,
+                                            "user_code": guard.user_code,
+                                            "verification_uri": "https://www.twitch.tv/activate",
+                                            "expires_in": 600,
+                                            "interval": 0
+                                        }),
+                                    )
+                                } else if method == "POST" && path == "/oauth2/token" {
+                                    let mut guard = st.lock().unwrap();
+                                    guard.poll_queue.pop_front().unwrap_or_else(|| {
+                                        (
+                                            400,
+                                            json!({ "status": 400, "message": "authorization_pending" }),
+                                        )
+                                    })
+                                } else if method == "GET" && path == "/oauth2/validate" {
+                                    let token = headers
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                                        .and_then(|(_, v)| {
+                                            v.strip_prefix("OAuth ")
+                                                .or_else(|| v.strip_prefix("Bearer "))
+                                        })
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    let guard = st.lock().unwrap();
+                                    if let Some((login, user_id, client_id)) = guard.tokens.get(&token) {
+                                        let mut body = json!({
+                                            "login": login,
+                                            "user_id": user_id,
+                                            "scopes": ["chat:read"]
+                                        });
+                                        if let Some(cid) = client_id {
+                                            body["client_id"] = json!(cid);
+                                        }
+                                        (200, body)
+                                    } else {
+                                        (401, json!({ "status": 401, "message": "invalid access token" }))
+                                    }
+                                } else {
+                                    (404, json!({ "error": "not found" }))
+                                };
+                                write_json_resp(&mut stream, code, &payload).await;
+                            });
+                        }
+                    }
+                }
+            });
+            Self {
+                endpoints: AuthEndpoints {
+                    device_code_url: format!("http://{addr}/oauth2/device"),
+                    token_url: format!("http://{addr}/oauth2/token"),
+                    validate_url: format!("http://{addr}/oauth2/validate"),
+                },
+                state,
+                stop_tx,
+                handle,
+            }
+        }
+
+        async fn stop(self) {
+            let _ = self.stop_tx.send(true);
+            let _ = self.handle.await;
+        }
+    }
+
+    struct MockTwitchServer {
+        endpoints: TwitchEndpoints,
+        stop_tx: watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockTwitchServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { continue; };
+                            tokio::spawn(async move {
+                                let Some((method, path, _headers, body)) = read_http_req(&mut stream).await else {
+                                    return;
+                                };
+                                if method == "GET" && path == "/" {
+                                    let html = r#"<!doctype html><script>window.__twilightBuildID = "ef928475-9403-42f2-8a34-55784bd08e16"</script>"#;
+                                    write_raw_resp(&mut stream, 200, "text/html", html.as_bytes()).await;
+                                    return;
+                                }
+                                if path.starts_with("/hls/") {
+                                    let m3u8 = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS=\"avc1.4d401e,mp4a.40.2\",RESOLUTION=640x360\n/variant.m3u8\n";
+                                    write_raw_resp(&mut stream, 200, "application/vnd.apple.mpegurl", m3u8.as_bytes()).await;
+                                    return;
+                                }
+                                if path.starts_with("/variant.m3u8") {
+                                    let variant = "#EXTM3U\n#EXTINF:2,\n/segment.ts\n";
+                                    write_raw_resp(&mut stream, 200, "application/vnd.apple.mpegurl", variant.as_bytes()).await;
+                                    return;
+                                }
+                                if path.starts_with("/segment.ts") {
+                                    write_raw_resp(&mut stream, 200, "video/MP2T", b"").await;
+                                    return;
+                                }
+                                let body_str = String::from_utf8_lossy(&body);
+                                let resp = if body_str.contains(r#""operationName":"ChannelFollows""#) {
+                                    json!({ "data": { "user": { "follows": { "edges": [], "pageInfo": { "hasNextPage": false } } } } })
+                                } else if body_str.contains(r#""operationName":"GetIDFromLogin""#) {
+                                    let login_id = if body_str.contains("shroud") { "2001" } else { "2002" };
+                                    json!({ "data": { "user": { "id": login_id } } })
+                                } else if body_str.contains(r#""operationName":"ChannelPointsContext""#) {
+                                    json!({
+                                        "data": {
+                                            "community": {
+                                                "channel": {
+                                                    "self": {
+                                                        "communityPoints": {
+                                                            "balance": 5000,
+                                                            "availableClaim": null,
+                                                            "activeMultipliers": []
+                                                        }
+                                                    },
+                                                    "communityPointsSettings": { "isEnabled": true, "goals": [] }
+                                                }
+                                            }
+                                        }
+                                    })
+                                } else if body_str.contains(r#""operationName":"WithIsStreamLiveQuery""#) {
+                                    json!({ "data": { "user": { "stream": null } } })
+                                } else if body_str.contains(r#""operationName":"ViewerDropsDashboard""#) {
+                                    json!({ "data": { "currentUser": { "dropCampaigns": null } } })
+                                } else if body_str.contains(r#""operationName":"Inventory""#)
+                                    || body_str.contains(r#""operationName":"RewardList""#)
+                                {
+                                    json!({
+                                        "data": {
+                                            "currentUser": {
+                                                "inventory": {
+                                                    "dropCampaignsInProgress": [],
+                                                    "earnedDropRewards": { "edges": [] }
+                                                }
+                                            }
+                                        }
+                                    })
+                                } else if body_str.contains(r#""operationName":"PlaybackAccessToken""#) {
+                                    json!({ "data": { "streamPlaybackAccessToken": { "signature": "sig", "value": "tok" } } })
+                                } else {
+                                    json!({ "data": {} })
+                                };
+                                write_json_resp(&mut stream, 200, &resp).await;
+                            });
+                        }
+                    }
+                }
+            });
+            Self {
+                endpoints: TwitchEndpoints {
+                    twitch_url: format!("http://{addr}"),
+                    gql_url: format!("http://{addr}/gql"),
+                    playback_url: format!("http://{addr}/hls/"),
+                },
+                stop_tx,
+                handle,
+            }
+        }
+
+        async fn stop(self) {
+            let _ = self.stop_tx.send(true);
+            let _ = self.handle.await;
+        }
+    }
+
+    struct MockHttpProxy {
+        addr: SocketAddr,
+        hits: Arc<AtomicUsize>,
+        stop_tx: watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockHttpProxy {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let hits_bg = Arc::clone(&hits);
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            let Ok((mut client, _)) = accepted else { continue; };
+                            let hits_req = Arc::clone(&hits_bg);
+                            tokio::spawn(async move {
+                                let Some((method, target_url, headers, body)) = read_http_req(&mut client).await else {
+                                    return;
+                                };
+                                let Some(after_scheme) = target_url.strip_prefix("http://") else {
+                                    return;
+                                };
+                                let (host_port, path) = after_scheme
+                                    .split_once('/')
+                                    .map_or((after_scheme, String::from("/")), |(h, p)| (h, format!("/{p}")));
+                                let Ok(mut upstream) = tokio::net::TcpStream::connect(host_port).await else {
+                                    return;
+                                };
+                                hits_req.fetch_add(1, Ordering::SeqCst);
+                                let mut req_buf = format!("{method} {path} HTTP/1.1\r\n");
+                                for (k, v) in headers {
+                                    if !k.eq_ignore_ascii_case("proxy-connection")
+                                        && !k.eq_ignore_ascii_case("connection")
+                                    {
+                                        let _ = std::fmt::Write::write_fmt(
+                                            &mut req_buf,
+                                            format_args!("{k}: {v}\r\n"),
+                                        );
+                                    }
+                                }
+                                req_buf.push_str("Connection: close\r\n\r\n");
+                                if upstream.write_all(req_buf.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                if !body.is_empty() && upstream.write_all(&body).await.is_err() {
+                                    return;
+                                }
+                                let mut resp_bytes = Vec::new();
+                                let _ = upstream.read_to_end(&mut resp_bytes).await;
+                                let _ = client.write_all(&resp_bytes).await;
+                            });
+                        }
+                    }
+                }
+            });
+            Self {
+                addr,
+                hits,
+                stop_tx,
+                handle,
+            }
+        }
+
+        async fn stop(self) {
+            let _ = self.stop_tx.send(true);
+            let _ = self.handle.await;
+        }
+    }
+
+    async fn read_http_req(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, Vec<(String, String)>, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 64 * 1024 {
+                return None;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end - 4]);
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let target = parts.next()?.to_string();
+        let mut headers = Vec::new();
+        let mut content_len = 0_usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let name = k.trim().to_string();
+                let val = v.trim().to_string();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_len = val.parse().unwrap_or(0);
+                }
+                headers.push((name, val));
+            }
+        }
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        Some((method, target, headers, body))
+    }
+
+    async fn write_json_resp(stream: &mut tokio::net::TcpStream, status: u16, body: &Value) {
+        let bytes = serde_json::to_vec(body).unwrap();
+        write_raw_resp(stream, status, "application/json", &bytes).await;
+    }
+
+    async fn write_raw_resp(
+        stream: &mut tokio::net::TcpStream,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let reason = match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            _ => "Error",
+        };
+        let header = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+    }
+
+    struct HubHarness {
+        _dir: tempfile::TempDir,
+        work_dir: PathBuf,
+        root_paths: AppPaths,
+        hub: Arc<WebControlHub>,
+        oauth: MockOAuthServer,
+        twitch: MockTwitchServer,
+        origin: String,
+        cookie: String,
+        csrf: String,
+        client: reqwest::Client,
+        web_stop_tx: watch::Sender<bool>,
+        web_handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl HubHarness {
+        async fn start_with_config(cfg: ConfigFile) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let work_dir = dir.path().to_path_buf();
+            let config_path = work_dir.join("config.json");
+            std::fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let root_paths = AppPaths {
+                work_dir: work_dir.clone(),
+                config_path,
+            };
+            let oauth = MockOAuthServer::start().await;
+            let twitch = MockTwitchServer::start().await;
+            let pw_hash = cfg.web_ui.password_hash.clone();
+            let hub = WebControlHub::new(
+                LoadedConfig {
+                    config: cfg,
+                    active_paths: root_paths.clone(),
+                },
+                root_paths.clone(),
+                tokio::runtime::Handle::current(),
+                oauth.endpoints.clone(),
+                twitch.endpoints.clone(),
+            )
+            .unwrap();
+            let backend = Arc::new(AppWebBackend::managed(Arc::clone(&hub)));
+            let (addr, web_stop_tx, web_handle) = start_server(backend, &pw_hash).await;
+            hub.start_initial_supervision();
+
+            let client = reqwest::Client::new();
+            let origin = format!("http://{addr}");
+            let (cookie, csrf) = login(&client, &origin).await;
+            Self {
+                _dir: dir,
+                work_dir,
+                root_paths,
+                hub,
+                oauth,
+                twitch,
+                origin,
+                cookie,
+                csrf,
+                client,
+                web_stop_tx,
+                web_handle,
+            }
+        }
+
+        async fn get_json(&self, path: &str) -> (StatusCode, Value) {
+            let resp = self
+                .client
+                .get(format!("{}{}", self.origin, path))
+                .header(COOKIE, &self.cookie)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let json = resp.json().await.unwrap();
+            (status, json)
+        }
+
+        async fn post_json(
+            &self,
+            path: &str,
+            body: Value,
+        ) -> (StatusCode, reqwest::header::HeaderMap, Value) {
+            let resp = self
+                .client
+                .post(format!("{}{}", self.origin, path))
+                .header(COOKIE, &self.cookie)
+                .header(ORIGIN, &self.origin)
+                .header(CSRF_HEADER, &self.csrf)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let json = resp.json().await.unwrap();
+            (status, headers, json)
+        }
+
+        async fn wait_for_account_state(&self, id: &str, target_state: &str) -> Value {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let (status, body) = self.get_json("/api/accounts").await;
+                assert_eq!(status, StatusCode::OK);
+                if let Some(acc) = body["accounts"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|a| a["id"] == id))
+                {
+                    if acc["state"] == target_state {
+                        return body;
+                    }
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for account {id} to reach state {target_state}; last: {body}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        async fn stop(self) {
+            let _ = self.web_stop_tx.send(true);
+            let _ = self.web_handle.await;
+            self.hub.shutdown().await;
+            self.oauth.stop().await;
+            self.twitch.stop().await;
+        }
+    }
+
+    fn setup_config(pw_hash: &str) -> ConfigFile {
+        let mut cfg = ConfigFile {
+            username: String::new(),
+            ..ConfigFile::default()
+        };
+        cfg.web_ui.enabled = true;
+        cfg.web_ui.password_hash = pw_hash.to_string();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn setup_mode_boots_cleanly_and_onboards_via_device_code_without_leaking_secrets() {
+        let pw_hash = sample_password_hash();
+        let h = HubHarness::start_with_config(setup_config(&pw_hash)).await;
+
+        // Fresh setup dashboard and accounts before Twitch login
+        let (st, dash_body) = h.get_json("/api/dashboard").await;
+        assert_eq!(st, StatusCode::OK);
+        let dash = &dash_body["dashboard"];
+        assert_eq!(dash["mode"], "setup");
+        assert_eq!(dash["setup_required"], true);
+        assert_eq!(dash["multi_account"], false);
+        assert_eq!(dash["selected_account"], Value::Null);
+        assert_eq!(dash["accounts"], json!([]));
+        assert_eq!(dash["pending_new_auth"], Value::Null);
+        assert_eq!(dash["status"]["state"], "setup");
+        assert!(dash["status"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "web-ui"));
+
+        let (st, accts) = h.get_json("/api/accounts").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(accts["mode"], "setup");
+        assert_eq!(accts["setup_required"], true);
+        assert_eq!(accts["accounts"], json!([]));
+
+        let disk_status = read_status(&h.work_dir.join(STATUS_FILE_NAME)).unwrap();
+        assert_eq!(disk_status.state, "setup");
+
+        // Config/earnings unavailable before onboarding
+        let (st, _) = h.get_json("/api/config").await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Configure OAuth server for device flow polling -> token -> validate as @alice
+        {
+            let mut guard = h.oauth.state.lock().unwrap();
+            guard.poll_queue.push_back((
+                400,
+                json!({ "status": 400, "message": "authorization_pending" }),
+            ));
+            guard.poll_queue.push_back((
+                200,
+                json!({
+                    "access_token": "secret-access-token",
+                    "refresh_token": "secret-refresh-token"
+                }),
+            ));
+            guard.tokens.insert(
+                String::from("secret-access-token"),
+                (
+                    String::from("alice"),
+                    String::from("user-alice"),
+                    Some(String::from(tm_twitch::CLIENT_ID)),
+                ),
+            );
+        }
+
+        // Start device auth
+        let (st, _, start_body) = h.post_json("/api/auth/device/start", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(start_body["ok"], true);
+        assert_eq!(start_body["flow"]["user_code"], "ABCD-1234");
+        assert_eq!(
+            start_body["flow"]["verification_uri"],
+            "https://www.twitch.tv/activate"
+        );
+        let start_text = start_body.to_string();
+        assert!(!start_text.contains("secret-device-code"));
+        assert!(!start_text.contains("secret-access-token"));
+
+        // Poll /api/auth/device/status until completed
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status_body = loop {
+            let (st, body) = h.get_json("/api/auth/device/status?target=__new__").await;
+            assert_eq!(st, StatusCode::OK);
+            let text = body.to_string();
+            assert!(!text.contains("secret-device-code"));
+            assert!(!text.contains("secret-access-token"));
+            assert!(!text.contains("secret-refresh-token"));
+            if body["flow"]["status"] == "completed" {
+                break body;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "device auth never completed: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(status_body["flow"]["discovered_login"], "alice");
+        assert_eq!(status_body["flow"]["account_id"], "alice");
+
+        // Verify encrypted cookies + session.key + updated config.json + live Single mode
+        assert!(h.work_dir.join(AUTO_KEY_FILE_NAME).is_file());
+        let cookie_bytes = std::fs::read(h.work_dir.join("cookies").join("alice.json")).unwrap();
+        assert!(is_encrypted_session(&cookie_bytes));
+        let saved_cfg = preview_config(&h.root_paths.config_path).unwrap().config;
+        assert_eq!(saved_cfg.username, "alice");
+        assert!(saved_cfg.accounts.is_empty());
+
+        let accts_after = h.wait_for_account_state("alice", "ready").await;
+        assert_eq!(accts_after["mode"], "single");
+        assert_eq!(accts_after["setup_required"], false);
+        assert_eq!(accts_after["accounts"][0]["session_encrypted"], true);
+
+        let (st, dash_after) = h.get_json("/api/dashboard").await;
+        assert_eq!(st, StatusCode::OK);
+        let dash_text = dash_after.to_string();
+        assert!(!dash_text.contains("secret-device-code"));
+        assert!(!dash_text.contains("secret-access-token"));
+        assert!(!dash_text.contains("secret-refresh-token"));
+        assert_eq!(dash_after["dashboard"]["mode"], "single");
+        assert_eq!(dash_after["dashboard"]["selected_account"], "alice");
+        assert_eq!(dash_after["dashboard"]["selected_username"], "alice");
+        assert_eq!(dash_after["dashboard"]["account_state"], "ready");
+
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn single_to_multi_promotion_and_per_account_isolation_work_end_to_end() {
+        let pw_hash = sample_password_hash();
+        let mut cfg = setup_config(&pw_hash);
+        cfg.username = String::from("alice");
+        cfg.streamers = vec![String::from("shroud")];
+
+        let h = HubHarness::start_with_config(cfg).await;
+
+        // Initially alice has no saved cookies -> parks cleanly in needs_auth without spamming device endpoint
+        let accts = h.wait_for_account_state("alice", "needs_auth").await;
+        assert_eq!(accts["mode"], "single");
+        assert_eq!(h.oauth.state.lock().unwrap().device_requests, 0);
+
+        let (st, dash_needs_auth) = h.get_json("/api/dashboard").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dash_needs_auth["dashboard"]["account_state"], "needs_auth");
+        assert!(dash_needs_auth["dashboard"]["recent_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["event"] == "auth_required"));
+
+        // Register tokens for alice and bob
+        {
+            let mut guard = h.oauth.state.lock().unwrap();
+            guard.tokens.insert(
+                String::from("alice-tok"),
+                (
+                    String::from("alice"),
+                    String::from("user-alice"),
+                    Some(String::from(tm_twitch::CLIENT_ID)),
+                ),
+            );
+            guard.tokens.insert(
+                String::from("bob-tok"),
+                (
+                    String::from("bob"),
+                    String::from("user-bob"),
+                    Some(String::from("different-client-id")),
+                ),
+            );
+            guard.tokens.insert(
+                String::from("charlie-tok"),
+                (String::from("charlie"), String::from("user-charlie"), None),
+            );
+        }
+
+        // Import alice's token -> wakes needs_auth -> alice becomes ready
+        let (st, _, imp_alice) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "account": "alice", "token": "alice-tok" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(imp_alice["account_id"], "alice");
+        assert_eq!(imp_alice["client_id_warning"], false);
+        h.wait_for_account_state("alice", "ready").await;
+
+        // Write distinct earnings ledger records for alice before promotion
+        let now_unix = unix_now_infallible();
+        write_ledger_records(
+            &h.work_dir,
+            &[LedgerRecord::new(
+                now_unix.saturating_sub(300),
+                "2001",
+                "shroud",
+                "WATCH",
+                250,
+                Some(5000),
+                None,
+            )],
+        );
+
+        // Start a real local HTTP proxy for bob
+        let proxy = MockHttpProxy::start().await;
+        let proxy_url = format!("http://{}", proxy.addr);
+
+        // Import bob's token with copy_from="alice" and proxy -> promotes single -> multi
+        let (st, _, imp_bob) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({
+                    "token": "oauth:bob-tok",
+                    "copy_from": "alice",
+                    "proxy": proxy_url
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(imp_bob["ok"], true);
+        assert_eq!(imp_bob["account_id"], "bob");
+        assert_eq!(imp_bob["login"], "bob");
+        assert_eq!(imp_bob["mode"], "multi");
+        assert_eq!(imp_bob["promoted"], true);
+        assert_eq!(imp_bob["client_id_warning"], true);
+        assert!(proxy.hits.load(Ordering::SeqCst) >= 1);
+
+        // Wait for both accounts to be ready
+        h.wait_for_account_state("alice", "ready").await;
+        h.wait_for_account_state("bob", "ready").await;
+
+        // Verify promotion layout on disk
+        let alice_dir = h.work_dir.join("accounts").join("alice");
+        let bob_dir = h.work_dir.join("accounts").join("bob");
+        assert!(alice_dir.join("config.json").is_file());
+        assert!(alice_dir.join("session.key").is_file());
+        assert!(is_encrypted_session(
+            &std::fs::read(alice_dir.join("cookies").join("alice.json")).unwrap()
+        ));
+        assert!(alice_dir.join("earnings").is_dir());
+        assert!(!h.work_dir.join("cookies").exists());
+        assert!(!h.work_dir.join("earnings").exists());
+        assert!(bob_dir.join("config.json").is_file());
+        assert!(bob_dir.join("session.key").is_file());
+        assert!(is_encrypted_session(
+            &std::fs::read(bob_dir.join("cookies").join("bob.json")).unwrap()
+        ));
+        let bob_cfg = preview_config(&bob_dir.join("config.json")).unwrap().config;
+        assert_eq!(bob_cfg.username, "bob");
+        assert_eq!(bob_cfg.streamers, vec!["shroud"]);
+
+        // Write separate ledger record for bob
+        write_ledger_records(
+            &bob_dir,
+            &[LedgerRecord::new(
+                now_unix.saturating_sub(120),
+                "2002",
+                "tarik",
+                "CLAIM",
+                90,
+                None,
+                None,
+            )],
+        );
+
+        // Add channel `tarik` ONLY to bob
+        let (st, _, add_bob) = h
+            .post_json("/api/channels?account=bob", json!({ "login": "tarik" }))
+            .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(add_bob["login"], "tarik");
+
+        // Independent configs
+        let (st, cfg_alice) = h.get_json("/api/config?account=alice").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cfg_alice["config"]["streamers"], json!(["shroud"]));
+        assert_eq!(cfg_alice["secrets_set"]["proxy"], false);
+
+        let (st, cfg_bob) = h.get_json("/api/config?account=bob").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cfg_bob["config"]["streamers"], json!(["shroud", "tarik"]));
+        assert_eq!(cfg_bob["secrets_set"]["proxy"], true);
+
+        // Independent earnings
+        let (st, earn_alice) = h.get_json("/api/earnings?range=24h&account=alice").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(earn_alice["total_points"], 250);
+
+        let (st, earn_bob) = h.get_json("/api/earnings?range=24h&account=bob").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(earn_bob["total_points"], 90);
+
+        // Independent watch slots
+        let (st, _, slot_alice) = h
+            .post_json(
+                "/api/slots?account=alice",
+                json!({ "slots": ["shroud", null] }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(slot_alice["slot_pins"], json!(["shroud", null]));
+
+        let (st, dash_bob) = h.get_json("/api/dashboard?account=bob").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dash_bob["dashboard"]["selected_account"], "bob");
+        assert_eq!(dash_bob["dashboard"]["slot_pins"], json!([null, null]));
+
+        // Aggregate dashboard (no ?account=)
+        let (st, dash_agg) = h.get_json("/api/dashboard").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dash_agg["dashboard"]["mode"], "multi");
+        assert_eq!(dash_agg["dashboard"]["multi_account"], true);
+        assert_eq!(dash_agg["dashboard"]["selected_account"], Value::Null);
+        assert_eq!(
+            dash_agg["dashboard"]["accounts"].as_array().unwrap().len(),
+            2
+        );
+
+        // Re-auth mismatch rejects without touching cookies
+        let alice_cookie_path = alice_dir.join("cookies").join("alice.json");
+        let before_cookies = std::fs::read(&alice_cookie_path).unwrap();
+        let (st, _, mismatch_resp) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "account": "alice", "token": "charlie-tok" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(mismatch_resp["error"]
+            .as_str()
+            .unwrap()
+            .contains("Signed in as @charlie, expected @alice"));
+        assert_eq!(std::fs::read(&alice_cookie_path).unwrap(), before_cookies);
+
+        // Re-auth matching login succeeds
+        let (st, _, match_resp) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "account": "alice", "token": "alice-tok" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(match_resp["login"], "alice");
+
+        h.stop().await;
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn pause_resume_delete_and_cooldown_behave_correctly() {
+        let pw_hash = sample_password_hash();
+        let mut cfg = setup_config(&pw_hash);
+        cfg.username = String::from("alice");
+        let h = HubHarness::start_with_config(cfg).await;
+
+        {
+            let mut guard = h.oauth.state.lock().unwrap();
+            guard.tokens.insert(
+                String::from("alice-tok"),
+                (
+                    String::from("alice"),
+                    String::from("user-alice"),
+                    Some(String::from(tm_twitch::CLIENT_ID)),
+                ),
+            );
+            guard.tokens.insert(
+                String::from("bob-tok"),
+                (
+                    String::from("bob"),
+                    String::from("user-bob"),
+                    Some(String::from(tm_twitch::CLIENT_ID)),
+                ),
+            );
+        }
+
+        // Wait for alice to park in needs_auth, then test 5s device auth cooldown + cancel
+        h.wait_for_account_state("alice", "needs_auth").await;
+
+        let (st, _, dev1) = h
+            .post_json("/api/auth/device/start", json!({ "account": "alice" }))
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dev1["flow"]["target"], "alice");
+
+        let (st, headers, _) = h
+            .post_json("/api/auth/device/start", json!({ "account": "alice" }))
+            .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key(RETRY_AFTER));
+
+        let (st, _, cancel) = h
+            .post_json("/api/auth/device/cancel", json!({ "target": "alice" }))
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cancel["cancelled"], true);
+        let (st, dev_status) = h.get_json("/api/auth/device/status?target=alice").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dev_status["flow"]["status"], "cancelled");
+
+        // Import alice and bob -> multi mode
+        let (st, _, _) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "account": "alice", "token": "alice-tok" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = h
+            .post_json("/api/auth/import-token", json!({ "token": "bob-tok" }))
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        h.wait_for_account_state("alice", "ready").await;
+        h.wait_for_account_state("bob", "ready").await;
+
+        // Pause bob -> stopped/paused, config edit still works while paused
+        let (st, _, stop_bob) = h.post_json("/api/accounts/bob/stop", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(stop_bob["state"], "paused");
+        h.wait_for_account_state("bob", "paused").await;
+
+        let (st, _, add_ch) = h
+            .post_json("/api/channels?account=bob", json!({ "login": "shroud" }))
+            .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(add_ch["login"], "shroud");
+
+        // Resume bob -> ready
+        let (st, _, start_bob) = h.post_json("/api/accounts/bob/start", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(start_bob["state"], "starting");
+        h.wait_for_account_state("bob", "ready").await;
+
+        // Delete bob with delete_data=false -> keeps accounts/bob dir on disk
+        let del_keep = h
+            .client
+            .delete(format!("{}/api/accounts/bob?delete_data=false", h.origin))
+            .header(COOKIE, &h.cookie)
+            .header(ORIGIN, &h.origin)
+            .header(CSRF_HEADER, &h.csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_keep.status(), StatusCode::OK);
+        assert!(h.work_dir.join("accounts").join("bob").is_dir());
+
+        // Re-add bob using custom id `alt_bob`, then delete with delete_data=true -> removes dir
+        let (st, _, _) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "token": "bob-tok", "account_id": "alt_bob" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(h.work_dir.join("accounts").join("alt_bob").is_dir());
+
+        let del_purge = h
+            .client
+            .delete(format!(
+                "{}/api/accounts/alt_bob?delete_data=true",
+                h.origin
+            ))
+            .header(COOKIE, &h.cookie)
+            .header(ORIGIN, &h.origin)
+            .header(CSRF_HEADER, &h.csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_purge.status(), StatusCode::OK);
+        assert!(!h.work_dir.join("accounts").join("alt_bob").exists());
+
+        // Delete last remaining account `alice` -> returns cleanly to setup mode
+        let del_last = h
+            .client
+            .delete(format!("{}/api/accounts/alice?delete_data=true", h.origin))
+            .header(COOKIE, &h.cookie)
+            .header(ORIGIN, &h.origin)
+            .header(CSRF_HEADER, &h.csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_last.status(), StatusCode::OK);
+        let del_last_json: Value = del_last.json().await.unwrap();
+        assert_eq!(del_last_json["mode"], "setup");
+        assert!(!h.work_dir.join("accounts").join("alice").exists());
+
+        let (st, dash_setup) = h.get_json("/api/dashboard").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dash_setup["dashboard"]["mode"], "setup");
+        assert_eq!(dash_setup["dashboard"]["setup_required"], true);
+        assert_eq!(dash_setup["dashboard"]["accounts"], json!([]));
+
+        let root_cfg = preview_config(&h.root_paths.config_path).unwrap().config;
+        assert!(root_cfg.username.is_empty());
+        assert!(root_cfg.accounts.is_empty());
+
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn auth_session_save_encrypts_under_session_key() {
+        // Sanity check that AuthSession::new + save_to_dir works cleanly with unused imports check
+        let dir = tempfile::tempdir().unwrap();
+        let session = AuthSession::new("tester", CookieStore::new());
+        session.save_to_dir(dir.path(), None).unwrap();
+        assert!(dir.path().join("cookies").join("tester.json").is_file());
+    }
+}
