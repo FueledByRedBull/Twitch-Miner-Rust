@@ -709,9 +709,12 @@
       ? state.dashboard.watch_slots
       : null;
     const rawSlots = dashSlots || (Array.isArray(st.watch_slots) ? st.watch_slots : []);
+    const hasExplicitSlot = rawSlots.some((s) => s && typeof s.slot === "number");
     const out = [];
     for (let i = 0; i < 2; i++) {
-      const ws = rawSlots.find((s) => s && s.slot === i) || rawSlots[i] || null;
+      const ws = hasExplicitSlot
+        ? (rawSlots.find((s) => s && s.slot === i) || null)
+        : (rawSlots[i] || null);
       const pin = pins[i] || null;
       const wsLogin = ws && ws.selected ? (ws.login || ws.channel_key || null) : null;
       const active = Boolean(wsLogin);
@@ -2770,7 +2773,7 @@
       renderAccounts();
       if (!preserveMenu) renderWatchSlots();
       renderMetrics();
-      if (!fromSse) renderChartFlat();
+      if (!fromSse || state.sig.chart === "") renderChartFlat();
       renderVitals();
       renderOverviewChannels();
     } else if (tab === "channels") {
@@ -3112,16 +3115,31 @@
       else state.pendingRender = true;
       if (es.readyState === EventSource.CLOSED) {
         closeStream();
-        if (!state.authenticated || state.sseReconnectTimer) return;
-        const delay = SSE_BACKOFF_MS[Math.min(state.sseReconnectAttempt, SSE_BACKOFF_MS.length - 1)];
-        state.sseReconnectAttempt += 1;
-        state.sseReconnectTimer = window.setTimeout(() => {
-          state.sseReconnectTimer = 0;
-          if (!state.authenticated) return;
-          openStream();
-        }, delay);
+        scheduleStreamReconnect();
       }
     };
+  }
+
+  function scheduleStreamReconnect() {
+    if (!state.authenticated || state.sseReconnectTimer) return;
+    const delay = SSE_BACKOFF_MS[Math.min(state.sseReconnectAttempt, SSE_BACKOFF_MS.length - 1)];
+    state.sseReconnectAttempt += 1;
+    state.sseReconnectTimer = window.setTimeout(async () => {
+      state.sseReconnectTimer = 0;
+      if (!state.authenticated) return;
+      try {
+        const probe = await apiFetch("/api/status");
+        if (probe.status === 401) {
+          showAuth("Session expired. Please sign in again.");
+          return;
+        }
+      } catch (_) {
+        scheduleStreamReconnect();
+        return;
+      }
+      if (!state.authenticated) return;
+      openStream();
+    }, delay);
   }
 
   async function bootstrapSession() {
@@ -3322,6 +3340,10 @@
 
   $("save-btn").addEventListener("click", async () => {
     if (!state.config || isMultiAccount()) return;
+    if (state.cfgSub === "raw" && state.rawJsonDirty) {
+      showToast("Click 'Validate & Apply' in Raw JSON before saving.");
+      return;
+    }
     const btn = $("save-btn");
     btn.disabled = true;
     try {

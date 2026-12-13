@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tm_auth::{PasswordHash, SessionStore, WebAuthError};
 use tm_net::{bind_listener, ListenError};
-use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 const SESSION_COOKIE_NAME: &str = "tm_session";
 const CSRF_HEADER_NAME: &str = "x-tm-csrf";
@@ -239,6 +239,12 @@ struct CachedSseSnapshot {
     periodic_frame: Bytes,
 }
 
+#[derive(Default)]
+struct SseSnapshotCache {
+    generation: u64,
+    entry: Option<CachedSseSnapshot>,
+}
+
 /// Shared state for request handling (also exposed for fuzzing and unit tests).
 pub struct WebServerState {
     password_hash: PasswordHash,
@@ -248,7 +254,8 @@ pub struct WebServerState {
     login_gate: Arc<Semaphore>,
     last_claim_drops: Mutex<Option<Instant>>,
     sse_slots: Arc<Semaphore>,
-    sse_cache: Mutex<Option<CachedSseSnapshot>>,
+    sse_cache: Mutex<SseSnapshotCache>,
+    sse_build_lock: AsyncMutex<()>,
     backend: Arc<dyn WebBackend>,
     stop_rx: watch::Receiver<bool>,
 }
@@ -285,7 +292,8 @@ impl WebServerState {
             login_gate: Arc::new(Semaphore::new(1)),
             last_claim_drops: Mutex::new(None),
             sse_slots: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
-            sse_cache: Mutex::new(None),
+            sse_cache: Mutex::new(SseSnapshotCache::default()),
+            sse_build_lock: AsyncMutex::new(()),
             backend,
             stop_rx,
         })
@@ -968,16 +976,29 @@ async fn handle_update_channel_override(
 }
 
 fn invalidate_sse_cache(state: &WebServerState) {
-    *lock_mutex(&state.sse_cache) = None;
+    let mut guard = lock_mutex(&state.sse_cache);
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.entry = None;
 }
 
 async fn get_or_build_sse_snapshot(state: &Arc<WebServerState>) -> Option<CachedSseSnapshot> {
     let now = Instant::now();
-    if let Some(cached) = lock_mutex(&state.sse_cache).as_ref() {
+    if let Some(cached) = lock_mutex(&state.sse_cache).entry.as_ref() {
         if now.saturating_duration_since(cached.built_at) < SSE_SNAPSHOT_COALESCE_WINDOW {
             return Some(cached.clone());
         }
     }
+
+    let _build_guard = state.sse_build_lock.lock().await;
+    let observed_gen = {
+        let guard = lock_mutex(&state.sse_cache);
+        if let Some(cached) = guard.entry.as_ref() {
+            if cached.built_at.elapsed() < SSE_SNAPSHOT_COALESCE_WINDOW {
+                return Some(cached.clone());
+            }
+        }
+        guard.generation
+    };
 
     let backend = Arc::clone(&state.backend);
     let snapshot = tokio::task::spawn_blocking(move || {
@@ -1001,14 +1022,9 @@ async fn get_or_build_sse_snapshot(state: &Arc<WebServerState>) -> Option<Cached
     .ok()?;
 
     let mut guard = lock_mutex(&state.sse_cache);
-    if let Some(existing) = guard.as_ref() {
-        if existing.built_at.elapsed() < SSE_SNAPSHOT_COALESCE_WINDOW
-            && existing.built_at >= snapshot.built_at
-        {
-            return Some(existing.clone());
-        }
+    if guard.generation == observed_gen {
+        guard.entry = Some(snapshot.clone());
     }
-    *guard = Some(snapshot.clone());
     Some(snapshot)
 }
 
