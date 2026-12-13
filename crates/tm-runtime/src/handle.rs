@@ -581,4 +581,23 @@ impl RuntimeHandle {
         self.notify_state_change();
         Ok(())
     }
+
+    pub async fn set_manual_slot_pins(
+        &self,
+        pins: [Option<String>; 2],
+    ) -> Result<[Option<String>; 2]> {
+        let started = Instant::now();
+        let mut state = self.lock_open("SetManualSlotPins").await?;
+        self.metrics.record_command_wait(started.elapsed());
+        let normalized = state.set_manual_slot_pins(pins);
+        self.notify_state_change();
+        Ok(normalized)
+    }
+
+    pub async fn manual_slot_pins(&self) -> Result<[Option<String>; 2]> {
+        let started = Instant::now();
+        let state = self.lock_open("ManualSlotPins").await?;
+        self.metrics.record_command_wait(started.elapsed());
+        Ok(state.manual_slot_pins.clone())
+    }
 }

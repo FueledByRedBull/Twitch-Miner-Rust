@@ -542,13 +542,14 @@ async fn select_watch_logins(
             ))
         })
         .collect::<HashMap<_, _>>();
-    let watch_logins = state.watch_rotation.select_with_rewards(
+    let watch_logins = state.watch_rotation.select_with_manual_pins(
         &eligible,
         &campaign_logins,
         &reward_logins,
         &streak_candidates,
         &credit_times,
         &scores,
+        &snapshot.manual_slot_pins,
         now,
     );
     let selected_channel_ids = watch_logins

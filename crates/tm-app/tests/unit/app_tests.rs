@@ -2493,6 +2493,7 @@ mod tests {
             watch_priorities: vec![tm_domain::WatchPriority::Drops],
             game_priority: Vec::new(),
             game_exclusions: Vec::new(),
+            manual_slot_pins: [None, None],
             streamers: vec![Streamer {
                 username: String::from("alice"),
                 channel_id: String::from("100"),
@@ -2568,6 +2569,7 @@ mod tests {
             watch_priorities: vec![tm_domain::WatchPriority::Drops],
             game_priority: Vec::new(),
             game_exclusions: Vec::new(),
+            manual_slot_pins: [None, None],
             streamers: vec![Streamer {
                 username: String::from("alice"),
                 channel_id: String::from("100"),

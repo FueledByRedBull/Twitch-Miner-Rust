@@ -20,6 +20,7 @@ pub struct RuntimeState {
     pub watch_priorities: Vec<WatchPriority>,
     pub game_priority: Vec<String>,
     pub game_exclusions: Vec<String>,
+    pub manual_slot_pins: [Option<String>; 2],
     pub streamers: Vec<Streamer>,
     pub initial_points: HashMap<String, i64>,
     pub predictions: HashMap<String, PredictionEvent>,

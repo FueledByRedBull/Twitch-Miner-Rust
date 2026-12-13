@@ -773,3 +773,106 @@ async fn parent_abort_aborts_owned_metadata_refresh() {
     .await
     .expect("parent cancellation should abort the metadata child");
 }
+
+#[tokio::test]
+async fn select_watch_logins_and_dispatch_preserve_logical_slot_01_and_slot_02_with_manual_pin() {
+    let now = timestamp(10_000);
+    let mut runtime_state = tm_runtime::RuntimeState::from_targets(
+        &ConfigFile::default(),
+        &[
+            String::from("alice"),
+            String::from("bob"),
+            String::from("charlie"),
+        ],
+        now,
+    );
+    for (index, streamer) in runtime_state.streamers.iter_mut().enumerate() {
+        streamer.channel_id = format!("channel-{}", streamer.username);
+        streamer.is_online = true;
+        streamer.presence_known = true;
+        streamer.channel_points_enabled = Some(true);
+        streamer.stream = Some(Stream {
+            broadcast_id: format!("broadcast-{index}"),
+            last_update: Some(now),
+            watch_streak_missing: false,
+            ..Stream::default()
+        });
+    }
+    let runtime = tm_runtime::spawn_runtime_state(runtime_state);
+    runtime
+        .set_manual_slot_pins([None, Some(String::from("charlie"))])
+        .await
+        .expect("set manual slot pin");
+
+    let context = MinuteWatcherContext {
+        runtime,
+        twitch: Arc::new(TwitchClient::with_client_and_endpoints(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("build test HTTP client"),
+            "token",
+            "test-agent",
+            TwitchEndpoints::default(),
+        )),
+        user_id: String::from("viewer"),
+        observability: AppObservability::new(
+            None,
+            DiscordClient::new(Duration::from_secs(1)).expect("test Discord client"),
+            AppObservabilitySettings::default(),
+        ),
+        health: HealthTracker::default(),
+        claim_coordinator: crate::drops::DropClaimCoordinator::default(),
+        reward_targets: None,
+        spade_urls: tokio::sync::Mutex::new(HashMap::new()),
+    };
+    let mut state = MinuteWatcherState {
+        watch_rotation: WatchRotation::default(),
+        selected_channel_ids: HashSet::new(),
+        dispatch_order: vec![String::from("alice"), String::from("bob")],
+        last_loop_at: now,
+        metadata_refresh: Some(MetadataRefreshHandle::new(tokio::spawn(
+            std::future::pending(),
+        ))),
+        watch_failures: HashMap::new(),
+        watchdog: WatchdogState::default(),
+        yield_tiers: YieldTiers::default(),
+    };
+
+    let selected = select_watch_logins(&context, &mut state, now)
+        .await
+        .expect("selection should succeed");
+    assert_eq!(
+        selected,
+        vec![String::from("alice"), String::from("charlie")]
+    );
+
+    let dispatched = order_watch_requests(selected, &mut state.dispatch_order);
+    assert_eq!(
+        dispatched,
+        vec![(1, String::from("charlie")), (0, String::from("alice")),]
+    );
+
+    let output = tempfile::tempdir().expect("create status tempdir");
+    crate::status::StatusReporter::ready(
+        output.path(),
+        context.health.clone(),
+        Arc::new(tm_runtime::RuntimeMetrics::default()),
+    )
+    .expect("write status file");
+    let status: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(output.path().join(crate::status::STATUS_FILE_NAME))
+            .expect("read status file"),
+    )
+    .expect("parse status JSON");
+    let slots = status["watch_slots"].as_array().expect("watch_slots array");
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["slot"], 0);
+    assert_eq!(slots[0]["channel_index"], 0);
+    assert_eq!(slots[0]["selection_reason"], "watch-order");
+    assert_eq!(slots[1]["slot"], 1);
+    assert_eq!(slots[1]["channel_index"], 2);
+    assert_eq!(slots[1]["selection_reason"], "manual-pin");
+
+    stop_metadata_refresh(&mut state).await;
+}
