@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::header::{
     ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
-    COOKIE, ETAG, HOST, IF_NONE_MATCH, ORIGIN, REFERRER_POLICY, RETRY_AFTER, SET_COOKIE, VARY,
-    X_CONTENT_TYPE_OPTIONS,
+    COOKIE, ETAG, HOST, IF_NONE_MATCH, ORIGIN, REFERRER_POLICY, RETRY_AFTER, SET_COOKIE,
+    STRICT_TRANSPORT_SECURITY, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -34,6 +34,7 @@ use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePer
 
 const SESSION_COOKIE_NAME: &str = "tm_session";
 const CSRF_HEADER_NAME: &str = "x-tm-csrf";
+const MAX_SESSION_COOKIES_PER_REQUEST: usize = 16;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_SSE_STREAMS: usize = 4;
 const MAX_HEADER_BUF_BYTES: usize = 8 * 1024;
@@ -876,6 +877,24 @@ async fn dispatch_request(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Response<WebBody> {
+    let mut response = dispatch_request_inner(state, method, path, query, headers, body).await;
+    if request_is_https(headers) {
+        response.headers_mut().insert(
+            STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    response
+}
+
+async fn dispatch_request_inner(
+    state: &Arc<WebServerState>,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<WebBody> {
     let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
         return json_error(StatusCode::MISDIRECTED_REQUEST, "missing Host header");
     };
@@ -969,7 +988,7 @@ async fn handle_login(
         "application/json; charset=utf-8",
         WebBody::Full(Full::new(Bytes::from(body_json))),
     );
-    let cookie_value = session_cookie_header(&cookie, 43_200, origin_is_https(headers));
+    let cookie_value = session_cookie_header(&cookie, 43_200, request_is_https(headers));
     if let Ok(value) = HeaderValue::from_str(&cookie_value) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
@@ -977,24 +996,27 @@ async fn handle_login(
 }
 
 fn handle_logout(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
-    let Some(cookie) = extract_session_cookie(headers) else {
+    let cookies = extract_session_cookies(headers);
+    if cookies.is_empty() {
         return json_error(StatusCode::UNAUTHORIZED, "authentication required");
-    };
+    }
     let Some(csrf) = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok()) else {
         return json_error(StatusCode::FORBIDDEN, "missing CSRF token");
     };
     let mut sessions = lock_mutex(&state.sessions);
-    if !sessions.validate_with_csrf(&cookie, csrf, Instant::now()) {
+    let Some(matched_cookie) =
+        find_valid_session_with_csrf(&mut sessions, &cookies, csrf, Instant::now())
+    else {
         return json_error(StatusCode::FORBIDDEN, "invalid session or CSRF token");
-    }
-    sessions.revoke(&cookie);
+    };
+    sessions.revoke(&matched_cookie);
     drop(sessions);
     let mut response = build_response(
         StatusCode::NO_CONTENT,
         "application/json; charset=utf-8",
         WebBody::Full(Full::new(Bytes::new())),
     );
-    let clear = session_cookie_header("", 0, origin_is_https(headers));
+    let clear = session_cookie_header("", 0, request_is_https(headers));
     if let Ok(value) = HeaderValue::from_str(&clear) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
@@ -1005,29 +1027,29 @@ fn require_session(
     state: &WebServerState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, &'static str)> {
-    let Some(cookie) = extract_session_cookie(headers) else {
+    let cookies = extract_session_cookies(headers);
+    if cookies.is_empty() {
         return Err((StatusCode::UNAUTHORIZED, "authentication required"));
-    };
-    let Some(csrf) = lock_mutex(&state.sessions).validate(&cookie, Instant::now()) else {
-        return Err((StatusCode::UNAUTHORIZED, "invalid or expired session"));
-    };
-    Ok(csrf)
+    }
+    validate_any_session(&state.sessions, &cookies, Instant::now())
+        .map(|(_cookie, csrf)| csrf)
+        .ok_or((StatusCode::UNAUTHORIZED, "invalid or expired session"))
 }
 
 fn require_session_and_csrf(
     state: &WebServerState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, &'static str)> {
-    let Some(cookie) = extract_session_cookie(headers) else {
+    let cookies = extract_session_cookies(headers);
+    if cookies.is_empty() {
         return Err((StatusCode::UNAUTHORIZED, "authentication required"));
-    };
+    }
     let Some(csrf) = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok()) else {
         return Err((StatusCode::FORBIDDEN, "missing CSRF token"));
     };
-    if !lock_mutex(&state.sessions).validate_with_csrf(&cookie, csrf, Instant::now()) {
-        return Err((StatusCode::FORBIDDEN, "invalid session or CSRF token"));
-    }
-    Ok(cookie)
+    let mut sessions = lock_mutex(&state.sessions);
+    find_valid_session_with_csrf(&mut sessions, &cookies, csrf, Instant::now())
+        .ok_or((StatusCode::FORBIDDEN, "invalid session or CSRF token"))
 }
 
 fn extract_raw_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
@@ -1591,15 +1613,15 @@ fn handle_events(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Response<WebBody> {
-    let Some(cookie) = extract_session_cookie(headers) else {
+    let cookies = extract_session_cookies(headers);
+    if cookies.is_empty() {
         return json_error(StatusCode::UNAUTHORIZED, "authentication required");
-    };
-    if lock_mutex(&state.sessions)
-        .validate(&cookie, Instant::now())
-        .is_none()
-    {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid or expired session");
     }
+    let Some((session_cookie, _csrf)) =
+        validate_any_session(&state.sessions, &cookies, Instant::now())
+    else {
+        return json_error(StatusCode::UNAUTHORIZED, "invalid or expired session");
+    };
     let account = match parse_account_query(query) {
         Ok(account) => account,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
@@ -1611,7 +1633,6 @@ fn handle_events(
     let (tx, rx) = mpsc::channel::<Bytes>(16);
     let backend = Arc::clone(&state.backend);
     let sse_state = Arc::clone(state);
-    let session_cookie = cookie;
     let mut events_rx = backend.subscribe();
     let mut stop_rx = state.stop_rx.clone();
 
@@ -1652,6 +1673,12 @@ fn handle_events(
                 received = events_rx.recv() => {
                     match received {
                         Ok(event) => {
+                            if lock_mutex(&sse_state.sessions)
+                                .validate(&session_cookie, Instant::now())
+                                .is_none()
+                            {
+                                break;
+                            }
                             if matches!(
                                 event.event.as_str(),
                                 "auth_completed" | "auth_required" | "account_removed"
@@ -1694,14 +1721,8 @@ fn handle_action(
     query: Option<&str>,
     action: WebAction,
 ) -> Response<WebBody> {
-    let Some(cookie) = extract_session_cookie(headers) else {
-        return json_error(StatusCode::UNAUTHORIZED, "authentication required");
-    };
-    let Some(csrf) = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok()) else {
-        return json_error(StatusCode::FORBIDDEN, "missing CSRF token");
-    };
-    if !lock_mutex(&state.sessions).validate_with_csrf(&cookie, csrf, Instant::now()) {
-        return json_error(StatusCode::FORBIDDEN, "invalid session or CSRF token");
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
     }
     let account = match parse_account_query(query) {
         Ok(account) => account,
@@ -1765,6 +1786,19 @@ fn origin_is_https(headers: &HeaderMap) -> bool {
         })
 }
 
+fn request_is_https(headers: &HeaderMap) -> bool {
+    origin_is_https(headers)
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|proto| {
+                proto
+                    .split(',')
+                    .next()
+                    .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+            })
+}
+
 fn session_cookie_header(token: &str, max_age: u32, secure: bool) -> String {
     if secure {
         format!(
@@ -1777,22 +1811,55 @@ fn session_cookie_header(token: &str, max_age: u32, secure: bool) -> String {
     }
 }
 
-fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+fn extract_session_cookies(headers: &HeaderMap) -> Vec<String> {
+    let mut cookies = Vec::new();
     for value in headers.get_all(COOKIE) {
         let Ok(raw) = value.to_str() else {
             continue;
         };
         for part in raw.split(';') {
             let trimmed = part.trim();
-            if let Some(token) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+            if let Some(token) = trimmed
+                .strip_prefix(SESSION_COOKIE_NAME)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
                 let token = token.trim();
                 if !token.is_empty() {
-                    return Some(token.to_string());
+                    cookies.push(token.to_string());
+                    if cookies.len() >= MAX_SESSION_COOKIES_PER_REQUEST {
+                        return cookies;
+                    }
                 }
             }
         }
     }
+    cookies
+}
+
+fn validate_any_session(
+    sessions: &Mutex<SessionStore>,
+    cookies: &[String],
+    now: Instant,
+) -> Option<(String, String)> {
+    let mut guard = lock_mutex(sessions);
+    for cookie in cookies {
+        if let Some(csrf) = guard.validate(cookie, now) {
+            return Some((cookie.clone(), csrf));
+        }
+    }
     None
+}
+
+fn find_valid_session_with_csrf(
+    sessions: &mut SessionStore,
+    cookies: &[String],
+    csrf: &str,
+    now: Instant,
+) -> Option<String> {
+    cookies
+        .iter()
+        .find(|cookie| sessions.validate_with_csrf(cookie, csrf, now))
+        .cloned()
 }
 
 fn fnv1a_128(data: &[u8]) -> u128 {

@@ -905,6 +905,7 @@ button, [role="tab"], [role="switch"] {
 .diag-row { padding: 6px 0; border-bottom: 1px solid var(--border); }
 .diag-benched-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .diag-empty-note { margin: 10px 0 0; }
+.raw-json-note { margin: 0 0 10px; }
 .raw-json-err { margin-top: 8px; }
 .url-bar-label { font-size: 12.5px; font-weight: 600; }
 .url-bar-input-wrap { flex: 1; min-width: 190px; }
@@ -2286,6 +2287,26 @@ button, [role="tab"], [role="switch"] {
 
 @media (max-width: 720px) {
   .panel-wide-fields .cfg-ctrl { width: 100%; }
+}
+
+.cfg-readonly-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  text-align: right;
+  overflow-wrap: anywhere;
+  max-width: 220px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 560px) {
+  .cfg-readonly-val {
+    width: 100%;
+    max-width: none;
+    text-align: left;
+  }
 }
 
 .prio-foot {

@@ -2899,6 +2899,20 @@
     return row;
   }
 
+  function makeReadOnlyRow(label, jsonKey, desc, displayValue) {
+    const row = el("div", "cfg-row");
+    const cp = el("div", "cfg-copy");
+    const t = el("div", "cfg-title");
+    t.appendChild(el("span", "", label));
+    if (jsonKey) t.appendChild(el("code", "cfg-key", jsonKey));
+    cp.appendChild(t);
+    if (desc) cp.appendChild(el("div", "cfg-desc", desc));
+    row.appendChild(cp);
+
+    row.appendChild(el("div", "cfg-readonly-val", displayValue));
+    return row;
+  }
+
   function renderConfigTab() {
     closeActiveMenu(false, true);
     $("config-multi-note").hidden = true;
@@ -3114,7 +3128,7 @@
       const sHead = el("div", "panel-head");
       sHead.appendChild(el("h2", "panel-title", "Logging, Privacy & Runtime"));
       sCard.appendChild(sHead);
-      sCard.appendChild(makeInputRow("Twitch Username", "username", "Twitch login (lowercase, <=25 chars).", cfg.username || "", {}, "username", locked, (v) => { cfg.username = v.trim().toLowerCase(); }));
+      sCard.appendChild(makeReadOnlyRow("Twitch Username", "username", "Managed via Accounts modal or host config.json.", cfg.username || "Not connected"));
       sCard.appendChild(makeInputRow("Timezone", "timezone", "IANA timezone for daily boundaries.", cfg.timezone || "", { placeholder: "Europe/Athens" }, "timezone", locked, (v) => { cfg.timezone = v.trim() || null; }));
       sCard.appendChild(makeInputRow("Log Format", "log_format", "Console and file log encoding.", cfg.log_format || "text", { options: ["text", "json"] }, "log_format", locked, (v) => { cfg.log_format = v; }));
       sCard.appendChild(makeSwitchRow("Anonymize Logs", "privacy.anonymize_logs", "Redact streamer names and balances in logs.", Boolean(privacyCfg.anonymize_logs), "privacy", locked, (v) => { cfg.privacy ||= {}; cfg.privacy.anonymize_logs = v; }));
@@ -3134,9 +3148,15 @@
       nCard.appendChild(makeInputRow("Generic Webhook URL", "webhook.url", "HTTP(S) webhook for ntfy, Gotify, or Home Assistant.", "", { secretKey: "webhook.url", placeholder: "Enter webhook URL" }, null, locked, () => {}));
       nCard.appendChild(makeSwitchRow("Device Login Alerts", "notify_device_login", "Send device-login verification code to alerts.", Boolean(cfg.notify_device_login), "notify_device_login", locked, (v) => { cfg.notify_device_login = v; }));
       nCard.appendChild(makeInputRow("Outbound Proxy", "proxy", "socks5h:// or http:// proxy (write-only secret).", "", { secretKey: "proxy", placeholder: "socks5h://host:port" }, "proxy", locked, () => {}));
-      nCard.appendChild(makeInputRow("Integrity Helper Timeout", "integrity_helper.timeout_seconds", "Helper timeout in seconds (5-300s).", ihCfg.timeout_seconds ?? 60, { type: "number", min: 5, max: 300 }, "integrity_helper", locked, (v) => { cfg.integrity_helper ||= {}; cfg.integrity_helper.timeout_seconds = Number(v); }));
-      nCard.appendChild(makeInputRow("Web UI Bind Address", "web_ui.bind", "Bind address inside container.", webUiCfg.bind || "", {}, "web_ui", locked, (v) => { cfg.web_ui ||= {}; cfg.web_ui.bind = v.trim(); }));
-      nCard.appendChild(makeInputRow("Multi-Account IDs", "accounts", "Account IDs (up to 8, comma-separated).", (cfg.accounts || []).join(", "), { placeholder: "Single-account mode" }, "accounts", locked, (v) => { cfg.accounts = v.split(",").map((x) => x.trim()).filter(Boolean); }));
+      const ihStatus = Array.isArray(ihCfg.command) && ihCfg.command.length > 0
+        ? `Configured (${ihCfg.timeout_seconds ?? 60}s)`
+        : "Disabled";
+      const accountsLabel = Array.isArray(cfg.accounts) && cfg.accounts.length > 0
+        ? cfg.accounts.join(", ")
+        : "Single-account mode";
+      nCard.appendChild(makeReadOnlyRow("Integrity Helper", "integrity_helper", "Host-managed in config.json for security.", ihStatus));
+      nCard.appendChild(makeReadOnlyRow("Web UI Bind Address", "web_ui.bind", "Host-managed in config.json. Rotate password via --hash-web-password.", webUiCfg.bind || "127.0.0.1:8787"));
+      nCard.appendChild(makeReadOnlyRow("Multi-Account IDs", "accounts", "Managed via Accounts modal or host config.json.", accountsLabel));
       grid.appendChild(nCard);
       host.appendChild(grid);
       return;
@@ -3159,6 +3179,7 @@
     jCard.appendChild(jHead);
 
     const body = el("div", "panel-body");
+    const note = el("p", "cfg-desc raw-json-note", "Host-managed fields (username, accounts, web_ui, integrity_helper) are read-only and rejected if modified.");
     const lbl = el("label", "sr-only", "Raw config.json text");
     lbl.htmlFor = "raw-json-editor";
     const ta = el("textarea", "field-textarea");
@@ -3247,6 +3268,7 @@
       }
     });
 
+    body.appendChild(note);
     body.appendChild(lbl);
     body.appendChild(ta);
     body.appendChild(err);
@@ -3284,8 +3306,7 @@
       clear_secrets: {
         proxy: Boolean(state.secretEdits.proxy.clear),
         discord_webhook_api: Boolean(state.secretEdits["discord.webhook_api"].clear),
-        webhook_url: Boolean(state.secretEdits["webhook.url"].clear),
-        web_ui_password_hash: false
+        webhook_url: Boolean(state.secretEdits["webhook.url"].clear)
       }
     };
   }

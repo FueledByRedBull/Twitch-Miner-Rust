@@ -2467,3 +2467,283 @@ async fn inter_font_woff2_is_served_with_immutable_cache_etag_304_and_security_h
     let _ = stop_tx.send(true);
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn sse_closes_without_delivering_events_after_logout() {
+    let (addr, backend, stop_tx, handle) = start_test_server().await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://{addr}");
+
+    let login = client
+        .post(format!("{origin}/api/login"))
+        .header(ORIGIN, &origin)
+        .json(&serde_json::json!({ "password": "test-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie_pair = login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = login.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut sse = client
+        .get(format!("{origin}/api/events"))
+        .header(COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), reqwest::StatusCode::OK);
+    let first = sse.chunk().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("event: status"));
+
+    let logout = client
+        .post(format!("{origin}/api/logout"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie_pair)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let _ = backend.tx.send(WebEvent {
+        event: String::from("DropClaim"),
+        message: String::from("post-logout-secret"),
+        timestamp_unix: 1_700_000_001,
+    });
+
+    let next_chunk = tokio::time::timeout(std::time::Duration::from_secs(2), sse.chunk())
+        .await
+        .expect("SSE stream should close promptly after logout")
+        .unwrap();
+    assert!(
+        next_chunk.is_none(),
+        "expected clean EOF after logout, got {:?}",
+        next_chunk.as_ref().map(|b| String::from_utf8_lossy(b))
+    );
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn cookie_tossing_resilience_accepts_valid_session_and_logout_revokes_it() {
+    let (addr, _backend, stop_tx, handle) = start_test_server().await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://{addr}");
+
+    let login = client
+        .post(format!("{origin}/api/login"))
+        .header(ORIGIN, &origin)
+        .json(&serde_json::json!({ "password": "test-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let valid_cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = login.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tossed_cookie = format!("tm_session=bogus_attacker_cookie; {valid_cookie}");
+
+    // GET /api/status succeeds with leading bogus cookie.
+    let status_resp = client
+        .get(format!("{origin}/api/status"))
+        .header(COOKIE, &tossed_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), reqwest::StatusCode::OK);
+
+    // POST action with CSRF succeeds with leading bogus cookie.
+    let action_resp = client
+        .post(format!("{origin}/api/actions/reload-config"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &tossed_cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(action_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    // SSE /api/events succeeds with leading bogus cookie.
+    let mut sse = client
+        .get(format!("{origin}/api/events"))
+        .header(COOKIE, &tossed_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), reqwest::StatusCode::OK);
+    let first = sse.chunk().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("event: status"));
+    drop(sse);
+
+    // Exceeding the 16-cookie cap causes the 17th valid cookie to be ignored.
+    let mut capped_parts = vec!["tm_session=bogus"; 16];
+    capped_parts.push(&valid_cookie);
+    let capped_header = capped_parts.join("; ");
+    let capped_resp = client
+        .get(format!("{origin}/api/status"))
+        .header(COOKIE, capped_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capped_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // POST /api/logout succeeds with leading bogus cookie and revokes the valid session.
+    let logout_resp = client
+        .post(format!("{origin}/api/logout"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &tossed_cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let after_logout = client
+        .get(format!("{origin}/api/status"))
+        .header(COOKIE, &valid_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn hsts_and_secure_cookie_reflect_https_origin_and_forwarded_proto() {
+    let encoded = hash_password_with_iterations(b"hsts-secret", WEB_PBKDF2_MIN_ITERATIONS).unwrap();
+    let hash = PasswordHash::parse(&encoded).unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let config = WebServerConfig {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        password_hash: hash,
+        allowed_hosts: vec![String::from("admin.tailnet.ts.net:8787")],
+        allow_non_loopback: false,
+    };
+    let backend: Arc<dyn WebBackend> = Arc::new(MockBackend::new());
+    let handle = tokio::spawn(async move {
+        serve(config, backend, stop_rx, move |addr| {
+            let _ = bound_tx.send(addr);
+        })
+        .await
+        .unwrap();
+    });
+    let base = format!("http://{}", bound_rx.await.unwrap());
+    let client = reqwest::Client::new();
+
+    // Plain HTTP and X-Forwarded-Proto starting with "http" omit HSTS.
+    for forwarded in [None, Some("http, https")] {
+        let mut req = client.get(format!("{base}/"));
+        if let Some(proto) = forwarded {
+            req = req.header("x-forwarded-proto", proto);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(!resp.headers().contains_key(STRICT_TRANSPORT_SECURITY));
+    }
+
+    // X-Forwarded-Proto: HTTPS, http emits HSTS.
+    let forwarded_resp = client
+        .get(format!("{base}/"))
+        .header(HOST, "admin.tailnet.ts.net:8787")
+        .header("x-forwarded-proto", " HTTPS , http")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forwarded_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        forwarded_resp
+            .headers()
+            .get(STRICT_TRANSPORT_SECURITY)
+            .unwrap(),
+        "max-age=31536000"
+    );
+
+    // Origin: https://... emits HSTS and Secure cookie on login.
+    let origin_login = client
+        .post(format!("{base}/api/login"))
+        .header(HOST, "admin.tailnet.ts.net:8787")
+        .header(ORIGIN, "https://admin.tailnet.ts.net:8787")
+        .json(&serde_json::json!({ "password": "hsts-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(origin_login.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        origin_login
+            .headers()
+            .get(STRICT_TRANSPORT_SECURITY)
+            .unwrap(),
+        "max-age=31536000"
+    );
+    let set_cookie = origin_login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("Secure"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+    let csrf = origin_login.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Logout with X-Forwarded-Proto: https sets Secure + HSTS.
+    let forwarded_logout = client
+        .post(format!("{base}/api/logout"))
+        .header(HOST, "admin.tailnet.ts.net:8787")
+        .header(ORIGIN, "http://admin.tailnet.ts.net:8787")
+        .header("x-forwarded-proto", "https")
+        .header(COOKIE, &cookie_pair)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forwarded_logout.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        forwarded_logout
+            .headers()
+            .get(STRICT_TRANSPORT_SECURITY)
+            .unwrap(),
+        "max-age=31536000"
+    );
+    assert!(forwarded_logout
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("Secure"));
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
