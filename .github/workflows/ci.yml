@@ -109,13 +109,32 @@ jobs:
         run: ./scripts/verify-architecture.ps1
       - name: Test soak review and host tools
         run: python3 -B -m unittest scripts.tests.test_review_soak scripts.tests.test_soak_tools
-      - name: Validate Compose examples
+      - name: Validate Compose examples and build context
         env:
           TWITCH_MINER_IMAGE: ghcr.io/fueledbyredbull/twitch-miner-rust@sha256:0000000000000000000000000000000000000000000000000000000000000000
         run: |
-          docker compose -f docker-compose.yml config >/dev/null
-          docker compose -f deploy/docker-compose.bind-mount.yml config >/dev/null
-          docker compose -f deploy/docker-compose.volume.yml config >/dev/null
+          for compose in docker-compose.yml deploy/docker-compose.bind-mount.yml deploy/docker-compose.volume.yml; do
+            docker compose -f "$compose" config --format json | jq -e '
+              .services["twitch-miner"] as $s |
+              (($s.network_mode // "") != "host") and
+              (($s.ports // []) | length == 0) and
+              ($s.read_only == true) and
+              ($s.init == true) and
+              ($s.cap_drop == ["ALL"]) and
+              (($s.cap_add // []) | length == 0) and
+              (($s.security_opt // []) | index("no-new-privileges:true") != null) and
+              (($s.mem_limit // 0) > 0) and
+              (($s.pids_limit // 0) > 0)'
+          done
+          context="$RUNNER_TEMP/docker-context"
+          printf 'FROM scratch\nCOPY . /\n' | docker build -f - --output "type=local,dest=$context" .
+          test -f "$context/Cargo.toml"
+          test -f "$context/Cargo.lock"
+          test -d "$context/crates"
+          test ! -e "$context/.git"
+          test ! -e "$context/docs"
+          test ! -e "$context/scripts"
+          test ! -e "$context/deploy"
 
   dependency-policy:
     runs-on: ubuntu-latest

@@ -868,18 +868,26 @@ ledger, and 30 s to 30 m restart backoff, while the root writes an aggregate
 The built-in Web UI is off by default. To enable it:
 
 1. Generate a password hash from standard input (never put a plaintext password
-   in `config.json`):
+   in `config.json` or command-line arguments):
 
    ```sh
-   printf '%s\n' 'your-strong-password' | docker compose run --rm -T twitch-miner --hash-web-password
+   read -r -s pw; printf '%s\n' "$pw" | docker compose run --rm -T --no-deps --entrypoint /twitch-miner twitch-miner --hash-web-password; unset pw
    ```
 
 2. Add `"web_ui": { "enabled": true, "bind": "127.0.0.1:8787", "password_hash": "pbkdf2-sha256$..." }`
    to `config.json` and restart.
-3. Inside Docker, bind `"0.0.0.0:8787"` in `config.json` and map only loopback
-   on the host (`ports: ["127.0.0.1:8787:8787"]`). For remote access, put a TLS
-   reverse proxy (Caddy, nginx, or Tailscale) in front of `127.0.0.1:8787` and
-   add the proxy hostname to `web_ui.allowed_hosts`.
+3. Inside Docker, bind `"0.0.0.0:8787"` in `config.json` and avoid exposing port
+   `8787` on the LAN. Prefer either:
+   - An isolated `internal: true` Docker bridge shared only with a TLS reverse
+     proxy sidecar (such as Tailscale Serve on a dedicated non-Funnelable port
+     like `:8787`) and zero host-published ports on `twitch-miner`, or
+   - A loopback-only host mapping (`ports: ["127.0.0.1:8787:8787"]`) behind a
+     local TLS reverse proxy (Caddy or nginx).
+
+   Add the proxy `host:port` to `web_ui.allowed_hosts`. When clients connect
+   over `https://` through an allowlisted proxy hostname, `tm-web` marks
+   session cookies `HttpOnly; Secure; SameSite=Strict` and emits
+   `X-Accel-Buffering: no` on `/api/events`.
 
 ## Building images yourself
 

@@ -1,17 +1,9 @@
-target
-**/target
-.git
-.github
-**/*.log
-data
-deploy
-docs
-scripts
+# Allowlist only the workspace manifests and crate sources needed by Dockerfile.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!crates/**
+crates/**/target
+crates/**/*.log
 **/.DS_Store
-run.out.log
-run.err.log
-FINISHING_TOUCHES.md
-DIFFERENTIAL_REVIEW_REPORT.md
-.release-check
-.tm-build-context.tar.gz
-.go-parity-context.tar.gz

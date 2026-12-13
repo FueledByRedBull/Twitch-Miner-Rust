@@ -1143,3 +1143,104 @@ async fn handle_fuzz_bytes_checks_exact_non_utf8_body_length() {
     over_limit.extend(std::iter::repeat_n(0xFF, MAX_LOGIN_BODY_BYTES + 1));
     assert_eq!(handle_fuzz_bytes(&state, &over_limit).await, 413);
 }
+
+#[tokio::test]
+async fn https_proxy_origin_sets_secure_cookie_and_sse_disables_proxy_buffering() {
+    let encoded =
+        hash_password_with_iterations(b"proxy-secret", WEB_PBKDF2_MIN_ITERATIONS).unwrap();
+    let hash = PasswordHash::parse(&encoded).unwrap();
+    let backend = Arc::new(MockBackend::new());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let config = WebServerConfig {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        password_hash: hash,
+        allowed_hosts: vec![String::from("admin.tailnet.ts.net:8787")],
+        allow_non_loopback: false,
+    };
+    let backend_clone: Arc<dyn WebBackend> = backend.clone();
+    let handle = tokio::spawn(async move {
+        serve(config, backend_clone, stop_rx, move |addr| {
+            let _ = bound_tx.send(addr);
+        })
+        .await
+        .unwrap();
+    });
+    let addr = bound_rx.await.unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Plain HTTP loopback login does not mark the cookie Secure.
+    let loopback_login = client
+        .post(format!("{base}/api/login"))
+        .header(ORIGIN, &base)
+        .json(&serde_json::json!({ "password": "proxy-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loopback_login.status(), reqwest::StatusCode::OK);
+    let loopback_cookie = loopback_login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(loopback_cookie.contains("HttpOnly"));
+    assert!(loopback_cookie.contains("SameSite=Strict"));
+    assert!(!loopback_cookie.contains("Secure"));
+
+    // HTTPS reverse-proxy login (allowlisted Host + https:// Origin) marks Set-Cookie Secure.
+    let proxied_login = client
+        .post(format!("{base}/api/login"))
+        .header(HOST, "admin.tailnet.ts.net:8787")
+        .header(ORIGIN, "https://admin.tailnet.ts.net:8787")
+        .json(&serde_json::json!({ "password": "proxy-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied_login.status(), reqwest::StatusCode::OK);
+    let proxied_cookie = proxied_login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(proxied_cookie.contains("HttpOnly; Secure; SameSite=Strict"));
+    let cookie_pair = proxied_cookie.split(';').next().unwrap().to_string();
+    let csrf = proxied_login.json::<serde_json::Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // SSE advertises X-Accel-Buffering: no for reverse proxies.
+    let sse = client
+        .get(format!("{base}/api/events"))
+        .header(HOST, "admin.tailnet.ts.net:8787")
+        .header(COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), reqwest::StatusCode::OK);
+    assert_eq!(sse.headers().get("x-accel-buffering").unwrap(), "no");
+    drop(sse);
+
+    // HTTPS logout clears the cookie with matching Secure attribute.
+    let logout = client
+        .post(format!("{base}/api/logout"))
+        .header(HOST, "admin.tailnet.ts.net:8787")
+        .header(ORIGIN, "https://admin.tailnet.ts.net:8787")
+        .header(COOKIE, &cookie_pair)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), reqwest::StatusCode::NO_CONTENT);
+    let clear_cookie = logout.headers().get(SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(clear_cookie.contains("HttpOnly; Secure; SameSite=Strict"));
+    assert!(clear_cookie.contains("Max-Age=0"));
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}

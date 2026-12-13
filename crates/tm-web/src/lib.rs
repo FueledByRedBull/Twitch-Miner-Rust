@@ -654,7 +654,7 @@ async fn dispatch_request(
 
     match endpoint {
         Endpoint::Static(asset) => static_response(asset, headers),
-        Endpoint::Login => handle_login(state, body).await,
+        Endpoint::Login => handle_login(state, headers, body).await,
         Endpoint::Logout => handle_logout(state, headers),
         Endpoint::Status => handle_status(state, headers).await,
         Endpoint::Dashboard => handle_dashboard(state, headers).await,
@@ -677,7 +677,11 @@ struct LoginRequest {
     password: String,
 }
 
-async fn handle_login(state: &Arc<WebServerState>, body: &[u8]) -> Response<WebBody> {
+async fn handle_login(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<WebBody> {
     let Ok(_login_permit) = Arc::clone(&state.login_gate).acquire_owned().await else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "login unavailable");
     };
@@ -707,8 +711,7 @@ async fn handle_login(state: &Arc<WebServerState>, body: &[u8]) -> Response<WebB
         "application/json; charset=utf-8",
         WebBody::Full(Full::new(Bytes::from(body_json))),
     );
-    let cookie_value =
-        format!("{SESSION_COOKIE_NAME}={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200");
+    let cookie_value = session_cookie_header(&cookie, 43_200, origin_is_https(headers));
     if let Ok(value) = HeaderValue::from_str(&cookie_value) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
@@ -733,7 +736,7 @@ fn handle_logout(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
         "application/json; charset=utf-8",
         WebBody::Full(Full::new(Bytes::new())),
     );
-    let clear = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    let clear = session_cookie_header("", 0, origin_is_https(headers));
     if let Ok(value) = HeaderValue::from_str(&clear) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
@@ -1101,14 +1104,19 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
         }
     });
 
-    build_response(
+    let mut response = build_response(
         StatusCode::OK,
         "text/event-stream; charset=utf-8",
         WebBody::Stream(SseBody {
             rx,
             _permit: permit,
         }),
-    )
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    response
 }
 
 fn handle_action(
@@ -1171,6 +1179,28 @@ fn origin_matches_host(headers: &HeaderMap, host: &str) -> bool {
     let origin_lower = origin.trim().to_ascii_lowercase();
     origin_lower == format!("http://{host_lower}")
         || origin_lower == format!("https://{host_lower}")
+}
+
+fn origin_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|origin| {
+            let trimmed = origin.trim();
+            trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")
+        })
+}
+
+fn session_cookie_header(token: &str, max_age: u32, secure: bool) -> String {
+    if secure {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={max_age}"
+        )
+    } else {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+        )
+    }
 }
 
 fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
