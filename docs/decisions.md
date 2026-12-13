@@ -108,3 +108,35 @@ zoneinfo.
   An unknown system zone still falls back to UTC. A `TZ` variable set on the
   container now takes effect, because its name is looked up in the bundled
   database; before, the scratch image had no zoneinfo and used UTC.
+
+## Web-first startup and in-UI Twitch Device Code login
+
+When `web_ui.enabled` is true and `username` is blank or still set to the
+placeholder, `tm-config` lets the process start and bring up the Web UI instead
+of exiting during config validation. Operators then complete Twitch OAuth Device
+Code login inside the UI, which discovers the account's normalized login from the
+validation endpoint (`tm-auth::TwitchAuthClient::validate_token_identity`).
+Deploying with `web_ui.enabled` still requires a CLI-generated
+`web_ui.password_hash` (`--hash-web-password`).
+
+- Why: self-hosted deployments can boot straight into an authenticated setup page
+  without exposing an unauthenticated control plane on first launch.
+- Runner-up: unauthenticated in-browser admin password setup on a fresh
+  instance. Rejected because any client reaching the bound port before the
+  operator could claim the dashboard.
+
+## Single-account layout with atomic promotion to `accounts/<id>/`
+
+Single-account installations keep their existing flat `<work_dir>/` layout
+(`config.json`, `cookies/`, `session.key`, `ledger/`, and caches) and move into
+`<work_dir>/accounts/<id>/` only when a second account is added via
+`tm-config::promote_single_to_multi_account`. Promotion refuses symlinks, copies
+state with atomic private writes before writing the per-account and root configs
+(keeping `config.json.bak`), and removes the old root state copies only after
+the updated root `config.json` is saved.
+
+- Why: existing single-account volumes, backups, and rollbacks to earlier
+  releases keep working unchanged until an operator adds a second account.
+- Runner-up: always storing even a single account under `accounts/<id>/`. Not
+  chosen because it breaks path compatibility for single-account setups that
+  never add a second account.

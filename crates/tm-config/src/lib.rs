@@ -20,12 +20,18 @@ use tm_domain::IrcMode;
 use tm_domain::{parse_watch_priority, FollowersOrder, MAX_PREDICTION_POINTS};
 use tm_net::NetworkPolicy;
 
+mod accounts_fs;
 mod reload;
 mod settings;
 mod web_edit;
 
 use settings::{
     parse_chat_presence_value, parse_condition, parse_delay_mode, parse_outcome_key, parse_strategy,
+};
+
+pub use accounts_fs::{
+    promote_single_to_multi_account, remove_account_data_dir, scaffold_new_account_config,
+    PromoteOutcome,
 };
 
 pub use reload::{
@@ -290,6 +296,12 @@ impl fmt::Debug for WebhookConfig {
 pub struct ProxySetting(String);
 
 impl ProxySetting {
+    /// Wraps a raw proxy setting string without validating it yet.
+    #[must_use]
+    pub fn from_setting(setting: impl Into<String>) -> Self {
+        Self(setting.into())
+    }
+
     /// Returns the raw proxy setting string.
     #[must_use]
     pub(crate) fn as_str(&self) -> &str {
@@ -611,18 +623,24 @@ fn validate_notification_urls(config: &ConfigFile) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Returns `true` when `username` is blank or the built-in placeholder.
+#[must_use]
+pub fn is_placeholder_username(username: &str) -> bool {
+    let trimmed = username.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("your-twitch-username")
+}
+
 pub fn validate_config(config: &ConfigFile) -> Result<(), ConfigError> {
     validate_notification_urls(config)?;
     config.proxy.network_policy()?;
-    let username = config.username.trim().to_lowercase();
     if config.accounts.is_empty() {
-        if username.is_empty() || username == "your-twitch-username" {
+        if is_placeholder_username(&config.username) && !config.web_ui.enabled {
             return Err(ConfigError::Validation(String::from(
                 "config.username must be set to a Twitch username",
             )));
         }
     } else {
-        if !username.is_empty() && username != "your-twitch-username" {
+        if !is_placeholder_username(&config.username) {
             return Err(ConfigError::Validation(String::from(
                 "config.username must be left as the placeholder when config.accounts is set; put per-account usernames in accounts/<id>/config.json",
             )));

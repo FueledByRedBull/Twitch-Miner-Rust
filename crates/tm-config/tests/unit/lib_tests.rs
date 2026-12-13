@@ -2011,3 +2011,532 @@ fn apply_redacted_config_update_handles_omitted_sections_with_clear_secrets() {
     assert!(matches!(err, ConfigError::Validation(_)));
     assert_eq!(fs::read(&path).unwrap(), before_invalid);
 }
+
+#[test]
+fn validate_config_allows_blank_or_placeholder_username_only_when_web_ui_enabled() {
+    for username in ["", "   ", "your-twitch-username", "YOUR-TWITCH-USERNAME"] {
+        let disabled = ConfigFile {
+            username: String::from(username),
+            ..ConfigFile::default()
+        };
+        let err = validate_config(&disabled).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Validation(ref msg)
+                    if msg == "config.username must be set to a Twitch username"
+            ),
+            "unexpected error for {username:?}: {err:?}"
+        );
+
+        let enabled = ConfigFile {
+            username: String::from(username),
+            web_ui: WebUiConfig {
+                enabled: true,
+                password_hash: String::from("$pbkdf2-sha256$i=100000$salt$hash"),
+                ..WebUiConfig::default()
+            },
+            ..ConfigFile::default()
+        };
+        validate_config(&enabled).unwrap();
+
+        // Enabling Web UI without a password hash must still fail validation.
+        let missing_password = ConfigFile {
+            username: String::from(username),
+            web_ui: WebUiConfig {
+                enabled: true,
+                ..WebUiConfig::default()
+            },
+            ..ConfigFile::default()
+        };
+        assert!(validate_config(&missing_password).is_err());
+    }
+}
+
+fn sample_promotable_config() -> ConfigFile {
+    let mut cfg = ConfigFile {
+        username: String::from("Alice"),
+        streamers: vec![String::from("bob")],
+        proxy: ProxySetting::from_setting("http://127.0.0.1:8080"),
+        discord: DiscordConfig {
+            webhook_api: String::from("https://discord.com/api/webhooks/1/secret"),
+            events: vec![String::from("STARTUP")],
+        },
+        webhook: WebhookConfig {
+            url: String::from("https://hooks.example.com/1"),
+            events: vec![String::from("STREAM_UP")],
+        },
+        drop_preferences: DropPreferences {
+            campaign_priority: vec![String::from("Rust")],
+            ..DropPreferences::default()
+        },
+        integrity_helper: IntegrityHelperConfig {
+            command: vec![std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()],
+            ..IntegrityHelperConfig::default()
+        },
+        track_rewards: true,
+        steer_rewards: true,
+        web_ui: WebUiConfig {
+            enabled: true,
+            bind: String::from("127.0.0.1:8787"),
+            password_hash: String::from("$pbkdf2$hash"),
+            allowed_hosts: vec![String::from("localhost")],
+        },
+        privacy: PrivacyConfig {
+            anonymize_logs: false,
+        },
+        log_format: LogFormat::Json,
+        timezone: Some(String::from("UTC")),
+        debug: true,
+        debug_deep: true,
+        save_logs: true,
+        emojis: false,
+        show_seconds: true,
+        show_username_in_console: true,
+        disable_at_in_nickname: true,
+        ..ConfigFile::default()
+    };
+    cfg.streamer_overrides.insert(
+        String::from("bob"),
+        StreamerSettingsOverride {
+            farm_drops: Some(false),
+            ..StreamerSettingsOverride::default()
+        },
+    );
+    cfg
+}
+
+fn seed_legacy_root_state(work_dir: &Path) {
+    fs::create_dir_all(work_dir.join("cookies").join("nested")).unwrap();
+    fs::write(work_dir.join("cookies").join("alice.json"), b"cookie-data").unwrap();
+    fs::write(
+        work_dir.join("cookies").join("nested").join("extra.txt"),
+        b"nested-cookie",
+    )
+    .unwrap();
+    fs::write(work_dir.join("session.key"), b"0123456789abcdef").unwrap();
+    fs::create_dir_all(work_dir.join("ledger")).unwrap();
+    fs::write(
+        work_dir.join("ledger").join("2026-12.jsonl"),
+        b"{\"points\":10}\n",
+    )
+    .unwrap();
+    for (name, content) in [
+        ("streak-cache.json", b"{\"s\":1}".as_slice()),
+        ("identity-cache.json", b"{\"id\":2}".as_slice()),
+        ("prediction-journal.json", b"{\"p\":3}".as_slice()),
+        ("runtime-status.json", b"{\"r\":4}".as_slice()),
+    ] {
+        fs::write(work_dir.join(name), content).unwrap();
+    }
+}
+
+fn assert_promoted_state_files(root_paths: &AppPaths, account_paths: &AppPaths) {
+    assert_eq!(
+        fs::read(account_paths.work_dir.join("cookies").join("alice.json")).unwrap(),
+        b"cookie-data"
+    );
+    assert_eq!(
+        fs::read(
+            account_paths
+                .work_dir
+                .join("cookies")
+                .join("nested")
+                .join("extra.txt")
+        )
+        .unwrap(),
+        b"nested-cookie"
+    );
+    assert_eq!(
+        fs::read(account_paths.work_dir.join("session.key")).unwrap(),
+        b"0123456789abcdef"
+    );
+    assert_eq!(
+        fs::read(account_paths.work_dir.join("ledger").join("2026-12.jsonl")).unwrap(),
+        b"{\"points\":10}\n"
+    );
+    assert_eq!(
+        fs::read(account_paths.work_dir.join("streak-cache.json")).unwrap(),
+        b"{\"s\":1}"
+    );
+    assert_eq!(
+        fs::read(account_paths.work_dir.join("identity-cache.json")).unwrap(),
+        b"{\"id\":2}"
+    );
+    assert_eq!(
+        fs::read(account_paths.work_dir.join("prediction-journal.json")).unwrap(),
+        b"{\"p\":3}"
+    );
+    assert_eq!(
+        fs::read(account_paths.work_dir.join("runtime-status.json")).unwrap(),
+        b"{\"r\":4}"
+    );
+    for old in [
+        "cookies",
+        "session.key",
+        "ledger",
+        "streak-cache.json",
+        "identity-cache.json",
+        "prediction-journal.json",
+        "runtime-status.json",
+    ] {
+        assert!(
+            !root_paths.work_dir.join(old).exists(),
+            "legacy root state {old} should be removed after promotion"
+        );
+    }
+}
+
+#[test]
+fn promote_single_to_multi_account_migrates_state_and_configs_crash_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_paths = AppPaths {
+        work_dir: dir.path().to_path_buf(),
+        config_path: dir.path().join("config.json"),
+    };
+
+    let original = sample_promotable_config();
+    save_config_file(&root_paths.config_path, &original, |_| Ok(())).unwrap();
+    let pre_promote_bytes = fs::read(&root_paths.config_path).unwrap();
+    seed_legacy_root_state(&root_paths.work_dir);
+
+    let outcome = promote_single_to_multi_account(&root_paths, "main", |_| Ok(())).unwrap();
+    assert_eq!(outcome.primary_id, "main");
+    assert_eq!(outcome.root_config.accounts, vec!["main"]);
+    assert_eq!(outcome.root_config.username, "");
+    assert_eq!(outcome.root_config.web_ui, original.web_ui);
+    assert_eq!(outcome.root_config.privacy, original.privacy);
+    assert_eq!(outcome.root_config.log_format, original.log_format);
+    assert_eq!(outcome.root_config.timezone, original.timezone);
+    assert!(outcome.root_config.debug);
+    assert!(outcome.root_config.debug_deep);
+    assert!(outcome.root_config.save_logs);
+    assert!(!outcome.root_config.emojis);
+    assert!(outcome.root_config.show_seconds);
+    assert!(outcome.root_config.show_username_in_console);
+    assert!(outcome.root_config.disable_at_in_nickname);
+
+    // Ignored per-account mining keys are reset to defaults in root config.
+    let defaults = ConfigFile::default();
+    assert!(outcome.root_config.streamers.is_empty());
+    assert!(outcome.root_config.streamer_overrides.is_empty());
+    assert_eq!(outcome.root_config.proxy, defaults.proxy);
+    assert_eq!(outcome.root_config.discord, defaults.discord);
+    assert_eq!(outcome.root_config.webhook, defaults.webhook);
+    assert_eq!(
+        outcome.root_config.drop_preferences,
+        defaults.drop_preferences
+    );
+    assert_eq!(
+        outcome.root_config.integrity_helper,
+        defaults.integrity_helper
+    );
+    assert!(!outcome.root_config.track_rewards);
+    assert!(!outcome.root_config.steer_rewards);
+
+    // Account config preserves mining settings and disables nested web_ui / accounts.
+    assert_eq!(outcome.account_config.username, "Alice");
+    assert_eq!(outcome.account_config.streamers, vec!["bob"]);
+    assert_eq!(outcome.account_config.proxy, original.proxy);
+    assert_eq!(outcome.account_config.discord, original.discord);
+    assert_eq!(outcome.account_config.webhook, original.webhook);
+    assert!(outcome.account_config.accounts.is_empty());
+    assert_eq!(outcome.account_config.web_ui, WebUiConfig::default());
+
+    let account_paths = root_paths.account("main");
+    assert_promoted_state_files(&root_paths, &account_paths);
+    assert_eq!(
+        fs::read(config_backup_path(&root_paths.config_path)).unwrap(),
+        pre_promote_bytes
+    );
+
+    assert_eq!(
+        preview_config(&root_paths.config_path).unwrap().config,
+        outcome.root_config
+    );
+    assert_eq!(
+        preview_config(&account_paths.config_path).unwrap().config,
+        outcome.account_config
+    );
+
+    // Re-promoting an already multi-account config is rejected.
+    let err = promote_single_to_multi_account(&root_paths, "second", |_| Ok(())).unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(_)));
+}
+
+#[test]
+fn promote_single_to_multi_account_rejects_invalid_states_and_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_paths = AppPaths {
+        work_dir: dir.path().to_path_buf(),
+        config_path: dir.path().join("config.json"),
+    };
+
+    // Placeholder username cannot be promoted.
+    save_config_file(
+        &root_paths.config_path,
+        &ConfigFile {
+            web_ui: WebUiConfig {
+                enabled: true,
+                password_hash: String::from("$pbkdf2$hash"),
+                ..WebUiConfig::default()
+            },
+            ..ConfigFile::default()
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(promote_single_to_multi_account(&root_paths, "main", |_| Ok(())).is_err());
+
+    // Invalid primary_id is rejected.
+    save_config_file(
+        &root_paths.config_path,
+        &ConfigFile {
+            username: String::from("alice"),
+            ..ConfigFile::default()
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(promote_single_to_multi_account(&root_paths, "Bad-Id", |_| Ok(())).is_err());
+    assert!(promote_single_to_multi_account(&root_paths, "../escape", |_| Ok(())).is_err());
+
+    // Pre-existing accounts/<primary_id>/config.json is rejected without touching root config.
+    let account_cfg_path = root_paths.account("main").config_path;
+    fs::create_dir_all(account_cfg_path.parent().unwrap()).unwrap();
+    fs::write(&account_cfg_path, b"{}").unwrap();
+    let err = promote_single_to_multi_account(&root_paths, "main", |_| Ok(())).unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(_)));
+    assert_eq!(
+        preview_config(&root_paths.config_path)
+            .unwrap()
+            .config
+            .username,
+        "alice"
+    );
+}
+
+#[cfg(unix)]
+fn create_dir_symlink(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn create_dir_symlink(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+
+#[test]
+fn promote_and_remove_refuse_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let target_dir = dir.path().join("outside");
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(work_dir.join("accounts")).unwrap();
+    let symlink_account = work_dir.join("accounts").join("main");
+    if !create_dir_symlink(&target_dir, &symlink_account) {
+        // Windows without Developer Mode / elevation cannot create symlinks in tests.
+        return;
+    }
+
+    let root_paths = AppPaths {
+        work_dir: work_dir.clone(),
+        config_path: work_dir.join("config.json"),
+    };
+    save_config_file(
+        &root_paths.config_path,
+        &ConfigFile {
+            username: String::from("alice"),
+            ..ConfigFile::default()
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+
+    let err = promote_single_to_multi_account(&root_paths, "main", |_| Ok(())).unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(ref msg) if msg.contains("symlink")));
+
+    let err = remove_account_data_dir(&root_paths, "main").unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(ref msg) if msg.contains("symlink")));
+    assert!(target_dir.exists());
+}
+
+fn sample_scaffold_template() -> ConfigFile {
+    let mut template = ConfigFile {
+        username: String::from("template_user"),
+        accounts: vec![String::from("main")],
+        streamers: vec![String::from("s1")],
+        streamers_exclude: vec![String::from("s2")],
+        watch_priority: vec![String::from("DROPS")],
+        drop_preferences: DropPreferences {
+            campaign_priority: vec![String::from("Game")],
+            ..DropPreferences::default()
+        },
+        game_priority: vec![String::from("G1")],
+        game_exclude: vec![String::from("G2")],
+        drop_discovery_games: vec![String::from("G3")],
+        streak_discovery_games: vec![String::from("G4")],
+        claim_drops_startup: false,
+        drop_account_link: DropAccountLink::All,
+        followers_order: FollowersOrder::Asc,
+        chat_presence: String::from("NEVER"),
+        betting_make_predictions: true,
+        follow_raid: true,
+        farm_drops: false,
+        claim_drops: false,
+        watch_one_stream_when_drops_active: false,
+        claim_moments: false,
+        watch_streak_vod_recovery: true,
+        community_goals: true,
+        notify_device_login: true,
+        timezone: Some(String::from("America/New_York")),
+        privacy: PrivacyConfig {
+            anonymize_logs: false,
+        },
+        log_format: LogFormat::Json,
+        proxy: ProxySetting::from_setting("http://127.0.0.1:9999"),
+        discord: DiscordConfig {
+            webhook_api: String::from("https://discord.com/api/webhooks/1/secret"),
+            events: vec![String::from("STARTUP")],
+        },
+        webhook: WebhookConfig {
+            url: String::from("https://hooks.example.com/1"),
+            events: vec![String::from("STREAM_UP")],
+        },
+        web_ui: WebUiConfig {
+            enabled: true,
+            password_hash: String::from("$pbkdf2$hash"),
+            ..WebUiConfig::default()
+        },
+        ..ConfigFile::default()
+    };
+    template.bet.percentage = Some(25);
+    template.streamer_overrides.insert(
+        String::from("s1"),
+        StreamerSettingsOverride {
+            claim_moments: Some(false),
+            ..StreamerSettingsOverride::default()
+        },
+    );
+    template
+}
+
+#[test]
+fn scaffold_new_account_config_without_template_and_proxy_validation() {
+    let basic = scaffold_new_account_config(None, "  @Alice_1 ", None).unwrap();
+    assert_eq!(basic.username, "alice_1");
+    assert!(basic.accounts.is_empty());
+    assert_eq!(basic.web_ui, WebUiConfig::default());
+    assert_eq!(basic.proxy, ProxySetting::default());
+
+    let blank_proxy = scaffold_new_account_config(None, "bob", Some("   ")).unwrap();
+    assert_eq!(blank_proxy.proxy, ProxySetting::default());
+
+    assert!(scaffold_new_account_config(None, "your-twitch-username", None).is_err());
+    assert!(scaffold_new_account_config(None, "bad-name!", None).is_err());
+
+    for bad_proxy in ["ftp://127.0.0.1:21", "not-a-url", "socks5h://127.0.0.1"] {
+        assert!(
+            scaffold_new_account_config(None, "dave", Some(bad_proxy)).is_err(),
+            "expected bad proxy {bad_proxy:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn scaffold_new_account_config_copies_template_preferences() {
+    let template = sample_scaffold_template();
+    let cloned = scaffold_new_account_config(
+        Some(&template),
+        "https://twitch.tv/Carol_2",
+        Some("  socks5h://127.0.0.1:1080 "),
+    )
+    .unwrap();
+    assert_eq!(cloned.username, "carol_2");
+    assert!(cloned.accounts.is_empty());
+    assert_eq!(cloned.web_ui, WebUiConfig::default());
+    assert_eq!(cloned.streamers, template.streamers);
+    assert_eq!(cloned.streamers_exclude, template.streamers_exclude);
+    assert_eq!(cloned.streamer_overrides, template.streamer_overrides);
+    assert_eq!(cloned.watch_priority, template.watch_priority);
+    assert_eq!(cloned.drop_preferences, template.drop_preferences);
+    assert_eq!(cloned.game_priority, template.game_priority);
+    assert_eq!(cloned.game_exclude, template.game_exclude);
+    assert_eq!(cloned.drop_discovery_games, template.drop_discovery_games);
+    assert_eq!(
+        cloned.streak_discovery_games,
+        template.streak_discovery_games
+    );
+    assert_eq!(cloned.claim_drops_startup, template.claim_drops_startup);
+    assert_eq!(cloned.drop_account_link, template.drop_account_link);
+    assert_eq!(cloned.followers_order, template.followers_order);
+    assert_eq!(cloned.chat_presence, template.chat_presence);
+    assert_eq!(cloned.bet, template.bet);
+    assert_eq!(
+        cloned.betting_make_predictions,
+        template.betting_make_predictions
+    );
+    assert_eq!(cloned.follow_raid, template.follow_raid);
+    assert_eq!(cloned.farm_drops, template.farm_drops);
+    assert_eq!(cloned.claim_drops, template.claim_drops);
+    assert_eq!(
+        cloned.watch_one_stream_when_drops_active,
+        template.watch_one_stream_when_drops_active
+    );
+    assert_eq!(cloned.claim_moments, template.claim_moments);
+    assert_eq!(
+        cloned.watch_streak_vod_recovery,
+        template.watch_streak_vod_recovery
+    );
+    assert_eq!(cloned.community_goals, template.community_goals);
+    assert_eq!(cloned.notify_device_login, template.notify_device_login);
+    assert_eq!(cloned.timezone, template.timezone);
+    assert_eq!(cloned.privacy, template.privacy);
+    assert_eq!(cloned.log_format, template.log_format);
+    assert_eq!(
+        cloned.proxy,
+        ProxySetting::from_setting("socks5h://127.0.0.1:1080")
+    );
+    assert_eq!(cloned.discord, DiscordConfig::default());
+    assert_eq!(cloned.webhook, WebhookConfig::default());
+}
+
+#[test]
+fn remove_account_data_dir_removes_isolated_dir_and_refuses_invalid_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_paths = AppPaths {
+        work_dir: dir.path().to_path_buf(),
+        config_path: dir.path().join("config.json"),
+    };
+
+    // Absent directory is a no-op Ok(()).
+    remove_account_data_dir(&root_paths, "alt_1").unwrap();
+
+    // Removes populated isolated account directory without touching siblings.
+    let alt_dir = root_paths.account("alt_1").work_dir;
+    let main_dir = root_paths.account("main").work_dir;
+    fs::create_dir_all(alt_dir.join("cookies")).unwrap();
+    fs::write(alt_dir.join("cookies").join("alt.json"), b"secret").unwrap();
+    fs::create_dir_all(&main_dir).unwrap();
+    fs::write(main_dir.join("config.json"), b"{}").unwrap();
+
+    remove_account_data_dir(&root_paths, "alt_1").unwrap();
+    assert!(!alt_dir.exists());
+    assert!(main_dir.join("config.json").exists());
+
+    // Invalid account IDs are refused.
+    for bad_id in [
+        "",
+        "Bad-Id",
+        "../main",
+        "a/b",
+        "waytoolongaccountidentifier1",
+    ] {
+        let err = remove_account_data_dir(&root_paths, bad_id).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)));
+    }
+}

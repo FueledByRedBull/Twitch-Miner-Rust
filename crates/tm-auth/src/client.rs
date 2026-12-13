@@ -37,6 +37,7 @@ impl fmt::Debug for DeviceCodePrompt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginValidation {
+    pub login: String,
     pub user_id: String,
     pub client_id: Option<String>,
     pub scopes: Vec<String>,
@@ -275,11 +276,10 @@ impl TwitchAuthClient {
         issued_tokens(response).await
     }
 
-    pub async fn validate_login_details(
+    pub async fn validate_token_identity(
         &self,
         auth_token: &str,
         device_id: &str,
-        username: &str,
         user_agent: &str,
     ) -> Result<LoginValidation, AuthClientError> {
         let mut request = build_validate_login_request(auth_token, device_id, user_agent);
@@ -298,27 +298,32 @@ impl TwitchAuthClient {
             });
         }
         let payload = read_json::<serde_json::Value>(response).await?;
-        login_validation_from_payload(&payload, username)
+        token_identity_from_payload(&payload)
+    }
+
+    pub async fn validate_login_details(
+        &self,
+        auth_token: &str,
+        device_id: &str,
+        username: &str,
+        user_agent: &str,
+    ) -> Result<LoginValidation, AuthClientError> {
+        let validation = self
+            .validate_token_identity(auth_token, device_id, user_agent)
+            .await?;
+        verify_expected_login(validation, username)
     }
 }
 
-fn login_validation_from_payload(
+fn token_identity_from_payload(
     payload: &serde_json::Value,
-    username: &str,
 ) -> Result<LoginValidation, AuthClientError> {
-    let login = payload
+    let raw_login = payload
         .get("login")
         .and_then(serde_json::Value::as_str)
-        .ok_or(AuthClientError::MissingLogin)?
-        .trim()
-        .to_lowercase();
-    let expected_login = username.trim().to_lowercase();
-    if login != expected_login {
-        return Err(AuthClientError::LoginMismatch {
-            expected_login,
-            actual_login: login,
-        });
-    }
+        .ok_or(AuthClientError::MissingLogin)?;
+    let login =
+        crate::cookies::normalize_username(raw_login).map_err(|_| AuthClientError::MissingLogin)?;
     let user_id = payload
         .get("user_id")
         .and_then(serde_json::Value::as_str)
@@ -343,11 +348,26 @@ fn login_validation_from_payload(
         .filter(|seconds| *seconds > 0)
         .map(Duration::from_secs);
     Ok(LoginValidation {
+        login,
         user_id,
         client_id,
         scopes,
         expires_in,
     })
+}
+
+fn verify_expected_login(
+    validation: LoginValidation,
+    username: &str,
+) -> Result<LoginValidation, AuthClientError> {
+    let expected_login = username.trim().to_lowercase();
+    if validation.login != expected_login {
+        return Err(AuthClientError::LoginMismatch {
+            expected_login,
+            actual_login: validation.login,
+        });
+    }
+    Ok(validation)
 }
 
 impl Default for AuthEndpoints {
@@ -430,19 +450,44 @@ mod tests {
         format!("http://{addr}/validate")
     }
 
-    #[tokio::test]
-    async fn an_oversized_validation_answer_is_rejected() {
+    async fn serve_json_once(body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.as_bytes().to_vec();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+        });
+        format!("http://{addr}/validate")
+    }
+
+    fn test_client(validate_url: String) -> TwitchAuthClient {
         let endpoints = AuthEndpoints {
-            validate_url: serve_once(tm_net::MAX_API_BODY_BYTES + 1).await,
+            validate_url,
             ..AuthEndpoints::default()
         };
-        let client = TwitchAuthClient::with_client_and_endpoints(
+        TwitchAuthClient::with_client_and_endpoints(
             NetworkPolicy::direct()
                 .http_client_builder()
                 .build()
                 .unwrap(),
             endpoints,
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn an_oversized_validation_answer_is_rejected() {
+        let client = test_client(serve_once(tm_net::MAX_API_BODY_BYTES + 1).await);
         let error = client
             .validate_login_details("token", "device", "tester", "agent")
             .await
@@ -450,6 +495,71 @@ mod tests {
         assert!(matches!(
             error,
             AuthClientError::ResponseTooLarge { limit } if limit == tm_net::MAX_API_BODY_BYTES
+        ));
+    }
+
+    #[tokio::test]
+    async fn validate_token_identity_discovers_normalized_login_and_fields() {
+        let client = test_client(
+            serve_json_once(
+                r#"{"login":"  Tester_1 ","user_id":"user-42","client_id":"cid-1","scopes":["chat:read"],"expires_in":3600}"#,
+            )
+            .await,
+        );
+        let validation = client
+            .validate_token_identity("token", "device", "agent")
+            .await
+            .unwrap();
+        assert_eq!(validation.login, "tester_1");
+        assert_eq!(validation.user_id, "user-42");
+        assert_eq!(validation.client_id.as_deref(), Some("cid-1"));
+        assert_eq!(validation.scopes, ["chat:read"]);
+        assert_eq!(validation.expires_in, Some(Duration::from_secs(3600)));
+    }
+
+    #[tokio::test]
+    async fn validate_token_identity_rejects_missing_or_invalid_login() {
+        for body in [
+            r#"{"user_id":"user-42"}"#,
+            r#"{"login":"","user_id":"user-42"}"#,
+            r#"{"login":"your-twitch-username","user_id":"user-42"}"#,
+            r#"{"login":"bad-login!","user_id":"user-42"}"#,
+            r#"{"login":"../alice","user_id":"user-42"}"#,
+        ] {
+            let client = test_client(serve_json_once(body).await);
+            let error = client
+                .validate_token_identity("token", "device", "agent")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, AuthClientError::MissingLogin),
+                "expected MissingLogin for {body}, got {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_login_details_preserves_mismatch_check() {
+        let ok_client =
+            test_client(serve_json_once(r#"{"login":"Alice","user_id":"user-1"}"#).await);
+        let validated = ok_client
+            .validate_login_details("token", "device", " alice ", "agent")
+            .await
+            .unwrap();
+        assert_eq!(validated.login, "alice");
+
+        let mismatch_client =
+            test_client(serve_json_once(r#"{"login":"Bob","user_id":"user-2"}"#).await);
+        let error = mismatch_client
+            .validate_login_details("token", "device", "Alice", "agent")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthClientError::LoginMismatch {
+                expected_login,
+                actual_login
+            } if expected_login == "alice" && actual_login == "bob"
         ));
     }
 
@@ -507,33 +617,29 @@ mod tests {
 
     #[test]
     fn validation_retains_scopes_without_requiring_them() {
-        let validation = login_validation_from_payload(
-            &serde_json::json!({
-                "login": "Tester",
-                "user_id": "user-123",
-                "scopes": ["chat:read", "channel:read:predictions"]
-            }),
-            "tester",
-        )
+        let validation = token_identity_from_payload(&serde_json::json!({
+            "login": "Tester",
+            "user_id": "user-123",
+            "scopes": ["chat:read", "channel:read:predictions"]
+        }))
         .unwrap();
+        assert_eq!(validation.login, "tester");
         assert_eq!(validation.user_id, "user-123");
         assert_eq!(validation.scopes, ["chat:read", "channel:read:predictions"]);
 
-        let validation = login_validation_from_payload(
-            &serde_json::json!({ "login": "tester", "user_id": "user-123" }),
-            "tester",
-        )
+        let validation = token_identity_from_payload(&serde_json::json!({
+            "login": "tester",
+            "user_id": "user-123"
+        }))
         .unwrap();
+        assert_eq!(validation.login, "tester");
         assert!(validation.scopes.is_empty());
     }
 
     #[test]
     fn validation_reports_remaining_validity_only_when_twitch_gives_one() {
-        let expires_in = |payload: serde_json::Value| {
-            login_validation_from_payload(&payload, "tester")
-                .unwrap()
-                .expires_in
-        };
+        let expires_in =
+            |payload: serde_json::Value| token_identity_from_payload(&payload).unwrap().expires_in;
         let base = |extra: serde_json::Value| {
             let mut payload = serde_json::json!({ "login": "tester", "user_id": "user-123" });
             payload
