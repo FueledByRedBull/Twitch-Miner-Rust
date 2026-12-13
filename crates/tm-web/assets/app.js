@@ -86,6 +86,7 @@
     pendingRender: false,
     receivedDashboardEvent: false,
     dirtyTabs: new Set(),
+    pendingRemovedLogins: new Set(),
     sig: {
       header: "",
       accounts: "",
@@ -592,6 +593,7 @@
     state.receivedDashboardEvent = false;
     state.sseReconnectAttempt = 0;
     state.dirtyTabs.clear();
+    state.pendingRemovedLogins.clear();
     for (const k of Object.keys(state.sig)) state.sig[k] = "";
     state.dirtyRestartKeys.clear();
     $("save-banner").hidden = true;
@@ -652,7 +654,7 @@
   function getChannels() {
     const d = state.dashboard;
     if (d && Array.isArray(d.channels)) {
-      return d.channels.map((c) => {
+      const list = d.channels.map((c) => {
         const dropPctRaw = c.dropPct ?? c.drop_percent ?? null;
         const dropPct = typeof dropPctRaw === "number" ? dropPctRaw : null;
         const live = Boolean(c.live ?? c.is_live);
@@ -671,7 +673,30 @@
           reason: String(c.reason || c.selection_reason || (live ? "order" : "offline")),
           status: String(c.status || (live ? "earning" : "offline"))
         };
-      }).filter((c) => c.login);
+      }).filter((c) => c.login && !state.pendingRemovedLogins.has(c.login.toLowerCase()));
+      if (!isMultiAccount() && state.configOriginal && Array.isArray(state.configOriginal.streamers)) {
+        const seen = new Set(list.map((c) => c.login.toLowerCase()));
+        for (const raw of state.configOriginal.streamers) {
+          const login = String(raw || "").trim().toLowerCase();
+          if (!login || seen.has(login) || state.pendingRemovedLogins.has(login)) continue;
+          seen.add(login);
+          list.push({
+            login,
+            live: false,
+            game: "",
+            pts24h: 0,
+            rateHr: 0,
+            balance: 0,
+            dropPct: null,
+            dropActive: false,
+            streak: false,
+            age: 0,
+            reason: "syncing",
+            status: "offline"
+          });
+        }
+      }
+      return list;
     }
     const st = getStatus();
     const map = new Map();
@@ -818,6 +843,14 @@
 
   function applyDashboard(dash) {
     state.dashboard = dash && typeof dash === "object" ? dash : {};
+    if (Array.isArray(state.dashboard.channels) && state.pendingRemovedLogins.size > 0) {
+      const liveSet = new Set(
+        state.dashboard.channels.map((c) => String(c.login || c.channel || "").toLowerCase())
+      );
+      for (const removed of Array.from(state.pendingRemovedLogins)) {
+        if (!liveSet.has(removed)) state.pendingRemovedLogins.delete(removed);
+      }
+    }
     if (Array.isArray(state.dashboard.recent_events)) {
       mergeRecentEvents(state.dashboard.recent_events);
     }
@@ -2975,6 +3008,7 @@
         showToast(msg);
         return false;
       }
+      state.pendingRemovedLogins.delete(String(login || "").toLowerCase());
       await fetchDashboard();
       await syncChannelConfigFields();
       renderAll({ skipConfig: state.dirty });
@@ -2998,6 +3032,7 @@
         return;
       }
       state.expandedChannel = null;
+      state.pendingRemovedLogins.add(String(login || "").toLowerCase());
       await fetchDashboard();
       await syncChannelConfigFields();
       renderAll({ skipConfig: state.dirty });
@@ -3340,7 +3375,7 @@
 
   $("save-btn").addEventListener("click", async () => {
     if (!state.config || isMultiAccount()) return;
-    if (state.cfgSub === "raw" && state.rawJsonDirty) {
+    if (state.cfgSub === "json" && state.rawJsonDirty) {
       showToast("Click 'Validate & Apply' in Raw JSON before saving.");
       return;
     }
@@ -3415,6 +3450,7 @@
   document.querySelectorAll("[data-cfg-sub]").forEach((b) => {
     b.addEventListener("click", () => {
       state.cfgSub = b.dataset.cfgSub;
+      if (state.cfgSub !== "json") state.rawJsonDirty = false;
       document.querySelectorAll("[data-cfg-sub]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
       renderConfigTab();
     });
