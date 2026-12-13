@@ -30,6 +30,8 @@ fn sample_password_hash() -> String {
 }
 
 fn write_ledger_records(work_dir: &Path, records: &[LedgerRecord]) {
+    use std::io::Write as _;
+
     let dir = work_dir.join(LEDGER_DIR);
     std::fs::create_dir_all(&dir).unwrap();
     for record in records {
@@ -37,7 +39,6 @@ fn write_ledger_records(work_dir: &Path, records: &[LedgerRecord]) {
         let path = dir.join(ledger_file_name(year, month));
         let mut line = serde_json::to_string(record).unwrap();
         line.push('\n');
-        use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -183,6 +184,7 @@ struct SingleHarness {
 }
 
 impl SingleHarness {
+    #[allow(clippy::too_many_lines)]
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let work_dir = dir.path().to_path_buf();
@@ -326,6 +328,7 @@ impl SingleHarness {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn single_account_dashboard_earnings_and_slots_flow() {
     let h = SingleHarness::start().await;
 
@@ -494,6 +497,7 @@ async fn single_account_dashboard_earnings_and_slots_flow() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn single_account_config_secrets_and_channel_crud_flow() {
     let h = SingleHarness::start().await;
 
@@ -1040,9 +1044,11 @@ async fn repeated_config_saves_preserve_newly_saved_secrets_and_report_restart_k
     let dir = tempfile::tempdir().unwrap();
     let work_dir = dir.path().to_path_buf();
     let config_path = work_dir.join("config.json");
-    let mut initial = ConfigFile::default();
-    initial.username = String::from("tester");
-    initial.streamers = vec![String::from("alpha")];
+    let initial = ConfigFile {
+        username: String::from("tester"),
+        streamers: vec![String::from("alpha")],
+        ..ConfigFile::default()
+    };
     tm_config::save_config_file(&config_path, &initial, super::validate_web_saved_config).unwrap();
 
     let (events_tx, _) = broadcast::channel(8);

@@ -577,6 +577,7 @@ async fn login_session(client: &reqwest::Client, origin: &str) -> (String, Strin
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn v05_endpoints_origin_csrf_body_limits_and_validation() {
     let (addr, backend, stop_tx, handle) = start_rich_test_server().await;
     let client = reqwest::Client::new();
@@ -997,9 +998,9 @@ async fn static_assets_gzip_etag_and_304_not_modified() {
         assert_eq!(body_bytes.as_ref(), gz_bytes);
 
         let mut decoder = flate2::read::GzDecoder::new(body_bytes.as_ref());
-        let mut decoded = String::new();
-        std::io::Read::read_to_string(&mut decoder, &mut decoded).unwrap();
-        assert_eq!(decoded, normalized_source);
+        let mut inflated = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut inflated).unwrap();
+        assert_eq!(inflated, normalized_source);
 
         // If-None-Match matching ETag returns 304 Not Modified with security headers
         let not_mod = raw_client

@@ -1721,12 +1721,8 @@ fn redacted_config_view_strips_all_secrets_and_reports_flags_and_restart_keys() 
     assert_eq!(unset_view.secrets_set, SecretFlags::default());
 }
 
-#[test]
-fn apply_redacted_config_update_preserves_or_clears_secrets_normalizes_and_writes_backup() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("nested").join("config.json");
-
-    let on_disk = ConfigFile {
+fn sample_secret_config() -> ConfigFile {
+    ConfigFile {
         username: String::from("alice"),
         proxy: serde_json::from_value(json!(PROXY_SECRET)).unwrap(),
         discord: DiscordConfig {
@@ -1743,11 +1739,18 @@ fn apply_redacted_config_update_preserves_or_clears_secrets_normalizes_and_write
             ..WebUiConfig::default()
         },
         ..ConfigFile::default()
-    };
+    }
+}
+
+#[test]
+fn apply_redacted_config_update_preserves_secrets_normalizes_and_writes_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested").join("config.json");
+    let on_disk = sample_secret_config();
     save_config_file(&path, &on_disk, |_| Ok(())).unwrap();
     let initial_bytes = fs::read(&path).unwrap();
 
-    // Running config differs on a restart setting (`debug`), while on-disk holds the secrets.
+    // Running config differs on a restart setting (`proxy`), while on-disk holds the secrets.
     let mut running = on_disk.clone();
     running.proxy = ProxySetting::default();
 
@@ -1791,9 +1794,20 @@ fn apply_redacted_config_update_preserves_or_clears_secrets_normalizes_and_write
     assert_eq!(outcome.redacted.config["proxy"], "");
     assert!(outcome.redacted.secrets_set.proxy);
     assert_eq!(fs::read(config_backup_path(&path)).unwrap(), initial_bytes);
+}
 
-    // Explicitly clearing proxy and webhook_url clears them, while clearing password_hash with enabled=true fails.
-    let mut clear_incoming = outcome.redacted.config.clone();
+#[test]
+fn apply_redacted_config_update_clears_or_preserves_omitted_secrets_and_validates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let on_disk = sample_secret_config();
+    save_config_file(&path, &on_disk, |_| Ok(())).unwrap();
+
+    let mut running = on_disk.clone();
+    running.proxy = ProxySetting::default();
+
+    // Explicitly clearing proxy and webhook_url clears them while keeping discord intact.
+    let mut clear_incoming = redacted_config_view(&on_disk).unwrap().config;
     clear_incoming["timezone"] = json!("UTC");
     let clear_flags = SecretFlags {
         proxy: true,
@@ -1814,7 +1828,7 @@ fn apply_redacted_config_update_preserves_or_clears_secrets_normalizes_and_write
     assert!(!cleared.redacted.secrets_set.webhook_url);
     assert!(cleared.restart_keys.contains(&String::from("timezone")));
 
-    // Omitting `discord`, `webhook`, or `web_ui` sections preserves existing secrets when clear flags are false.
+    // Omitting `discord` or `web_ui` sections preserves existing secrets when clear flags are false.
     let mut partial = cleared.redacted.config.clone();
     if let Some(root) = partial.as_object_mut() {
         root.remove("discord");
@@ -1837,6 +1851,7 @@ fn apply_redacted_config_update_preserves_or_clears_secrets_normalizes_and_write
         on_disk.web_ui.password_hash
     );
 
+    // Clearing password_hash while web_ui.enabled=true fails validation without modifying disk.
     let before_invalid = fs::read(&path).unwrap();
     let clear_pw_flags = SecretFlags {
         web_ui_password_hash: true,
