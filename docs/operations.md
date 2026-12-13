@@ -520,7 +520,7 @@ docker compose run --rm -T twitch-miner --decrypt-session --data-dir /data
 
 `--decrypt-session` uses `TCPM_COOKIE_KEY_FILE` or `<data-dir>/session.key`,
 rewrites both files atomically as plaintext (`0600`), and refuses if the file is
-already plaintext or fails decryption. If you stay on 0.4.0 afterwards, set
+already plaintext or fails decryption. If you stay on 0.4.0 or later afterwards, set
 `TCPM_ALLOW_PLAINTEXT_SESSION=1` or the next start encrypts the files again.
 
 ## Diagnostics

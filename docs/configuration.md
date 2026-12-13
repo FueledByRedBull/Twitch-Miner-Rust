@@ -296,7 +296,7 @@ file.
 }
 ```
 
-## Opt-in v0.4.0 sections
+## Opt-in sections
 
 All sections below are opt-in and are never written into an existing
 `config.json` on load unless you configure them.
@@ -362,18 +362,23 @@ starts rejecting Drop claims or other GraphQL calls.
 
 ### Multi-account supervision (`accounts`)
 
-Opt-in, restart required. Lists up to 8 account IDs (`[a-z0-9_]{1,25}`). Leave
-the root `username` as the placeholder and put each account's normal
-`config.json` under `<data-dir>/accounts/<id>/config.json` (nested `accounts`
-inside an account config are rejected). Each account gets its own `cookies/`,
-`session.key`, proxy, ledger, caches, and restart backoff. Process-wide logging,
-`timezone`, and `web_ui` come from the root file. See
-[Multiple accounts](operations.md#multiple-accounts).
+Opt-in, restart required when edited by hand. Lists up to 8 account IDs
+(`[a-z0-9_]{1,25}`). Leave the root `username` as the placeholder and put each
+account's normal `config.json` under `<data-dir>/accounts/<id>/config.json`
+(nested `accounts` inside an account config are rejected). When the Web UI is
+enabled, adding a second account from the browser promotes a single-account
+directory into `accounts/<id>/` automatically with a backup and no manual
+restart. Each account gets its own `cookies/`, `session.key`, proxy, ledger,
+caches, and restart backoff. Process-wide logging, `timezone`, and `web_ui`
+come from the root file. See [Multiple accounts](operations.md#multiple-accounts).
 
 ### Local Web UI (`web_ui`)
 
 Disabled by default, restart required. Binds `127.0.0.1:8787` and requires a
-PBKDF2-HMAC-SHA256 `password_hash` generated with `--hash-web-password`.
+PBKDF2-HMAC-SHA256 `password_hash` generated with `--hash-web-password`. When
+`web_ui.enabled` is `true`, `username` may be left blank or as a placeholder so
+initial Twitch sign-in, channel management, configuration edits, and
+multi-account setup run in the browser.
 
 ```json
 "web_ui": {

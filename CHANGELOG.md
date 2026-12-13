@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.5.0 - Unreleased
+
+- The opt-in local Web UI (`web_ui`) now starts immediately on boot even before
+  Twitch authentication. When `web_ui.enabled` is `true`, `username` can be left
+  blank or as a placeholder so first-time setup finishes in the browser through
+  Twitch Device Login (with automatic username discovery) or Paste OAuth Token.
+  Expired sessions park in `needs_auth` with an in-UI Reconnect flow instead of
+  blocking on terminal prompts.
+- Full interactive Web Admin console across Overview, Channels, Drops and
+  Quests, Configuration, and Activity and Tasks: manual Watch Slot 01 and 02
+  pinning (plus Swap and Auto Priority), URL-aware channel add/remove and
+  per-channel `streamer_overrides`, redacted atomic `config.json` editing with
+  `Live` vs `Restart` key classification and write-only secret handling, and
+  interactive `1h`, `24h`, `7d`, and `30d` earnings telemetry charts.
+- Live multi-account management in the Web UI for up to 8 accounts: adding a
+  second account atomically copies and promotes a flat single-account workspace
+  (`config.json`, encrypted cookies, `session.key`, `earnings/`, caches) into
+  `accounts/<id>/` with a backup and no manual migration. Every tab, action, and
+  SSE stream scopes to the selected account (`?account=<id>`), and Manage
+  Accounts supports pause, resume, in-place reconnect, and removal with
+  optional local data deletion.
+- Embedded Web UI assets are pre-compressed with gzip at build time and served
+  with strong `ETag` and `304 Not Modified` support, SSE snapshots coalesce per
+  account within a short window with instant invalidation on mutations and auth
+  transitions, earnings reads cache against ledger file timestamps, and ledger
+  flushes batch on a 300-second interval to reduce SD-card writes.
+- HTTPS reverse-proxy support in `tm-web`: session cookies add `Secure` when
+  served over HTTPS through an allowlisted proxy host, and `/api/events` sends
+  `X-Accel-Buffering: no`.
+- Dependency updates: `tokio` 1.54.1, `hyper` 1.13.1, `reqwest` 1.12.28,
+  `rustls` 0.23.46, `serde` 1.0.230, `serde_json` 1.0.157, and `anyhow`
+  1.0.105, plus pinned CI action updates.
+
 ## 0.4.0 - Unreleased
 
 - Saved session files are now encrypted with AES-256-GCM by default. If

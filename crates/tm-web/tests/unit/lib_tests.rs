@@ -35,7 +35,7 @@ impl WebBackend for MockBackend {
         serde_json::json!({
             "schema_version": 6,
             "state": "ready",
-            "version": "0.4.0",
+            "version": "0.5.0",
             "tasks": []
         })
     }
