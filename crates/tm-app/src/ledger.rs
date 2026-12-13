@@ -211,6 +211,8 @@ fn for_each_month_file(
     Ok(())
 }
 
+const MAX_LEDGER_LINE_BYTES: usize = 64 * 1024;
+
 fn read_lines_with(
     file: File,
     summary: &mut ReadSummary,
@@ -220,8 +222,48 @@ fn read_lines_with(
     let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
+        let mut oversized = false;
+        let mut read_any = false;
+        loop {
+            let buf = match reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if buf.is_empty() {
+                if !read_any {
+                    return Ok(());
+                }
+                break;
+            }
+            read_any = true;
+            if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+                let take = nl_pos + 1;
+                if !oversized {
+                    if line.len() + take <= MAX_LEDGER_LINE_BYTES {
+                        line.extend_from_slice(&buf[..take]);
+                    } else {
+                        oversized = true;
+                        line.clear();
+                    }
+                }
+                reader.consume(take);
+                break;
+            }
+            let chunk_len = buf.len();
+            if !oversized {
+                if line.len() + chunk_len <= MAX_LEDGER_LINE_BYTES {
+                    line.extend_from_slice(buf);
+                } else {
+                    oversized = true;
+                    line.clear();
+                }
+            }
+            reader.consume(chunk_len);
+        }
+        if oversized {
+            summary.skipped_lines += 1;
+            continue;
         }
         let trimmed = line.trim_ascii();
         if trimmed.is_empty() {

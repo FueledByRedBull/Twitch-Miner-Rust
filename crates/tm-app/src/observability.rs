@@ -709,6 +709,7 @@ pub(crate) fn build_observability(
     let discord_client = DiscordClient::with_client(
         network
             .http_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?,
     );
@@ -1193,5 +1194,70 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         flip.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_observability_webhook_does_not_follow_http_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let (target_stop_tx, mut target_stop_rx) = tokio::sync::watch::channel(false);
+        let target_hits_bg = Arc::clone(&target_hits);
+        let target_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = target_stop_rx.changed() => {
+                        if changed.is_err() || *target_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = target_listener.accept() => {
+                        if let Ok((mut stream, _)) = accepted {
+                            target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let primary_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_bg = Arc::clone(&primary_hits);
+        let redirect_location = format!("http://{target_addr}/redirected");
+        let primary_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = primary_listener.accept().await {
+                primary_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {redirect_location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut config = ConfigFile::default();
+        config.webhook.url = format!("http://{primary_addr}/hook");
+        config.webhook.events = vec![String::from("DROP_CLAIM")];
+
+        let observability = build_observability(&config, &NetworkPolicy::direct()).unwrap();
+        observability
+            .send_event(DiscordEvent::DropClaim, "redirect check")
+            .await;
+
+        let _ = primary_handle.await;
+        let _ = target_stop_tx.send(true);
+        let _ = target_handle.await;
+
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
     }
 }

@@ -1071,7 +1071,7 @@ async fn repeated_config_saves_preserve_newly_saved_secrets_and_report_restart_k
     // Save 1: set both a live secret (discord webhook) and a restart-required secret (proxy).
     let mut first = backend.get_config_json().unwrap()["config"].clone();
     first["discord"]["webhook_api"] = json!("https://discord.com/api/webhooks/42/live-secret");
-    first["proxy"] = json!("http://127.0.0.1:8888");
+    first["proxy"] = json!("http://proxy.example.com:8888");
     let res1 = backend
         .update_config_json(json!({ "config": first }))
         .unwrap();
@@ -1110,7 +1110,7 @@ async fn repeated_config_saves_preserve_newly_saved_secrets_and_report_restart_k
     );
     assert_eq!(
         serde_json::to_value(&reloaded.proxy).unwrap(),
-        json!("http://127.0.0.1:8888")
+        json!("http://proxy.example.com:8888")
     );
 }
 
@@ -1857,18 +1857,30 @@ mod wave2_supervisor_tests {
             )],
         );
 
-        // Start a real local HTTP proxy for bob
+        // Start a real local HTTP proxy and verify user-supplied loopback proxy is rejected with 400 and 0 hits
         let proxy = MockHttpProxy::start().await;
         let proxy_url = format!("http://{}", proxy.addr);
-
-        // Import bob's token with copy_from="alice" and proxy -> promotes single -> multi
-        let (st, _, imp_bob) = h
+        let (st, _, ssrf_resp) = h
             .post_json(
                 "/api/auth/import-token",
                 json!({
                     "token": "oauth:bob-tok",
                     "copy_from": "alice",
                     "proxy": proxy_url
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(ssrf_resp["error"].as_str().is_some());
+        assert_eq!(proxy.hits.load(Ordering::SeqCst), 0);
+
+        // Import bob's token with copy_from="alice" (without loopback proxy) -> promotes single -> multi
+        let (st, _, imp_bob) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({
+                    "token": "oauth:bob-tok",
+                    "copy_from": "alice"
                 }),
             )
             .await;
@@ -1879,7 +1891,6 @@ mod wave2_supervisor_tests {
         assert_eq!(imp_bob["mode"], "multi");
         assert_eq!(imp_bob["promoted"], true);
         assert_eq!(imp_bob["client_id_warning"], true);
-        assert!(proxy.hits.load(Ordering::SeqCst) >= 1);
 
         // Wait for both accounts to be ready
         h.wait_for_account_state("alice", "ready").await;
@@ -1935,7 +1946,7 @@ mod wave2_supervisor_tests {
         let (st, cfg_bob) = h.get_json("/api/config?account=bob").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(cfg_bob["config"]["streamers"], json!(["shroud", "tarik"]));
-        assert_eq!(cfg_bob["secrets_set"]["proxy"], true);
+        assert_eq!(cfg_bob["secrets_set"]["proxy"], false);
 
         // Independent earnings
         let (st, earn_alice) = h.get_json("/api/earnings?range=24h&account=alice").await;
@@ -1973,6 +1984,7 @@ mod wave2_supervisor_tests {
         );
 
         // Re-auth mismatch rejects without touching cookies
+        h.hub.clear_import_cooldowns_for_test();
         let alice_cookie_path = alice_dir.join("cookies").join("alice.json");
         let before_cookies = std::fs::read(&alice_cookie_path).unwrap();
         let (st, _, mismatch_resp) = h
@@ -1988,7 +2000,18 @@ mod wave2_supervisor_tests {
             .contains("Signed in as @charlie, expected @alice"));
         assert_eq!(std::fs::read(&alice_cookie_path).unwrap(), before_cookies);
 
-        // Re-auth matching login succeeds and cleanly restarts live account back to ready
+        // Rapid consecutive import-token on the same target triggers 429 + Retry-After
+        let (st, headers, _) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "account": "alice", "token": "alice-tok" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key(RETRY_AFTER));
+
+        // Re-auth matching login succeeds after clearing test cooldown and cleanly restarts live account back to ready
+        h.hub.clear_import_cooldowns_for_test();
         let (st, _, match_resp) = h
             .post_json(
                 "/api/auth/import-token",
@@ -2067,6 +2090,11 @@ mod wave2_supervisor_tests {
             .post_json("/api/auth/import-token", json!({ "token": "bob-tok" }))
             .await;
         assert_eq!(st, StatusCode::OK);
+        let (st, headers, _) = h
+            .post_json("/api/auth/import-token", json!({ "token": "bob-tok" }))
+            .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key(RETRY_AFTER));
         h.wait_for_account_state("alice", "ready").await;
         h.wait_for_account_state("bob", "ready").await;
 
@@ -2102,6 +2130,7 @@ mod wave2_supervisor_tests {
         assert!(h.work_dir.join("accounts").join("bob").is_dir());
 
         // Re-add bob using custom id `alt_bob`, then delete with delete_data=true -> removes dir
+        h.hub.clear_import_cooldowns_for_test();
         let (st, _, _) = h
             .post_json(
                 "/api/auth/import-token",
@@ -2161,5 +2190,380 @@ mod wave2_supervisor_tests {
         let session = AuthSession::new("tester", CookieStore::new());
         session.save_to_dir(dir.path(), None).unwrap();
         assert!(dir.path().join("cookies").join("tester.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn host_configured_proxy_on_disk_routes_auth_requests_through_proxy() {
+        let proxy = MockHttpProxy::start().await;
+        let proxy_url = format!("http://{}", proxy.addr);
+        let pw_hash = sample_password_hash();
+        let mut cfg = setup_config(&pw_hash);
+        cfg.proxy = tm_config::ProxySetting::from_setting(&proxy_url);
+
+        let h = HubHarness::start_with_config(cfg).await;
+        {
+            let mut guard = h.oauth.state.lock().unwrap();
+            guard.tokens.insert(
+                String::from("alice-tok"),
+                (
+                    String::from("alice"),
+                    String::from("user-alice"),
+                    Some(String::from(tm_twitch::CLIENT_ID)),
+                ),
+            );
+        }
+
+        // Setup mode uses on-disk root_config.proxy when no req.proxy is provided
+        let (st, _, resp) = h
+            .post_json("/api/auth/import-token", json!({ "token": "alice-tok" }))
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["account_id"], "alice");
+        assert!(proxy.hits.load(Ordering::SeqCst) >= 1);
+
+        // Existing account re-auth also continues using on-disk cfg.proxy
+        let hits_before = proxy.hits.load(Ordering::SeqCst);
+        let (st, _, reauth_resp) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "account": "alice", "token": "alice-tok" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reauth_resp["login"], "alice");
+        assert!(proxy.hits.load(Ordering::SeqCst) > hits_before);
+
+        h.stop().await;
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn config_update_rejects_frozen_fields_clear_password_and_ssrf_urls_while_preserving_disk(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().to_path_buf();
+        let config_path = work_dir.join("config.json");
+        let pw_hash = sample_password_hash();
+        let mut initial = super::super::tests::sample_config(&pw_hash);
+        // Host-configured internal proxy & webhook URL already on disk
+        initial.proxy = tm_config::ProxySetting::from_setting("http://10.0.0.5:8080");
+        initial.webhook.url = String::from("http://127.0.0.1:8788/hook");
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let reload_wake = Arc::new(tokio::sync::Notify::new());
+        let now_dt = tm_domain::OffsetDateTime::UNIX_EPOCH;
+        let runtime = tm_runtime::spawn_runtime_state(tm_runtime::RuntimeState::from_config(
+            &initial, now_dt,
+        ));
+        let backend = Arc::new(AppWebBackend::single_account(
+            super::super::tests::AppWebBackendParams {
+                status_provider: Arc::new(|| json!({ "state": "ready" })),
+                runtime,
+                tokio_handle: tokio::runtime::Handle::current(),
+                work_dir,
+                config_path: config_path.clone(),
+                running_config: Arc::new(initial),
+                session_store_encrypted: true,
+                events_tx,
+                reload_wake: Some(Arc::clone(&reload_wake)),
+                drops_wake: None,
+            },
+        ));
+        let (addr, stop_tx, server_handle) = start_server(backend, &pw_hash).await;
+        let client = reqwest::Client::new();
+        let origin = format!("http://{addr}");
+        let (cookie, csrf) = login(&client, &origin).await;
+
+        let get_resp = client
+            .get(format!("{origin}/api/config"))
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let cfg_view: Value = get_resp.json().await.unwrap();
+        let base_cfg = cfg_view["config"].clone();
+        let before_disk = std::fs::read_to_string(&config_path).unwrap();
+
+        // 1. Frozen host-owned fields & clear_secrets.web_ui_password_hash must all return 400
+        let mut bad_payloads: Vec<(&str, Value)> = Vec::new();
+        {
+            let mut c = base_cfg.clone();
+            c["integrity_helper"]["enabled"] = json!(true);
+            bad_payloads.push(("integrity_helper", json!({ "config": c })));
+        }
+        {
+            let mut c = base_cfg.clone();
+            c["web_ui"]["bind"] = json!("0.0.0.0:9090");
+            bad_payloads.push(("web_ui.bind", json!({ "config": c })));
+        }
+        {
+            let mut c = base_cfg.clone();
+            c["web_ui"]["enabled"] = json!(false);
+            bad_payloads.push(("web_ui.enabled", json!({ "config": c })));
+        }
+        {
+            let mut c = base_cfg.clone();
+            c["web_ui"]["allowed_hosts"] = json!(["evil.example"]);
+            bad_payloads.push(("web_ui.allowed_hosts", json!({ "config": c })));
+        }
+        {
+            let mut c = base_cfg.clone();
+            c["web_ui"]["password_hash"] = json!(pw_hash);
+            bad_payloads.push(("web_ui.password_hash", json!({ "config": c })));
+        }
+        {
+            let mut c = base_cfg.clone();
+            c["accounts"] = json!(["extra"]);
+            bad_payloads.push(("accounts", json!({ "config": c })));
+        }
+        {
+            let mut c = base_cfg.clone();
+            c["username"] = json!("other_user");
+            bad_payloads.push(("username", json!({ "config": c })));
+        }
+        bad_payloads.push((
+            "clear_secrets.web_ui_password_hash",
+            json!({
+                "config": base_cfg.clone(),
+                "clear_secrets": { "web_ui_password_hash": true }
+            }),
+        ));
+
+        // 2. SSRF webhook.url and SSRF proxy values must all return 400
+        for bad_webhook in [
+            "http://127.0.0.1:8787",
+            "http://169.254.169.254/latest/meta-data",
+            "http://tailscale-admin",
+        ] {
+            let mut c = base_cfg.clone();
+            c["webhook"]["url"] = json!(bad_webhook);
+            bad_payloads.push((bad_webhook, json!({ "config": c })));
+        }
+        for bad_proxy in ["http://127.0.0.1:8080", "http://proxy.internal:8080"] {
+            let mut c = base_cfg.clone();
+            c["proxy"] = json!(bad_proxy);
+            bad_payloads.push((bad_proxy, json!({ "config": c })));
+        }
+
+        for (label, payload) in bad_payloads {
+            let resp = client
+                .put(format!("{origin}/api/config"))
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, &origin)
+                .header(CSRF_HEADER, &csrf)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {label}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                before_disk,
+                "disk config changed on rejected {label}"
+            );
+        }
+
+        // 3. Unrelated edit preserves untouched host-configured internal proxy & webhook.url on disk
+        let mut unrelated = base_cfg;
+        unrelated["farm_drops"] = json!(false);
+        let ok_resp = client
+            .put(format!("{origin}/api/config"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &origin)
+            .header(CSRF_HEADER, &csrf)
+            .json(&json!({ "config": unrelated }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let saved = preview_config(&config_path).unwrap().config;
+        assert!(!saved.farm_drops);
+        assert_eq!(
+            serde_json::to_value(&saved.proxy).unwrap(),
+            json!("http://10.0.0.5:8080")
+        );
+        assert_eq!(saved.webhook.url, "http://127.0.0.1:8788/hook");
+
+        let _ = stop_tx.send(true);
+        server_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auth_routes_reject_ssrf_proxies_and_throttle_import_token_per_target() {
+        let proxy = MockHttpProxy::start().await;
+        let loopback_proxy = format!("http://{}", proxy.addr);
+        let pw_hash = sample_password_hash();
+        let h = HubHarness::start_with_config(setup_config(&pw_hash)).await;
+        {
+            let mut guard = h.oauth.state.lock().unwrap();
+            guard.tokens.insert(
+                String::from("alice-tok"),
+                (
+                    String::from("alice"),
+                    String::from("user-alice"),
+                    Some(String::from(tm_twitch::CLIENT_ID)),
+                ),
+            );
+            guard.tokens.insert(
+                String::from("bob-tok"),
+                (
+                    String::from("bob"),
+                    String::from("user-bob"),
+                    Some(String::from(tm_twitch::CLIENT_ID)),
+                ),
+            );
+        }
+
+        for endpoint in ["/api/auth/device/start", "/api/auth/import-token"] {
+            for bad_proxy in [&loopback_proxy, "http://proxy.internal:8080"] {
+                let mut payload = json!({ "proxy": bad_proxy });
+                if endpoint.ends_with("import-token") {
+                    payload["token"] = json!("alice-tok");
+                }
+                let (st, _, _) = h.post_json(endpoint, payload).await;
+                assert_eq!(
+                    st,
+                    StatusCode::BAD_REQUEST,
+                    "{endpoint} should reject proxy {bad_proxy}"
+                );
+            }
+        }
+        assert_eq!(proxy.hits.load(Ordering::SeqCst), 0);
+
+        // First import on __new__ succeeds, immediate second import on __new__ hits 429 + Retry-After,
+        // while device/start on __new__ and import-token on a different target ("alice") are not locked out.
+        let (st, _, imp) = h
+            .post_json("/api/auth/import-token", json!({ "token": "alice-tok" }))
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(imp["account_id"], "alice");
+
+        let (st, headers, _) = h
+            .post_json("/api/auth/import-token", json!({ "token": "bob-tok" }))
+            .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key(RETRY_AFTER));
+
+        let (st, _, dev) = h
+            .post_json("/api/auth/device/start", json!({ "account": "alice" }))
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dev["flow"]["target"], "alice");
+
+        let (st, _, reauth) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "account": "alice", "token": "alice-tok" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reauth["login"], "alice");
+
+        let (st, headers, _) = h
+            .post_json(
+                "/api/auth/import-token",
+                json!({ "account": "alice", "token": "alice-tok" }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key(RETRY_AFTER));
+
+        h.stop().await;
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn internal_storage_and_session_key_errors_do_not_leak_paths_or_raw_errors() {
+        // 1. Corrupt session.key -> account_auth_error is sanitized without filesystem paths
+        let pw_hash = sample_password_hash();
+        let mut cfg = setup_config(&pw_hash);
+        cfg.username = String::from("alice");
+        let h = HubHarness::start_with_config(cfg).await;
+        h.wait_for_account_state("alice", "needs_auth").await;
+        let (st, _, _) = h.post_json("/api/accounts/alice/stop", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        h.wait_for_account_state("alice", "paused").await;
+
+        std::fs::write(h.work_dir.join(AUTO_KEY_FILE_NAME), b"corrupt-key-material").unwrap();
+        let cookies_dir = h.work_dir.join("cookies");
+        std::fs::create_dir_all(&cookies_dir).unwrap();
+        std::fs::write(cookies_dir.join("alice.json"), b"v1:encrypted").unwrap();
+
+        let (st, _, _) = h.post_json("/api/accounts/alice/start", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        let accts = h.wait_for_account_state("alice", "needs_auth").await;
+        let auth_err = accts["accounts"][0]["auth_error"].as_str().unwrap();
+        assert_eq!(
+            auth_err,
+            "saved session key is invalid or unreadable; sign in again"
+        );
+        let work_dir_str = h.work_dir.to_string_lossy().to_string();
+        assert!(!auth_err.contains(&work_dir_str));
+        assert!(!auth_err.contains(AUTO_KEY_FILE_NAME));
+
+        let (st, dash) = h.get_json("/api/dashboard").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            dash["dashboard"]["account_auth_error"].as_str(),
+            Some("saved session key is invalid or unreadable; sign in again")
+        );
+        h.stop().await;
+
+        // 2. ConfigError::Io on PUT /api/config returns sanitized 500 without local path or OS error
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().to_path_buf();
+        let bad_config_path = work_dir.join("config_is_dir");
+        std::fs::create_dir_all(&bad_config_path).unwrap();
+        let initial = super::super::tests::sample_config(&pw_hash);
+        let (events_tx, _) = tokio::sync::broadcast::channel(8);
+        let runtime = tm_runtime::spawn_runtime_state(tm_runtime::RuntimeState::from_config(
+            &initial,
+            tm_domain::OffsetDateTime::UNIX_EPOCH,
+        ));
+        let backend = Arc::new(AppWebBackend::single_account(
+            super::super::tests::AppWebBackendParams {
+                status_provider: Arc::new(|| json!({ "state": "ready" })),
+                runtime,
+                tokio_handle: tokio::runtime::Handle::current(),
+                work_dir: work_dir.clone(),
+                config_path: bad_config_path.clone(),
+                running_config: Arc::new(initial),
+                session_store_encrypted: true,
+                events_tx,
+                reload_wake: None,
+                drops_wake: None,
+            },
+        ));
+        let (addr, stop_tx, server_handle) = start_server(backend, &pw_hash).await;
+        let client = reqwest::Client::new();
+        let origin = format!("http://{addr}");
+        let (cookie, csrf) = login(&client, &origin).await;
+
+        let put_resp = client
+            .put(format!("{origin}/api/config"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &origin)
+            .header(CSRF_HEADER, &csrf)
+            .json(&json!({ "config": { "farm_drops": false } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let err_json: Value = put_resp.json().await.unwrap();
+        assert_eq!(err_json["error"], "internal storage error");
+        let err_text = err_json.to_string();
+        assert!(!err_text.contains(&work_dir.to_string_lossy().to_string()));
+        assert!(!err_text.contains("config_is_dir"));
+
+        let _ = stop_tx.send(true);
+        server_handle.await.unwrap();
     }
 }

@@ -172,6 +172,21 @@ pub(crate) fn cached_channel_points_24h(
     arc
 }
 
+fn earnings_error(range_key: &str, err: impl std::fmt::Display) -> WebApiError {
+    tracing::warn!(operation = "web-earnings", range = %range_key, %err, "failed to read earnings telemetry");
+    WebApiError::Internal(String::from("failed to read earnings telemetry"))
+}
+
+fn serialize_error(operation: &'static str, err: impl std::fmt::Display) -> WebApiError {
+    tracing::warn!(operation, %err, "failed to serialize web response");
+    WebApiError::Internal(String::from("failed to serialize response"))
+}
+
+fn watch_slot_error(operation: &'static str, err: impl std::fmt::Display) -> WebApiError {
+    tracing::warn!(operation, %err, "failed to update watch slots");
+    WebApiError::Internal(String::from("failed to update watch slots"))
+}
+
 pub(crate) fn cached_earnings_series_json(
     work_dir: &Path,
     cache: &Mutex<EarningsSeriesCache>,
@@ -191,7 +206,7 @@ pub(crate) fn cached_earnings_series_json(
     };
     let minute_bucket = now_unix / 60;
     let (since, until) = earnings_series_window(range_key, now_unix)
-        .map_err(|err| WebApiError::Internal(err.to_string()))?;
+        .map_err(|err| earnings_error(range_key, err))?;
     let fingerprint = ledger_fingerprint(work_dir, since, until);
     {
         let guard = lock(cache);
@@ -206,11 +221,10 @@ pub(crate) fn cached_earnings_series_json(
         if msg.contains("unsupported earnings range") {
             WebApiError::BadRequest(msg)
         } else {
-            WebApiError::Internal(msg)
+            earnings_error(range_key, err)
         }
     })?;
-    let value =
-        serde_json::to_value(series).map_err(|err| WebApiError::Internal(err.to_string()))?;
+    let value = serde_json::to_value(series).map_err(|err| serialize_error("web-earnings", err))?;
     let mut guard = lock(cache);
     guard.insert(range_key, (minute_bucket, fingerprint, value.clone()));
     Ok(value)
@@ -719,7 +733,10 @@ pub(crate) fn set_watch_slots_for_target(
     let snapshot = target
         .tokio_handle
         .block_on(runtime.web_dashboard_snapshot())
-        .map_err(|err| WebApiError::Internal(err.to_string()))?;
+        .map_err(|err| {
+            tracing::warn!(operation = "web-slots", %err, "failed to load runtime snapshot");
+            WebApiError::Internal(String::from("failed to load runtime snapshot"))
+        })?;
 
     let pins = if let Some(action) = obj.get("action").and_then(Value::as_str) {
         match action {
@@ -762,7 +779,7 @@ pub(crate) fn set_watch_slots_for_target(
     target
         .tokio_handle
         .block_on(runtime.set_manual_slot_pins(pins))
-        .map_err(|err| WebApiError::Internal(err.to_string()))
+        .map_err(|err| watch_slot_error("web-slots", err))
 }
 
 pub(crate) fn get_config_json_for_target(
@@ -770,7 +787,7 @@ pub(crate) fn get_config_json_for_target(
 ) -> Result<Value, WebApiError> {
     let cfg = load_disk_or_running_config(target)?;
     let view = redacted_config_view(&cfg).map_err(map_config_error)?;
-    serde_json::to_value(view).map_err(|err| WebApiError::Internal(err.to_string()))
+    serde_json::to_value(view).map_err(|err| serialize_error("web-config", err))
 }
 
 pub(crate) fn update_config_json_for_target(
@@ -875,7 +892,7 @@ pub(crate) fn remove_channel_for_target(
         let pins = target
             .tokio_handle
             .block_on(runtime.manual_slot_pins())
-            .map_err(|err| WebApiError::Internal(err.to_string()))?;
+            .map_err(|err| watch_slot_error("web-channels", err))?;
         if pins.iter().any(|pin| {
             pin.as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(&login))
@@ -884,7 +901,7 @@ pub(crate) fn remove_channel_for_target(
             target
                 .tokio_handle
                 .block_on(runtime.set_manual_slot_pins(cleared))
-                .map_err(|err| WebApiError::Internal(err.to_string()))?;
+                .map_err(|err| watch_slot_error("web-channels", err))?;
         }
     }
 
@@ -942,7 +959,7 @@ pub(crate) fn update_channel_override_for_target(
         Value::Null
     } else {
         let value = serde_json::to_value(&override_cfg)
-            .map_err(|err| WebApiError::Internal(err.to_string()))?;
+            .map_err(|err| serialize_error("web-channels", err))?;
         cfg.streamer_overrides.insert(login.clone(), override_cfg);
         value
     };
@@ -1001,18 +1018,19 @@ pub(crate) fn map_config_error(error: ConfigError) -> WebApiError {
     match error {
         ConfigError::InvalidConfig(err) => WebApiError::BadRequest(err.to_string()),
         ConfigError::Validation(msg) => WebApiError::BadRequest(msg),
-        ConfigError::Io(err) => WebApiError::Internal(err.to_string()),
+        ConfigError::Io(err) => {
+            tracing::warn!(operation = "web-config", %err, "config storage I/O error");
+            WebApiError::Internal(String::from("internal storage error"))
+        }
     }
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-#[allow(clippy::struct_excessive_bools)]
 struct PartialSecretFlags {
     proxy: bool,
     discord_webhook_api: bool,
     webhook_url: bool,
-    web_ui_password_hash: bool,
 }
 
 impl From<PartialSecretFlags> for SecretFlags {
@@ -1021,7 +1039,7 @@ impl From<PartialSecretFlags> for SecretFlags {
             proxy: flags.proxy,
             discord_webhook_api: flags.discord_webhook_api,
             webhook_url: flags.webhook_url,
-            web_ui_password_hash: flags.web_ui_password_hash,
+            web_ui_password_hash: false,
         }
     }
 }

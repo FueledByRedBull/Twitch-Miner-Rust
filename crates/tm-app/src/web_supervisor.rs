@@ -3,6 +3,7 @@
 //! promotes single-account workspaces to multi-account on demand, and
 //! supervises each account's `tm_runtime::RuntimeHandle` independently.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -127,6 +128,7 @@ struct AuthFlowStore {
     next_flow_id: u64,
     flows: BTreeMap<String, ActiveAuthFlow>,
     cooldowns: BTreeMap<String, StdInstant>,
+    import_cooldowns: BTreeMap<String, StdInstant>,
 }
 
 struct AggregatePublisherHandle {
@@ -1365,8 +1367,8 @@ impl WebControlHub {
         let (network, include_predictions) = self.validate_auth_inputs(&req)?;
         self.enforce_cooldown_and_cancel_pending(&target_key)?;
 
-        let http_client = build_http_client(&network)
-            .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+        let http_client =
+            build_http_client(&network).map_err(|err| http_client_setup_error("auth", err))?;
         let auth_client = TwitchAuthClient::with_client_and_endpoints(
             http_client.clone(),
             self.auth_endpoints.clone(),
@@ -1454,6 +1456,31 @@ impl WebControlHub {
         Ok(())
     }
 
+    fn enforce_import_cooldown(&self, target_key: &str) -> Result<(), tm_web::WebApiError> {
+        let mut store = lock(&self.auth_flows);
+        if let Some(&last_started) = store.import_cooldowns.get(target_key) {
+            let elapsed = last_started.elapsed();
+            if elapsed < DEVICE_AUTH_COOLDOWN {
+                let retry_after_seconds = DEVICE_AUTH_COOLDOWN
+                    .saturating_sub(elapsed)
+                    .as_secs()
+                    .max(1);
+                return Err(tm_web::WebApiError::RateLimited {
+                    retry_after_seconds,
+                });
+            }
+        }
+        store
+            .import_cooldowns
+            .insert(target_key.to_string(), StdInstant::now());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_import_cooldowns_for_test(&self) {
+        lock(&self.auth_flows).import_cooldowns.clear();
+    }
+
     fn register_auth_flow(
         &self,
         target_key: &str,
@@ -1536,9 +1563,11 @@ impl WebControlHub {
             .as_deref()
             .ok_or_else(|| tm_web::WebApiError::BadRequest(String::from("token is required")))?;
         let (network, _) = self.validate_auth_inputs(&req)?;
+        let target_key = req.account.as_deref().unwrap_or(NEW_ACCOUNT_TARGET);
+        self.enforce_import_cooldown(target_key)?;
 
-        let http_client = build_http_client(&network)
-            .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+        let http_client =
+            build_http_client(&network).map_err(|err| http_client_setup_error("auth", err))?;
         let auth_client =
             TwitchAuthClient::with_client_and_endpoints(http_client, self.auth_endpoints.clone());
         let device_id = generate_device_id();
@@ -1563,7 +1592,6 @@ impl WebControlHub {
             )
             .await?;
 
-        let target_key = req.account.as_deref().unwrap_or(NEW_ACCOUNT_TARGET);
         self.cancel_pending_flow_for_target(target_key);
 
         Ok(serde_json::json!({
@@ -1592,6 +1620,9 @@ impl WebControlHub {
                     "account {target_id:?} not found"
                 )));
             };
+            if let Some(proxy_raw) = req.proxy.as_deref() {
+                tm_config::validate_web_proxy_url(proxy_raw).map_err(map_config_error)?;
+            }
             let cfg = preview_config(&entry.paths.config_path)
                 .map_or_else(|_| ConfigFile::default(), |p| p.config);
             let network = cfg.proxy.network_policy().map_err(map_config_error)?;
@@ -1640,6 +1671,7 @@ impl WebControlHub {
         drop(accounts);
 
         let network = if let Some(proxy_raw) = req.proxy.as_deref() {
+            tm_config::validate_web_proxy_url(proxy_raw).map_err(map_config_error)?;
             ProxySetting::from_setting(proxy_raw)
                 .network_policy()
                 .map_err(map_config_error)?
@@ -1906,8 +1938,9 @@ impl WebControlHub {
             tm_config::scaffold_new_account_config(template_cfg.as_ref(), &validation.login, proxy)
                 .map_err(map_config_error)?;
         let new_paths = self.root_paths.account(&new_id);
-        tm_fs::create_private_dir(&new_paths.work_dir)
-            .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+        tm_fs::create_private_dir(&new_paths.work_dir).map_err(|err| {
+            internal_storage_error("auth", "failed to create account directory", err)
+        })?;
         save_config_file(
             &new_paths.config_path,
             &new_cfg,
@@ -2283,19 +2316,45 @@ fn map_auth_validation_error(err: &AuthClientError) -> tm_web::WebApiError {
     }
 }
 
+fn http_client_setup_error(
+    operation: &'static str,
+    err: impl std::fmt::Display,
+) -> tm_web::WebApiError {
+    tracing::warn!(operation, %err, "HTTP client setup failed");
+    tm_web::WebApiError::Internal(String::from("HTTP client setup failed"))
+}
+
+fn internal_storage_error(
+    operation: &'static str,
+    context: &'static str,
+    err: impl std::fmt::Display,
+) -> tm_web::WebApiError {
+    tracing::warn!(operation, %err, "{context}");
+    tm_web::WebApiError::Internal(String::from("internal storage error"))
+}
+
+fn logged_account_id(anonymize: bool, account_id: &str) -> Cow<'_, str> {
+    if anonymize {
+        Cow::Owned(anonymized_key("account", account_id))
+    } else {
+        Cow::Borrowed(account_id)
+    }
+}
+
 fn save_authenticated_session(
     work_dir: &Path,
     username: &str,
     tokens: &IssuedTokens,
     validation: &LoginValidation,
 ) -> Result<bool, tm_web::WebApiError> {
-    tm_fs::create_private_dir(work_dir)
-        .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+    tm_fs::create_private_dir(work_dir).map_err(|err| {
+        internal_storage_error("auth", "failed to prepare session directory", err)
+    })?;
     let (session_key, key_source) =
         load_session_key_for(work_dir, username, KeyAccess::CreateIfMissing, |message| {
             tracing::warn!(operation = "auth", "{message}");
         })
-        .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+        .map_err(|err| internal_storage_error("auth", "failed to load session key", err))?;
 
     let mut session = AuthSession::new(username, CookieStore::new());
     session.set_auth_token(&tokens.access_token);
@@ -2306,7 +2365,7 @@ fn save_authenticated_session(
     session.set_scopes(&validation.scopes);
     session
         .save_to_dir(work_dir, session_key.as_ref())
-        .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+        .map_err(|err| internal_storage_error("auth", "failed to save session", err))?;
 
     Ok(session_key.is_some() && !matches!(key_source, SessionKeySource::PlaintextOptOut))
 }
@@ -2322,7 +2381,13 @@ fn remove_single_account_cookies(
         match std::fs::remove_file(&candidate) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(tm_web::WebApiError::Internal(err.to_string())),
+            Err(err) => {
+                return Err(internal_storage_error(
+                    "auth",
+                    "failed to remove saved session file",
+                    err,
+                ));
+            }
         }
     }
     Ok(())
@@ -2505,9 +2570,11 @@ async fn supervise_managed_account(
                 let exit_class = match result {
                     Ok(()) => String::from("unexpected-exit"),
                     Err(error) => {
+                        let anonymize = read_lock(&hub.root_config).privacy.anonymize_logs;
+                        let logged_account = logged_account_id(anonymize, &account_id);
                         tracing::warn!(
                             operation = "web-supervisor",
-                            account = %account_id,
+                            account = %logged_account,
                             %error,
                             "supervised account exited; scheduling restart"
                         );
@@ -2572,18 +2639,29 @@ async fn run_managed_account_once(
         Err(err) => return AccountAttemptOutcome::Exited(Err(err.into())),
     };
     let net_status = NetworkStatus::from(&network);
+    let anonymize_logs =
+        config.privacy.anonymize_logs || read_lock(&hub.root_config).privacy.anonymize_logs;
+    let logged_account = logged_account_id(anonymize_logs, account_id);
     let (session_key, key_source) = match load_session_key_for(
         &account_paths.work_dir,
         &username,
         KeyAccess::ReadOnly,
-        |message| tracing::warn!(operation = "auth", account = %account_id, "{message}"),
+        |message| tracing::warn!(operation = "auth", account = %logged_account, "{message}"),
     ) {
         Ok(res) => res,
         Err(err) => {
             if err.downcast_ref::<SessionKeyError>().is_some() {
+                tracing::warn!(
+                    operation = "auth",
+                    account = %logged_account,
+                    %err,
+                    "saved session key is invalid or unreadable"
+                );
                 return AccountAttemptOutcome::NeedsAuth {
                     username,
-                    auth_error: Some(err.to_string()),
+                    auth_error: Some(String::from(
+                        "saved session key is invalid or unreadable; sign in again",
+                    )),
                 };
             }
             return AccountAttemptOutcome::Exited(Err(err));
@@ -2633,12 +2711,32 @@ async fn run_managed_account_once(
             };
         }
         Err(err) => {
-            if err.downcast_ref::<AuthSessionError>().is_some()
-                || err.downcast_ref::<SessionKeyError>().is_some()
-            {
+            if err.downcast_ref::<SessionKeyError>().is_some() {
+                tracing::warn!(
+                    operation = "auth",
+                    account = %logged_account,
+                    %err,
+                    "saved session key is invalid or unreadable"
+                );
                 return AccountAttemptOutcome::NeedsAuth {
                     username,
-                    auth_error: Some(err.to_string()),
+                    auth_error: Some(String::from(
+                        "saved session key is invalid or unreadable; sign in again",
+                    )),
+                };
+            }
+            if err.downcast_ref::<AuthSessionError>().is_some() {
+                tracing::warn!(
+                    operation = "auth",
+                    account = %logged_account,
+                    %err,
+                    "saved session is expired or unreadable"
+                );
+                return AccountAttemptOutcome::NeedsAuth {
+                    username,
+                    auth_error: Some(String::from(
+                        "saved session is expired or unreadable; sign in again",
+                    )),
                 };
             }
             return AccountAttemptOutcome::Exited(Err(err));
@@ -2746,24 +2844,56 @@ fn migrate_earnings_ledger_dir(
         return Ok(());
     }
     let dst_dir = dst_root.join(crate::ledger::LEDGER_DIR);
-    tm_fs::create_private_dir(&dst_dir)
-        .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
-    let entries = std::fs::read_dir(&src_dir)
-        .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+    tm_fs::create_private_dir(&dst_dir).map_err(|err| {
+        internal_storage_error(
+            "web-supervisor",
+            "failed to create migrated earnings directory",
+            err,
+        )
+    })?;
+    let entries = std::fs::read_dir(&src_dir).map_err(|err| {
+        internal_storage_error(
+            "web-supervisor",
+            "failed to read earnings directory for migration",
+            err,
+        )
+    })?;
     for entry_res in entries {
-        let entry = entry_res.map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+        let entry = entry_res.map_err(|err| {
+            internal_storage_error(
+                "web-supervisor",
+                "failed to inspect earnings entry for migration",
+                err,
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|err| {
+            internal_storage_error(
+                "web-supervisor",
+                "failed to read earnings entry type for migration",
+                err,
+            )
+        })?;
         if file_type.is_symlink() || !file_type.is_file() {
             continue;
         }
         let dst_file = dst_dir.join(entry.file_name());
         if !dst_file.exists() {
-            let bytes = std::fs::read(entry.path())
-                .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
-            tm_fs::write_private_atomic(&dst_file, &bytes, tm_fs::Durability::File)
-                .map_err(|err| tm_web::WebApiError::Internal(err.to_string()))?;
+            let bytes = std::fs::read(entry.path()).map_err(|err| {
+                internal_storage_error(
+                    "web-supervisor",
+                    "failed to read earnings file for migration",
+                    err,
+                )
+            })?;
+            tm_fs::write_private_atomic(&dst_file, &bytes, tm_fs::Durability::File).map_err(
+                |err| {
+                    internal_storage_error(
+                        "web-supervisor",
+                        "failed to write migrated earnings file",
+                        err,
+                    )
+                },
+            )?;
         }
     }
     let _ = std::fs::remove_dir_all(&src_dir);

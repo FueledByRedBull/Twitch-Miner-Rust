@@ -427,3 +427,28 @@ fn read_range_borrowed_borrows_unescaped_fields_and_handles_escapes_and_torn_lin
         ]
     );
 }
+
+#[test]
+fn oversized_ledger_lines_over_64_kib_are_skipped_without_affecting_following_records() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(LEDGER_DIR)).unwrap();
+    let path = dir.path().join(LEDGER_DIR).join("2026-11.jsonl");
+
+    // 128 KiB corrupt line without newline at EOF -> skipped cleanly.
+    let oversized_no_nl = vec![b'x'; 128 * 1024];
+    fs::write(&path, &oversized_no_nl).unwrap();
+    let (records, summary) = visit_all(dir.path(), FIRST_OF_NOVEMBER, FIRST_OF_NOVEMBER + 100);
+    assert!(records.is_empty());
+    assert_eq!(summary.skipped_lines, 1);
+
+    // 128 KiB corrupt line followed by newline and a valid record -> skips oversized, parses valid.
+    let valid = record(FIRST_OF_NOVEMBER + 15, "alice", "CLAIM", 75);
+    let mut contents = oversized_no_nl;
+    contents.push(b'\n');
+    contents.extend_from_slice(&valid.encode().unwrap());
+    fs::write(&path, &contents).unwrap();
+
+    let (records, summary) = visit_all(dir.path(), FIRST_OF_NOVEMBER, FIRST_OF_NOVEMBER + 100);
+    assert_eq!(summary.skipped_lines, 1);
+    assert_eq!(records, vec![valid]);
+}
