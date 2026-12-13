@@ -1604,7 +1604,7 @@ fn validate_nested_object(value: &Value, parent: &str, key: &str) -> Result<(), 
     };
     if parent_value
         .get(key)
-        .is_some_and(|nested_value| !nested_value.is_object())
+        .is_some_and(|nested_value| !nested_value.is_object() && !nested_value.is_null())
     {
         return Err(ConfigError::Validation(format!(
             "config.{parent}.{key} must be a JSON object"
@@ -1640,7 +1640,7 @@ fn validate_streamer_override_shapes(value: &Value) -> Result<(), ConfigError> {
         if let Some(bet) = override_object.get("bet").and_then(Value::as_object) {
             if bet
                 .get("filter_condition")
-                .is_some_and(|filter| !filter.is_object())
+                .is_some_and(|filter| !filter.is_object() && !filter.is_null())
             {
                 return Err(ConfigError::Validation(format!(
                     "config.streamer_overrides.{login}.bet.filter_condition must be a JSON object"

@@ -367,14 +367,13 @@ pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
 
     let web_task = if root.config.web_ui.enabled {
         let status_fn = Arc::clone(&compute_aggregate);
-        let backend: Arc<dyn tm_web::WebBackend> = Arc::new(crate::web::AppWebBackend::new(
-            Arc::new(move || {
-                serde_json::to_value(status_fn()).unwrap_or_else(|_| serde_json::json!({}))
-            }),
-            web_events_tx.clone(),
-            None,
-            None,
-        ));
+        let backend: Arc<dyn tm_web::WebBackend> =
+            Arc::new(crate::web::AppWebBackend::multi_account(
+                Arc::new(move || {
+                    serde_json::to_value(status_fn()).unwrap_or_else(|_| serde_json::json!({}))
+                }),
+                web_events_tx.clone(),
+            ));
         crate::web::spawn_web_ui_task(&root.config.web_ui, backend, None, stop_rx.clone())?
     } else {
         None

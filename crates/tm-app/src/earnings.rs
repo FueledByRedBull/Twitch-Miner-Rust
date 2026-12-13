@@ -396,8 +396,6 @@ pub(crate) fn print_earnings(
     Ok(())
 }
 
-// Wired by the web dashboard API in web.rs.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EarningsBucket {
     pub(crate) ts_unix: u64,
@@ -410,8 +408,6 @@ pub(crate) struct EarningsBucket {
     pub(crate) total: i64,
 }
 
-// Wired by the web dashboard API in web.rs.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct EarningsSeries {
     pub(crate) range: String,
@@ -476,8 +472,6 @@ impl SeriesRange {
     }
 }
 
-// Wired by the web dashboard API in web.rs.
-#[allow(dead_code)]
 pub(crate) fn earnings_series(
     work_dir: &Path,
     range: &str,
@@ -549,8 +543,6 @@ pub(crate) fn earnings_series(
     })
 }
 
-// Wired by the web dashboard API in web.rs.
-#[allow(dead_code)]
 pub(crate) fn channel_points_24h(work_dir: &Path, now_unix: u64) -> Result<BTreeMap<String, i64>> {
     let since = now_unix.saturating_sub(SECONDS_PER_DAY);
     let until = now_unix.saturating_add(1);

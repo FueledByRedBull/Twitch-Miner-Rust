@@ -461,6 +461,7 @@ pub(crate) struct PreparedMiner {
     auth_token: String,
     user_id: Option<String>,
     prediction_eventsub_authorized: bool,
+    session_store_encrypted: bool,
     twitch: Arc<TwitchClient>,
     streak_cache: StreakCache,
     state: tm_runtime::RuntimeState,
@@ -522,6 +523,7 @@ pub(crate) async fn prepare_miner_for_account(
         &observability,
     )
     .await?;
+    let mut session_store_encrypted = session_key.is_some();
     if key_source == SessionKeySource::None {
         let (auto_key, _) = load_session_key_for(
             &active_paths.work_dir,
@@ -531,6 +533,7 @@ pub(crate) async fn prepare_miner_for_account(
         )?;
         if let Some(auto_key) = auto_key.as_ref() {
             session.save_to_dir(&active_paths.work_dir, Some(auto_key))?;
+            session_store_encrypted = true;
         }
     }
     let auth_token = session
@@ -614,6 +617,7 @@ pub(crate) async fn prepare_miner_for_account(
         auth_token,
         user_id,
         prediction_eventsub_authorized,
+        session_store_encrypted,
         twitch,
         streak_cache,
         state,
@@ -643,6 +647,7 @@ where
         auth_token,
         user_id,
         prediction_eventsub_authorized,
+        session_store_encrypted,
         twitch,
         streak_cache,
         state,
@@ -699,17 +704,25 @@ where
     if let Some(events_tx) = web_events_tx {
         let status_reader = status.clone();
         let drops_active = tasks.drop.is_some();
-        let backend: Arc<dyn tm_web::WebBackend> = Arc::new(web::AppWebBackend::new(
-            Arc::new(move || {
-                status_reader
-                    .build_status(status::unix_now_infallible())
-                    .ok()
-                    .and_then(|snapshot| serde_json::to_value(snapshot).ok())
-                    .unwrap_or_else(|| serde_json::json!({}))
-            }),
-            events_tx,
-            reload_wake,
-            if drops_active { drops_wake } else { None },
+        let backend: Arc<dyn tm_web::WebBackend> = Arc::new(web::AppWebBackend::single_account(
+            web::AppWebBackendParams {
+                status_provider: Arc::new(move || {
+                    status_reader
+                        .build_status(status::unix_now_infallible())
+                        .ok()
+                        .and_then(|snapshot| serde_json::to_value(snapshot).ok())
+                        .unwrap_or_else(|| serde_json::json!({}))
+                }),
+                runtime: runtime.clone(),
+                tokio_handle: tokio::runtime::Handle::current(),
+                work_dir: active_paths.work_dir.clone(),
+                config_path: active_paths.config_path.clone(),
+                running_config: Arc::new(config.clone()),
+                session_store_encrypted,
+                events_tx,
+                reload_wake,
+                drops_wake: if drops_active { drops_wake } else { None },
+            },
         ));
         tasks.web_ui = web::spawn_web_ui_task(&config.web_ui, backend, Some(health), stop_rx)?;
     }
