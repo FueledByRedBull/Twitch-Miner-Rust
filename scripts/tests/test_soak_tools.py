@@ -3,9 +3,12 @@ import contextlib
 import datetime as dt
 import importlib.util
 import io
+import itertools
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -152,6 +155,180 @@ class SoakToolTests(unittest.TestCase):
         ]:
             with self.subTest(name):
                 self.assertFalse(START.earning(dict(ready, **changes)))
+
+    def test_validate_collector_unit_accepts_valid_and_rejects_unsafe_values(self):
+        for valid in ("twitch-miner-soak", "soak_1.service", "a"):
+            with self.subTest(valid=valid):
+                self.assertEqual(START.validate_collector_unit(valid), valid)
+        for invalid in ("../evil", "foo..bar", "..", ".", "a/b", "a\\b",
+                        "--root=/tmp", "-x", "foo bar", "foo;id", "foo@bar", "   ", ""):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    START.validate_collector_unit(invalid)
+
+    def test_start_main_rejects_invalid_collector_unit_before_anchor_or_checkpoint(self):
+        revision = "abcdef0" + "0" * 33
+        image = "repo/miner@sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as folder:
+            evidence = Path(folder) / f"soak-{revision[:7]}"
+            evidence.mkdir()
+            for bad_unit in ("--root=/tmp", "   ", "../evil"):
+                with self.subTest(bad_unit=bad_unit):
+                    env = {k: v for k, v in os.environ.items() if k != "SOAK_COLLECTOR_UNIT"}
+                    env["SOAK_COLLECTOR_UNIT"] = bad_unit
+                    with mock.patch.dict(os.environ, env, clear=True), \
+                            mock.patch.object(sys, "argv", ["soak_start.py", str(evidence), image, revision]), \
+                            mock.patch.object(START.subprocess, "run") as run_mock:
+                        with self.assertRaises(ValueError):
+                            START.main()
+                    run_mock.assert_not_called()
+                    self.assertFalse((evidence / "soak-anchor.json").exists())
+                    self.assertFalse((evidence / "anchor-prerequisites.json").exists())
+
+    def test_select_egress_networks_single_network_skips_network_inspect(self):
+        networks = {"miner_net": {"Aliases": ["twitch-miner"]}}
+        env = {k: v for k, v in os.environ.items() if k != "SOAK_EGRESS_NETWORK"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(INJECT, "run", side_effect=AssertionError("unexpected docker call")):
+            selected = INJECT.select_egress_networks(networks)
+        self.assertEqual(selected, [("miner_net", {"Aliases": ["twitch-miner"]})])
+
+    def test_select_egress_networks_dual_network_and_main_cuts_only_egress(self):
+        networks = {
+            "miner_net": {"Aliases": ["twitch-miner"]},
+            "miner_admin": {"Aliases": ["miner-admin"]},
+        }
+        calls = []
+
+        def fake_run(*args, **_):
+            calls.append(args)
+            if args[-3:] == ("network", "inspect", "miner_net"):
+                out = json.dumps([{"Name": "miner_net", "Internal": False}])
+            elif args[-3:] == ("network", "inspect", "miner_admin"):
+                out = json.dumps([{"Name": "miner_admin", "Internal": True}])
+            elif args[-2:] == ("inspect", INJECT.CONTAINER):
+                out = json.dumps([{"RestartCount": 0, "NetworkSettings": {"Networks": networks}}])
+            elif "--health" in args:
+                out = ""
+            elif "--status" in args:
+                out = json.dumps({
+                    "tasks": [{"consecutive_failures": 0}],
+                    "eventsub": {"verified": True, "active_subscriptions": 1, "planned_subscriptions": 1},
+                    "pubsub": {"total_topics": 1, "capabilities": [{"acknowledged_topics": 1}]},
+                    "watch_slots": [{"selected": True, "last_server_confirmed_points_unix": 2005}],
+                })
+            else:
+                out = ""
+            return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        env = {k: v for k, v in os.environ.items() if k != "SOAK_EGRESS_NETWORK"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(INJECT, "run", side_effect=fake_run):
+            self.assertEqual(INJECT.select_egress_networks(networks),
+                             [("miner_net", {"Aliases": ["twitch-miner"]})])
+
+        calls.clear()
+        with tempfile.TemporaryDirectory() as folder:
+            evidence = Path(folder)
+            (evidence / "soak-anchor.json").write_text("{}", encoding="utf-8")
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(INJECT, "run", side_effect=fake_run), \
+                    mock.patch.object(INJECT.time, "sleep"), \
+                    mock.patch.object(INJECT.time, "monotonic", side_effect=itertools.count(100.0, 5.0)), \
+                    mock.patch.object(INJECT.time, "time", return_value=2000.0), \
+                    mock.patch.object(sys, "argv", ["soak_inject_failure.py", str(evidence), "10"]), \
+                    contextlib.redirect_stdout(stdout):
+                with self.assertRaises(SystemExit) as ctx:
+                    INJECT.main()
+            self.assertEqual(ctx.exception.code, 0)
+            summary = json.loads((evidence / "injected-failure-summary.json").read_text(encoding="utf-8"))
+            events = {entry["stage"]: entry for entry in (
+                json.loads(line) for line in (evidence / "injected-failure.jsonl").read_text(encoding="utf-8").splitlines()
+            )}
+
+        self.assertEqual(summary["result"], "pass")
+        self.assertEqual(summary["injected_failures"], 1)
+        self.assertEqual(summary["recovered_failures"], 1)
+        self.assertEqual(summary["container_restarts"], 0)
+        self.assertEqual(events["disconnected"]["networks"], ["miner_net"])
+        self.assertEqual(events["reconnected"]["networks"], ["miner_net"])
+        disconnect_calls = [c for c in calls if "disconnect" in c]
+        connect_calls = [c for c in calls if "connect" in c]
+        expected_disconnect = tuple(INJECT.docker_cmd("network", "disconnect", "miner_net", INJECT.CONTAINER))
+        expected_connect = tuple(INJECT.docker_cmd("network", "connect", "--alias", "twitch-miner", "miner_net", INJECT.CONTAINER))
+        self.assertEqual(disconnect_calls, [expected_disconnect])
+        self.assertEqual(connect_calls, [expected_connect])
+        self.assertFalse(any("miner_admin" in c and ("disconnect" in c or "connect" in c) for c in calls))
+
+    def test_select_egress_networks_rejects_empty_and_all_internal_networks(self):
+        env = {k: v for k, v in os.environ.items() if k != "SOAK_EGRESS_NETWORK"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(AssertionError):
+                INJECT.select_egress_networks({})
+            networks = {"admin_a": {"Aliases": []}, "admin_b": {"Aliases": []}}
+            internal_only = types.SimpleNamespace(returncode=0, stdout=json.dumps([{"Internal": True}]), stderr="")
+            with mock.patch.object(INJECT, "run", return_value=internal_only):
+                with self.assertRaises(AssertionError):
+                    INJECT.select_egress_networks(networks)
+
+    def test_select_egress_networks_env_override(self):
+        networks = {
+            "miner_net": {"Aliases": ["twitch-miner"]},
+            "miner_admin": {"Aliases": ["miner-admin"]},
+        }
+        with mock.patch.dict(os.environ, {"SOAK_EGRESS_NETWORK": "miner_admin"}), \
+                mock.patch.object(INJECT, "run", side_effect=AssertionError("unexpected inspect")):
+            selected = INJECT.select_egress_networks(networks)
+        self.assertEqual(selected, [("miner_admin", {"Aliases": ["miner-admin"]})])
+
+        with mock.patch.dict(os.environ, {"SOAK_EGRESS_NETWORK": "missing_net"}):
+            with self.assertRaises(AssertionError):
+                INJECT.select_egress_networks(networks)
+
+    def test_inject_main_reconnects_already_disconnected_network_on_second_disconnect_failure(self):
+        networks = {"net_a": {"Aliases": ["alias-a"]}, "net_b": {"Aliases": ["alias-b"]}}
+        calls = []
+
+        def fake_run(*args, **_):
+            calls.append(args)
+            if args[-3:] == ("network", "inspect", "net_a") or args[-3:] == ("network", "inspect", "net_b"):
+                out = json.dumps([{"Internal": False}])
+            elif args[-2:] == ("inspect", INJECT.CONTAINER):
+                out = json.dumps([{"RestartCount": 0, "NetworkSettings": {"Networks": networks}}])
+            elif "--health" in args:
+                out = ""
+            elif "--status" in args:
+                out = json.dumps({
+                    "tasks": [{"consecutive_failures": 0}],
+                    "eventsub": {"verified": True, "active_subscriptions": 1, "planned_subscriptions": 1},
+                    "pubsub": {"total_topics": 1, "capabilities": [{"acknowledged_topics": 1}]},
+                    "watch_slots": [{"selected": True, "last_server_confirmed_points_unix": 2005}],
+                })
+            elif "disconnect" in args and "net_b" in args:
+                raise RuntimeError("disconnect net_b failed")
+            else:
+                out = ""
+            return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        env = {k: v for k, v in os.environ.items() if k != "SOAK_EGRESS_NETWORK"}
+        with tempfile.TemporaryDirectory() as folder:
+            evidence = Path(folder)
+            (evidence / "soak-anchor.json").write_text("{}", encoding="utf-8")
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(INJECT, "run", side_effect=fake_run), \
+                    mock.patch.object(INJECT.time, "sleep"), \
+                    mock.patch.object(INJECT.time, "monotonic", side_effect=itertools.count(100.0, 5.0)), \
+                    mock.patch.object(INJECT.time, "time", return_value=2000.0), \
+                    mock.patch.object(sys, "argv", ["soak_inject_failure.py", str(evidence), "10"]):
+                with self.assertRaisesRegex(RuntimeError, "disconnect net_b failed"):
+                    INJECT.main()
+            events = [json.loads(line) for line in (evidence / "injected-failure.jsonl").read_text(encoding="utf-8").splitlines()]
+
+        connect_calls = [c for c in calls if "connect" in c]
+        self.assertEqual(connect_calls, [tuple(INJECT.docker_cmd("network", "connect", "--alias", "alias-a", "net_a", INJECT.CONTAINER))])
+        self.assertEqual(events[-1]["stage"], "reconnected")
+        self.assertEqual(events[-1]["networks"], ["net_a"])
 
 
 if __name__ == "__main__":
