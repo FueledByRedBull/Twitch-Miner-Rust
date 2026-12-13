@@ -47,7 +47,7 @@ def main():
     assert re.fullmatch(r'[0-9a-f]{40}', revision), 'revision must be a full commit SHA'
     assert re.fullmatch(r'[a-z0-9./_-]+@sha256:[0-9a-f]{64}', image), 'image must be digest-pinned'
     assert evidence.is_dir() and revision[:7] in evidence.name, 'evidence directory must name the short revision'
-    os.umask(0o077)
+    os.umask(0o027 if hasattr(os, 'geteuid') and os.geteuid() == 0 else 0o077)
     assert not (evidence / 'soak-anchor.json').exists(), 'anchor already exists'
     for attempt in range(48):
         result = subprocess.run([sys.executable, str(CHECKER)], capture_output=True, text=True, timeout=55)
@@ -79,7 +79,13 @@ def main():
     unit = os.environ.get('SOAK_COLLECTOR_UNIT')
     if unit:
         collector = f'{unit}@{evidence.name}.service'
-        subprocess.run(['systemctl', '--user', 'enable', '--now', collector], check=True)
+        if Path(f'/etc/systemd/system/{unit}@.service').is_file():
+            cmd = ['systemctl', 'enable', '--now', collector]
+            if hasattr(os, 'geteuid') and os.geteuid() != 0:
+                cmd = ['sudo', '-n', *cmd]
+        else:
+            cmd = ['systemctl', '--user', 'enable', '--now', collector]
+        subprocess.run(cmd, check=True)
     else:
         with (evidence / 'collector-output.log').open('x') as output:
             collector = subprocess.Popen([sys.executable, str(COLLECTOR), str(evidence / 'soak-anchor.json'), str(CHECKER)],

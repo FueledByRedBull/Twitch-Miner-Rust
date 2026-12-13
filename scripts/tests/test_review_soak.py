@@ -399,6 +399,20 @@ class SoakReviewTests(unittest.TestCase):
                                       current=sample(90, health="unhealthy")), previous)
         self.assertEqual(result["findings"]["health"]["first_utc"], sample(30)["utc"])
 
+    def test_docker_cmd_falls_back_to_non_interactive_sudo_when_socket_is_restricted(self):
+        with mock.patch.dict("os.environ", {"SOAK_DOCKER_SUDO": "1"}):
+            self.assertEqual(REVIEW.docker_cmd("stats", "c"), ["sudo", "-n", "docker", "stats", "c"])
+        with mock.patch.dict("os.environ", {"SOAK_DOCKER_SUDO": "0"}):
+            self.assertEqual(REVIEW.docker_cmd("stats", "c"), ["docker", "stats", "c"])
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(REVIEW.os, "geteuid", create=True, return_value=1000), \
+                mock.patch.object(REVIEW.os, "access", return_value=False):
+            self.assertEqual(REVIEW.docker_cmd("stats", "c"), ["sudo", "-n", "docker", "stats", "c"])
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(REVIEW.os, "geteuid", create=True, return_value=0), \
+                mock.patch.object(REVIEW.os, "access", return_value=False):
+            self.assertEqual(REVIEW.docker_cmd("stats", "c"), ["docker", "stats", "c"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,14 +21,20 @@ CONTAINER = os.environ.get('SOAK_CONTAINER', 'twitch-miner')
 RECOVERY_LIMIT_SECONDS = 900
 
 
+def docker_cmd(*args):
+    if hasattr(os, 'geteuid') and os.geteuid() != 0 and not os.access('/var/run/docker.sock', os.R_OK | os.W_OK):
+        return ['sudo', '-n', 'docker', *args]
+    return ['docker', *args]
+
+
 def run(*args, timeout=30):
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
 
 
 def state():
     """Sanitized health: no channel, account or topic identifiers."""
-    health = run('docker', 'exec', CONTAINER, '/twitch-miner', '--health').returncode
-    status = json.loads(run('docker', 'exec', CONTAINER, '/twitch-miner', '--status').stdout)
+    health = run(*docker_cmd('exec', CONTAINER, '/twitch-miner', '--health')).returncode
+    status = json.loads(run(*docker_cmd('exec', CONTAINER, '/twitch-miner', '--status')).stdout)
     es, ps = status.get('eventsub') or {}, status.get('pubsub') or {}
     caps = ps.get('capabilities') or []
     return dict(
@@ -37,7 +43,7 @@ def state():
         eventsub_ok=bool(es.get('verified') and 0 < es.get('active_subscriptions', 0) == es.get('planned_subscriptions')),
         pubsub_ok=0 < ps.get('total_topics', 0) == sum(c.get('acknowledged_topics', 0) for c in caps),
         credit=[w.get('last_server_confirmed_points_unix') or 0 for w in status.get('watch_slots', []) if w.get('selected')],
-        restarts=json.loads(run('docker', 'inspect', CONTAINER).stdout)[0]['RestartCount'])
+        restarts=json.loads(run(*docker_cmd('inspect', CONTAINER)).stdout)[0]['RestartCount'])
 
 
 def recovered(current, restored_unix):
@@ -50,7 +56,7 @@ def main():
     cut_seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 90.0
     assert (evidence / 'soak-anchor.json').is_file(), 'evidence directory has no soak anchor'
     assert 0 < cut_seconds <= 120, 'cut must be between 0 and 120 seconds'
-    os.umask(0o077)
+    os.umask(0o027 if hasattr(os, 'geteuid') and os.geteuid() == 0 else 0o077)
     log = evidence / 'injected-failure.jsonl'
     assert not log.exists(), 'a failure was already injected into this soak'
 
@@ -58,7 +64,7 @@ def main():
         with log.open('a') as handle:
             handle.write(json.dumps(dict(utc=dt.datetime.now(dt.timezone.utc).isoformat(), stage=stage, **values)) + '\n')
 
-    networks = json.loads(run('docker', 'inspect', CONTAINER).stdout)[0]['NetworkSettings']['Networks']
+    networks = json.loads(run(*docker_cmd('inspect', CONTAINER)).stdout)[0]['NetworkSettings']['Networks']
     assert len(networks) == 1, 'expected the container on exactly one network'
     (network, attachment), = networks.items()
     aliases = [alias for alias in attachment.get('Aliases') or [] if alias]
@@ -68,11 +74,11 @@ def main():
 
     started = dt.datetime.now(dt.timezone.utc)
     cut = time.monotonic()
-    emit('disconnected', exit_code=run('docker', 'network', 'disconnect', network, CONTAINER).returncode)
+    emit('disconnected', exit_code=run(*docker_cmd('network', 'disconnect', network, CONTAINER)).returncode)
     try:
         time.sleep(cut_seconds)
     finally:
-        connect = run('docker', 'network', 'connect', *[part for alias in aliases for part in ('--alias', alias)], network, CONTAINER)
+        connect = run(*docker_cmd('network', 'connect', *[part for alias in aliases for part in ('--alias', alias)], network, CONTAINER))
         restored = time.monotonic()
         restored_unix = int(time.time())
         ended = dt.datetime.now(dt.timezone.utc)
