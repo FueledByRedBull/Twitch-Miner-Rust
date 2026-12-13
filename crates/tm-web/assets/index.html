@@ -2,152 +2,398 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Twitch Miner</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f1011">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+  <title>Twitch Miner v0.5 Admin Console</title>
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-  <div id="auth-gate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title" data-ui>
+  <div id="auth-gate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
     <form id="login-form" class="auth-sheet" autocomplete="off">
-      <h1 id="auth-title" class="auth-title">Twitch Miner</h1>
-      <p class="auth-subtitle">Sign in with your Web UI password to monitor live status and trigger safe actions.</p>
-      <label class="field-label" for="password-input">Password</label>
-      <input
-        id="password-input"
-        name="password"
-        type="password"
-        class="field-input"
-        autocomplete="current-password"
-        placeholder="Enter password"
-        required
-      >
-      <p id="auth-error" class="auth-error" role="alert" aria-live="assertive" hidden></p>
-      <button id="login-btn" type="submit" class="btn btn-primary btn-full">Sign In</button>
+      <div class="auth-head">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          </span>
+          <span id="auth-title" class="brand-name">Twitch Miner</span>
+          <span class="ver-tag">v0.5</span>
+        </div>
+        <button id="auth-theme-btn" type="button" class="key3d key3d-sm key3d-icon" aria-label="Toggle dark and light theme">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        </button>
+      </div>
+      <p class="auth-subtitle">Sign in with your Web UI password to monitor live telemetry and manage channels, drops, and configuration.</p>
+      <div class="auth-field-group">
+        <label class="field-label" for="password-input">Password</label>
+        <input
+          id="password-input"
+          name="password"
+          type="password"
+          class="field-input"
+          autocomplete="current-password"
+          placeholder="Enter Web UI password"
+          required
+        >
+      </div>
+      <p id="auth-error" class="field-error" role="alert" aria-live="assertive" hidden></p>
+      <button id="login-btn" type="submit" class="key3d key3d-primary key3d-full">Sign In</button>
     </form>
   </div>
 
-  <div id="console" class="console" hidden>
-    <header class="topbar">
-      <div class="topbar-inner">
-        <div class="brand">
-          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
-          <div class="brand-copy">
-            <span class="brand-name">Twitch Miner</span>
-            <span id="brand-meta" class="brand-meta">Connecting</span>
+  <div id="console" class="stage-root" hidden>
+    <a class="skip-link" href="#main-content">Skip to console workspace</a>
+
+    <div class="app-shell">
+      <div class="shell-grid">
+        <aside class="sidebar" aria-label="Console navigation">
+          <div class="side-brand">
+            <div class="brand-lockup">
+              <span class="brand-mark" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+              </span>
+              <span class="brand-name">Twitch Miner</span>
+            </div>
+            <span id="side-version" class="ver-tag">v0.5</span>
           </div>
-        </div>
 
-        <div class="topbar-actions">
-          <span id="sse-pill" class="live-pill" aria-live="polite">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span id="sse-label">Live</span>
-          </span>
-          <button id="reload-btn" type="button" class="btn btn-secondary">Reload Config</button>
-          <button id="drops-btn" type="button" class="btn btn-primary">Claim Drops</button>
-          <button id="theme-btn" type="button" class="btn btn-ghost" aria-label="Toggle color scheme">Theme</button>
-          <button id="logout-btn" type="button" class="btn btn-ghost">Sign Out</button>
-        </div>
-      </div>
-    </header>
+          <nav class="side-nav" role="tablist" aria-label="Dashboard views">
+            <button type="button" class="side-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
+              <span class="side-btn-left">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+                <span>Overview</span>
+              </span>
+            </button>
+            <button type="button" class="side-btn" role="tab" id="tab-channels" aria-selected="false" aria-controls="panel-channels" data-tab="channels" tabindex="-1">
+              <span class="side-btn-left">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><circle cx="12" cy="12" r="2"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
+                <span>Channels</span>
+              </span>
+              <span id="nav-count-channels" class="nav-count">0</span>
+            </button>
+            <button type="button" class="side-btn" role="tab" id="tab-drops" aria-selected="false" aria-controls="panel-drops" data-tab="drops" tabindex="-1">
+              <span class="side-btn-left">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/></svg>
+                <span>Drops</span>
+              </span>
+              <span id="nav-count-drops" class="nav-count">0</span>
+            </button>
+            <button type="button" class="side-btn" role="tab" id="tab-config" aria-selected="false" aria-controls="panel-config" data-tab="config" tabindex="-1">
+              <span class="side-btn-left">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
+                <span>Config</span>
+              </span>
+            </button>
+            <button type="button" class="side-btn" role="tab" id="tab-activity" aria-selected="false" aria-controls="panel-activity" data-tab="activity" tabindex="-1">
+              <span class="side-btn-left">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+                <span>Activity</span>
+              </span>
+              <span id="nav-count-activity" class="nav-count">0</span>
+            </button>
+          </nav>
 
-    <main class="shell">
-      <section class="kpi-strip" aria-label="Session overview">
-        <div class="kpi-cell">
-          <span class="kpi-label">Session Points</span>
-          <span id="kpi-session-points" class="kpi-value">0</span>
-          <span id="kpi-today-points" class="kpi-foot">Today: 0</span>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-label">Claims &amp; Bets</span>
-          <span id="kpi-claims" class="kpi-value">0</span>
-          <span id="kpi-bets" class="kpi-foot">Bets: 0</span>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-label">Transports</span>
-          <span id="kpi-transports" class="kpi-value">Idle</span>
-          <span id="kpi-reconnects" class="kpi-foot">Reconnects: 0</span>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-label">Uptime &amp; Network</span>
-          <span id="kpi-uptime" class="kpi-value">0m</span>
-          <span id="kpi-network" class="kpi-foot">Direct</span>
-        </div>
-      </section>
+          <div class="side-foot">
+            <div id="side-host-meta" class="host-meta"></div>
+            <button id="logout-btn" type="button" class="key3d key3d-sm key3d-full">Sign Out</button>
+          </div>
+        </aside>
 
-      <section id="accounts-section" class="panel" aria-labelledby="accounts-heading" hidden>
-        <div class="panel-head">
-          <h2 id="accounts-heading" class="panel-title">Supervised Accounts</h2>
-          <span id="accounts-count" class="panel-meta"></span>
-        </div>
-        <div id="accounts-list" class="account-strip"></div>
-      </section>
-
-      <div class="columns">
-        <div class="primary-col">
-          <section class="panel" aria-labelledby="slots-heading">
-            <div class="panel-head">
-              <h2 id="slots-heading" class="panel-title">Watch Slots</h2>
-              <span id="playback-meta" class="panel-meta"></span>
+        <div class="main-pane">
+          <header class="pane-header">
+            <div class="header-left">
+              <span class="mobile-brand">Twitch Miner</span>
+              <h1 id="view-heading" class="view-title desktop-view-title">Overview</h1>
+              <span class="v-div" aria-hidden="true"></span>
+              <span id="status-pill" class="pill pill-live" aria-live="polite">
+                <span class="live-dot" aria-hidden="true"></span>
+                <span>Connecting</span>
+              </span>
             </div>
-            <div id="slots-list" class="slot-list"></div>
-          </section>
 
-          <section class="panel" aria-labelledby="drops-heading">
-            <div class="panel-head">
-              <h2 id="drops-heading" class="panel-title">Drops &amp; Rewards</h2>
-              <span id="drops-meta" class="panel-meta"></span>
+            <div class="header-actions">
+              <button id="claim-btn" type="button" class="key3d key3d-primary">Claim Drops</button>
+              <button id="sync-btn" type="button" class="key3d" aria-label="Sync live status">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                <span class="hide-xs">Sync</span>
+              </button>
+              <button id="theme-btn" type="button" class="key3d key3d-icon" aria-label="Toggle dark and light theme">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+              </button>
             </div>
-            <div id="drops-list" class="drop-list"></div>
-            <div id="benched-block" class="sub-block" hidden>
-              <div class="sub-title">Benched Stalled Drops</div>
-              <div id="benched-list" class="tag-row"></div>
-            </div>
-            <div id="rewards-block" class="sub-block" hidden>
-              <div class="sub-title">Global Quests &amp; Badges</div>
-              <div id="rewards-summary" class="rewards-summary"></div>
-            </div>
-          </section>
+          </header>
 
-          <section class="panel" aria-labelledby="tasks-heading">
-            <div class="panel-head">
-              <h2 id="tasks-heading" class="panel-title">Background Tasks</h2>
-              <span id="tasks-meta" class="panel-meta"></span>
+          <nav class="mobile-nav" aria-label="Mobile dashboard navigation">
+            <div class="mobile-tabs">
+              <button type="button" class="m-tab" data-mtab="overview" aria-selected="true">Overview</button>
+              <button type="button" class="m-tab" data-mtab="channels" aria-selected="false">Channels</button>
+              <button type="button" class="m-tab" data-mtab="drops" aria-selected="false">Drops</button>
+              <button type="button" class="m-tab" data-mtab="config" aria-selected="false">Config</button>
+              <button type="button" class="m-tab" data-mtab="activity" aria-selected="false">Activity</button>
             </div>
-            <div class="table-wrap">
-              <table class="task-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Task</th>
-                    <th scope="col">Last Success</th>
-                    <th scope="col">Failures</th>
-                    <th scope="col">Detail</th>
-                  </tr>
-                </thead>
-                <tbody id="tasks-body"></tbody>
-              </table>
-            </div>
-          </section>
-        </div>
+          </nav>
 
-        <aside class="feed-col" aria-labelledby="feed-heading">
-          <section class="panel panel-sticky">
-            <div class="panel-head">
-              <h2 id="feed-heading" class="panel-title">Live Feed</h2>
-              <div class="segmented" role="tablist" aria-label="Filter feed events">
-                <button type="button" class="seg-btn is-active" data-filter="all" role="tab" aria-selected="true">All</button>
-                <button type="button" class="seg-btn" data-filter="drops" role="tab" aria-selected="false">Drops</button>
-                <button type="button" class="seg-btn" data-filter="system" role="tab" aria-selected="false">System</button>
+          <main id="main-content" class="workspace">
+            <div id="save-banner" class="save-banner" hidden>
+              <span id="save-banner-msg" class="save-banner-msg">Unsaved configuration changes</span>
+              <div class="btn-row">
+                <button type="button" class="key3d key3d-sm" id="discard-btn">Discard</button>
+                <button type="button" class="key3d key3d-sm key3d-primary" id="save-btn">Save Changes</button>
               </div>
             </div>
-            <div id="aux-badges" class="aux-row"></div>
-            <ol id="feed-list" class="feed-list" aria-live="polite"></ol>
-          </section>
-        </aside>
+
+            <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+              <div class="stack-md">
+                <section id="accounts-section" class="panel" aria-labelledby="accounts-heading" hidden>
+                  <div class="panel-head">
+                    <div class="panel-title-row">
+                      <h2 id="accounts-heading" class="panel-title">Supervised Accounts</h2>
+                      <span id="accounts-count" class="meta-text"></span>
+                    </div>
+                  </div>
+                  <div id="accounts-list" class="accounts-strip"></div>
+                </section>
+
+                <div class="section-bar">
+                  <div class="panel-title-row">
+                    <h2 class="panel-title">Watch Slots</h2>
+                    <span id="slots-summary" class="meta-text">0/2 active</span>
+                  </div>
+                  <div class="btn-row">
+                    <button type="button" class="key3d key3d-sm" id="swap-slots-btn">Swap</button>
+                    <button type="button" class="key3d key3d-sm" id="auto-slots-btn">Auto Priority</button>
+                  </div>
+                </div>
+                <div id="slots-grid" class="slots-grid"></div>
+
+                <div id="kpi-strip" class="kpi-strip" aria-label="Session telemetry"></div>
+
+                <div class="overview-mid">
+                  <div class="panel">
+                    <div class="panel-head">
+                      <div class="panel-title-row">
+                        <h2 class="panel-title">Earnings Telemetry</h2>
+                        <span id="chart-total" class="meta-text">0 pts</span>
+                      </div>
+                      <div class="btn-row-tight">
+                        <div class="segmented" role="group" aria-label="Chart style">
+                          <button type="button" class="seg-btn" data-chart-style="area" aria-pressed="true">Area</button>
+                          <button type="button" class="seg-btn" data-chart-style="bars" aria-pressed="false">Bars</button>
+                        </div>
+                        <div class="segmented" role="group" aria-label="Chart timeframe">
+                          <button type="button" class="seg-btn" data-range="1h" aria-pressed="false">1h</button>
+                          <button type="button" class="seg-btn" data-range="24h" aria-pressed="true">24h</button>
+                          <button type="button" class="seg-btn" data-range="7d" aria-pressed="false">7d</button>
+                          <button type="button" class="seg-btn" data-range="30d" aria-pressed="false">30d</button>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="panel-body">
+                      <figure class="chart-figure">
+                        <div class="chart-meta-stack">
+                          <div class="chart-meta-top">
+                            <div id="chart-legend" class="legend-row"></div>
+                            <span id="chart-peak" class="meta-text"></span>
+                          </div>
+                          <div id="chart-readout" class="chart-readout" aria-live="polite"></div>
+                        </div>
+                        <div id="chart-well" class="chart-well"></div>
+                        <figcaption id="chart-caption" class="sr-only"></figcaption>
+                      </figure>
+                    </div>
+                  </div>
+
+                  <div class="panel">
+                    <div class="panel-head">
+                      <h2 class="panel-title">Node Vitals</h2>
+                      <span id="vitals-host-label" class="meta-text">local</span>
+                    </div>
+                    <div id="vitals-list" class="vitals-list"></div>
+                  </div>
+                </div>
+
+                <div class="panel">
+                  <div class="panel-head">
+                    <div class="panel-title-row">
+                      <h2 class="panel-title">Channels</h2>
+                      <span id="overview-ch-meta" class="meta-text"></span>
+                    </div>
+                    <button type="button" class="key3d key3d-sm" id="goto-channels-btn">Add or Manage</button>
+                  </div>
+                  <div class="scroll-x">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Channel</th>
+                          <th scope="col">Slot / State</th>
+                          <th scope="col" class="col-hide-xs">Game</th>
+                          <th scope="col">Drop</th>
+                          <th scope="col" class="num-col">24h Pts</th>
+                          <th scope="col" class="num-col col-hide-xxs">Balance</th>
+                        </tr>
+                      </thead>
+                      <tbody id="overview-channels-body"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="panel-channels" role="tabpanel" aria-labelledby="tab-channels" hidden>
+              <div class="stack-sm">
+                <div id="channels-multi-note" class="info-banner" hidden>
+                  <span>Multi-account supervision is active. Per-account channel lists and overrides are managed individually in each account configuration.</span>
+                </div>
+                <div class="panel">
+                  <div class="panel-head">
+                    <div class="panel-title-row">
+                      <h2 class="panel-title">Monitored Channels</h2>
+                      <span id="channels-summary" class="meta-text"></span>
+                    </div>
+                    <div class="segmented" role="group" aria-label="Filter channels by status">
+                      <button type="button" class="seg-btn" data-ch-filter="all" aria-pressed="true">All</button>
+                      <button type="button" class="seg-btn" data-ch-filter="live" aria-pressed="false">Live</button>
+                      <button type="button" class="seg-btn" data-ch-filter="drops" aria-pressed="false">Drops</button>
+                      <button type="button" class="seg-btn" data-ch-filter="offline" aria-pressed="false">Offline</button>
+                    </div>
+                  </div>
+
+                  <form id="add-streamer-form" class="url-bar" novalidate>
+                    <label for="streamer-url-input" class="url-bar-label">Add streamer by Twitch link or username</label>
+                    <div class="url-bar-row">
+                      <div class="url-bar-input-wrap">
+                        <input id="streamer-url-input" type="text" class="field-input" placeholder="Paste https://www.twitch.tv/channel or type a username" autocapitalize="none" autocorrect="off" enterkeyhint="done">
+                      </div>
+                      <button id="add-streamer-btn" type="submit" class="key3d key3d-primary">Add Streamer</button>
+                    </div>
+                    <div id="url-parse-preview" class="url-preview"></div>
+                    <p id="url-parse-error" class="field-error" role="alert" hidden></p>
+                  </form>
+
+                  <div class="panel-head ch-toolbar">
+                    <div class="ch-search-wrap">
+                      <label for="channel-search" class="sr-only">Filter channels</label>
+                      <input id="channel-search" type="search" class="field-input" placeholder="Filter by login or game" enterkeyhint="search" autocapitalize="none" autocorrect="off">
+                    </div>
+                    <span class="meta-text">Select a row to pin a slot or edit streamer_overrides</span>
+                  </div>
+
+                  <div class="scroll-x">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Channel</th>
+                          <th scope="col">Slot / State</th>
+                          <th scope="col" class="col-hide-xs">Game</th>
+                          <th scope="col">Drop</th>
+                          <th scope="col" class="num-col">24h Pts</th>
+                          <th scope="col" class="num-col col-hide-xxs">Balance</th>
+                        </tr>
+                      </thead>
+                      <tbody id="channels-table-body"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="panel-drops" role="tabpanel" aria-labelledby="tab-drops" hidden>
+              <div class="stack-md">
+                <div class="panel">
+                  <div class="panel-head">
+                    <div class="panel-title-row">
+                      <h2 class="panel-title">Active Drop Campaigns</h2>
+                      <span id="drops-meta" class="meta-text"></span>
+                    </div>
+                    <button type="button" class="key3d key3d-sm key3d-primary" id="drops-claim-btn">Check &amp; Claim</button>
+                  </div>
+                  <div id="drops-list"></div>
+                </div>
+
+                <div class="cfg-grid">
+                  <div class="panel">
+                    <div class="panel-head"><h2 class="panel-title">Drop Diagnostics &amp; Benches</h2></div>
+                    <div id="drops-diag" class="panel-body"></div>
+                  </div>
+                  <div class="panel">
+                    <div class="panel-head">
+                      <h2 class="panel-title">Global Quests &amp; Badges</h2>
+                      <span id="quests-meta" class="meta-text"></span>
+                    </div>
+                    <div id="quests-body" class="panel-body"></div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="panel-config" role="tabpanel" aria-labelledby="tab-config" hidden>
+              <div class="stack-sm">
+                <div id="config-multi-note" class="info-banner" hidden>
+                  <span>Multi-account supervision is active. Per-account configurations are managed individually and single-account edits are disabled here.</span>
+                </div>
+                <div class="section-bar">
+                  <div class="segmented" role="group" aria-label="Configuration sections">
+                    <button type="button" class="seg-btn" data-cfg-sub="drops" aria-pressed="true">Priority &amp; Drops</button>
+                    <button type="button" class="seg-btn" data-cfg-sub="earning" aria-pressed="false">Earning &amp; Bets</button>
+                    <button type="button" class="seg-btn" data-cfg-sub="system" aria-pressed="false">System &amp; Alerts</button>
+                    <button type="button" class="seg-btn" data-cfg-sub="json" aria-pressed="false">Raw JSON</button>
+                  </div>
+                  <span class="pill pill-mono">Secrets write-only / Atomic tm-fs write</span>
+                </div>
+                <div id="cfg-sub-body"></div>
+              </div>
+            </section>
+
+            <section id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
+              <div class="cfg-grid">
+                <div class="panel">
+                  <div class="panel-head">
+                    <h2 class="panel-title">Live Event Feed</h2>
+                    <div class="segmented" role="group" aria-label="Filter feed events">
+                      <button type="button" class="seg-btn" data-feed-filter="all" aria-pressed="true">All</button>
+                      <button type="button" class="seg-btn" data-feed-filter="drops" aria-pressed="false">Drops</button>
+                      <button type="button" class="seg-btn" data-feed-filter="warn" aria-pressed="false">Warnings</button>
+                      <button type="button" class="seg-btn" data-feed-filter="system" aria-pressed="false">System</button>
+                    </div>
+                  </div>
+                  <ol id="feed-list" class="feed-list" aria-live="polite"></ol>
+                </div>
+
+                <div class="panel">
+                  <div class="panel-head">
+                    <h2 class="panel-title">Background Tasks</h2>
+                    <span id="tasks-meta" class="meta-text"></span>
+                  </div>
+                  <div class="scroll-x">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Task</th>
+                          <th scope="col">Last OK</th>
+                          <th scope="col">Fails</th>
+                          <th scope="col">Detail</th>
+                        </tr>
+                      </thead>
+                      <tbody id="tasks-body"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </main>
+
+          <footer class="mobile-state-bar" aria-label="Session controls">
+            <span id="mobile-host-meta" class="meta-text">Session active</span>
+            <button id="mobile-logout-btn" type="button" class="key3d key3d-sm">Sign Out</button>
+          </footer>
+        </div>
       </div>
-    </main>
+    </div>
   </div>
 
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <div id="dropdown-portal" class="k-menu-portal"></div>
   <script src="/app.js" defer></script>
 </body>
 </html>

@@ -376,3 +376,567 @@ async fn sse_events_stream_initial_status_and_live_notify_and_handle_404_405() {
     let _ = stop_tx.send(true);
     handle.await.unwrap();
 }
+
+struct RichMockBackend {
+    tx: broadcast::Sender<WebEvent>,
+    config: Mutex<serde_json::Value>,
+    channels: Mutex<Vec<String>>,
+    slots: Mutex<Vec<Option<String>>>,
+    last_earnings_range: Mutex<Option<String>>,
+    last_override: Mutex<Option<(String, serde_json::Value)>>,
+}
+
+impl RichMockBackend {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(16);
+        Self {
+            tx,
+            config: Mutex::new(serde_json::json!({
+                "username": "miner_test",
+                "farm_drops": true,
+                "streamers": ["shroud"]
+            })),
+            channels: Mutex::new(vec![String::from("shroud")]),
+            slots: Mutex::new(vec![None, None]),
+            last_earnings_range: Mutex::new(None),
+            last_override: Mutex::new(None),
+        }
+    }
+}
+
+impl WebBackend for RichMockBackend {
+    fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 6,
+            "state": "ready",
+            "version": "0.5.0",
+            "tasks": []
+        })
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<WebEvent> {
+        self.tx.subscribe()
+    }
+
+    fn request(&self, _action: WebAction) -> Result<(), WebActionError> {
+        Ok(())
+    }
+
+    fn dashboard_json(&self) -> serde_json::Value {
+        let slots = lock_mutex(&self.slots).clone();
+        let channels = lock_mutex(&self.channels).clone();
+        serde_json::json!({
+            "status": self.status_json(),
+            "host": { "hostname": "pi-test", "memory_rss_bytes": 8_388_608_u64 },
+            "slot_pins": slots,
+            "channels": channels.into_iter().map(|login| serde_json::json!({ "login": login, "live": true })).collect::<Vec<_>>(),
+            "recent_events": []
+        })
+    }
+
+    fn earnings_json(&self, range: &str) -> Result<serde_json::Value, WebApiError> {
+        *lock_mutex(&self.last_earnings_range) = Some(range.to_string());
+        if range == "bad" {
+            return Err(WebApiError::BadRequest(String::from("invalid range")));
+        }
+        if range == "rate" {
+            return Err(WebApiError::RateLimited {
+                retry_after_seconds: 12,
+            });
+        }
+        Ok(serde_json::json!({
+            "range": range,
+            "total_points": 420,
+            "buckets": [
+                { "label": "12:00", "watch": 300, "claim": 100, "streak": 20, "raid": 0, "other": 0 }
+            ]
+        }))
+    }
+
+    fn set_watch_slots(&self, body: serde_json::Value) -> Result<serde_json::Value, WebApiError> {
+        if let Some(arr) = body.get("slots").and_then(serde_json::Value::as_array) {
+            let next = arr
+                .iter()
+                .take(2)
+                .map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>();
+            *lock_mutex(&self.slots) = next;
+        }
+        Ok(serde_json::json!({ "ok": true, "dashboard": self.dashboard_json() }))
+    }
+
+    fn get_config_json(&self) -> Result<serde_json::Value, WebApiError> {
+        Ok(serde_json::json!({
+            "config": lock_mutex(&self.config).clone(),
+            "secrets_set": { "proxy": false, "discord.webhook_api": true, "webhook.url": false }
+        }))
+    }
+
+    fn update_config_json(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        if !body.is_object() {
+            return Err(WebApiError::BadRequest(String::from(
+                "config must be object",
+            )));
+        }
+        *lock_mutex(&self.config) = body;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    fn add_channel(&self, body: serde_json::Value) -> Result<serde_json::Value, WebApiError> {
+        let login = body
+            .get("login")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| WebApiError::BadRequest(String::from("missing login")))?;
+        let mut channels = lock_mutex(&self.channels);
+        if channels.iter().any(|c| c == login) {
+            return Err(WebApiError::Conflict(String::from(
+                "channel already exists",
+            )));
+        }
+        channels.push(login.to_string());
+        Ok(serde_json::json!({ "ok": true, "login": login }))
+    }
+
+    fn remove_channel(&self, login: &str) -> Result<serde_json::Value, WebApiError> {
+        let mut channels = lock_mutex(&self.channels);
+        let Some(pos) = channels.iter().position(|c| c == login) else {
+            return Err(WebApiError::NotFound(String::from("channel not found")));
+        };
+        channels.remove(pos);
+        Ok(serde_json::json!({ "ok": true, "removed": login }))
+    }
+
+    fn update_channel_override(
+        &self,
+        login: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        *lock_mutex(&self.last_override) = Some((login.to_string(), body.clone()));
+        Ok(serde_json::json!({ "ok": true, "login": login, "override": body }))
+    }
+}
+
+async fn start_rich_test_server() -> (
+    SocketAddr,
+    Arc<RichMockBackend>,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let encoded = hash_password_with_iterations(b"test-secret", WEB_PBKDF2_MIN_ITERATIONS).unwrap();
+    let hash = PasswordHash::parse(&encoded).unwrap();
+    let backend = Arc::new(RichMockBackend::new());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let config = WebServerConfig {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        password_hash: hash,
+        allowed_hosts: vec![String::from("miner.lan:8787")],
+        allow_non_loopback: false,
+    };
+    let backend_clone: Arc<dyn WebBackend> = backend.clone();
+    let handle = tokio::spawn(async move {
+        serve(config, backend_clone, stop_rx, move |addr| {
+            let _ = bound_tx.send(addr);
+        })
+        .await
+        .unwrap();
+    });
+    let addr = bound_rx.await.unwrap();
+    (addr, backend, stop_tx, handle)
+}
+
+async fn login_session(client: &reqwest::Client, origin: &str) -> (String, String) {
+    let login = client
+        .post(format!("{origin}/api/login"))
+        .header(ORIGIN, origin)
+        .json(&serde_json::json!({ "password": "test-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie_pair = login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let body: serde_json::Value = login.json().await.unwrap();
+    let csrf = body["csrf"].as_str().unwrap().to_string();
+    (cookie_pair, csrf)
+}
+
+#[tokio::test]
+async fn v05_endpoints_origin_csrf_body_limits_and_validation() {
+    let (addr, backend, stop_tx, handle) = start_rich_test_server().await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = login_session(&client, &origin).await;
+
+    // GET /api/dashboard
+    let dash = client
+        .get(format!("{origin}/api/dashboard"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dash.status(), reqwest::StatusCode::OK);
+    let dash_json: serde_json::Value = dash.json().await.unwrap();
+    assert_eq!(dash_json["dashboard"]["host"]["hostname"], "pi-test");
+    assert_eq!(dash_json["dashboard"]["status"]["version"], "0.5.0");
+
+    // GET /api/earnings?range=7d
+    let earn = client
+        .get(format!("{origin}/api/earnings?range=7d"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(earn.status(), reqwest::StatusCode::OK);
+    let earn_json: serde_json::Value = earn.json().await.unwrap();
+    assert_eq!(earn_json["range"], "7d");
+    assert_eq!(earn_json["total_points"], 420);
+    assert_eq!(
+        lock_mutex(&backend.last_earnings_range).as_deref(),
+        Some("7d")
+    );
+
+    // WebApiError mappings (400, 429 + Retry-After)
+    let bad_earn = client
+        .get(format!("{origin}/api/earnings?range=bad"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_earn.status(), reqwest::StatusCode::BAD_REQUEST);
+    let rate_earn = client
+        .get(format!("{origin}/api/earnings?range=rate"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rate_earn.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(rate_earn.headers().get(RETRY_AFTER).unwrap(), "12");
+
+    // POST /api/slots
+    let slots = client
+        .post(format!("{origin}/api/slots"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .json(&serde_json::json!({ "slots": ["shroud", null] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slots.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        *lock_mutex(&backend.slots),
+        vec![Some(String::from("shroud")), None]
+    );
+
+    // GET /api/config & PUT /api/config
+    let get_cfg = client
+        .get(format!("{origin}/api/config"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_cfg.status(), reqwest::StatusCode::OK);
+    let cfg_json: serde_json::Value = get_cfg.json().await.unwrap();
+    assert_eq!(cfg_json["secrets_set"]["discord.webhook_api"], true);
+
+    // Origin + CSRF enforcement on PUT /api/config
+    let put_no_origin = client
+        .put(format!("{origin}/api/config"))
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .json(&serde_json::json!({ "farm_drops": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_no_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let put_no_cookie = client
+        .put(format!("{origin}/api/config"))
+        .header(ORIGIN, &origin)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .json(&serde_json::json!({ "farm_drops": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_no_cookie.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let put_no_csrf = client
+        .put(format!("{origin}/api/config"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .json(&serde_json::json!({ "farm_drops": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let put_cfg = client
+        .put(format!("{origin}/api/config"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .json(&serde_json::json!({ "farm_drops": false, "pad": "x".repeat(16 * 1024) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_cfg.status(), reqwest::StatusCode::OK);
+
+    // Body limits: >128 KiB on PUT /api/config -> 413; >8 KiB on POST /api/slots -> 413
+    let too_big_cfg = client
+        .put(format!("{origin}/api/config"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .body(vec![b' '; MAX_CONFIG_BODY_BYTES + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big_cfg.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    let too_big_slots = client
+        .post(format!("{origin}/api/slots"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .body(vec![b' '; MAX_BODY_BYTES + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        too_big_slots.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // POST /api/channels -> 201, duplicate -> 409
+    let add_ch = client
+        .post(format!("{origin}/api/channels"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .json(&serde_json::json!({ "login": "summit1g" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_ch.status(), reqwest::StatusCode::CREATED);
+
+    let dup_ch = client
+        .post(format!("{origin}/api/channels"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .json(&serde_json::json!({ "login": "summit1g" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_ch.status(), reqwest::StatusCode::CONFLICT);
+
+    // PUT /api/channels/shroud/override -> 200
+    let ov = client
+        .put(format!("{origin}/api/channels/shroud/override"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .json(&serde_json::json!({ "farm_drops": false, "points_limit": 50000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ov.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        lock_mutex(&backend.last_override)
+            .as_ref()
+            .map(|x| x.0.as_str()),
+        Some("shroud")
+    );
+
+    // DELETE Origin/CSRF checks + invalid login validation -> 400 + valid DELETE -> 200 + missing -> 404
+    let del_no_origin = client
+        .delete(format!("{origin}/api/channels/shroud"))
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_no_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let del_no_csrf = client
+        .delete(format!("{origin}/api/channels/shroud"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let del_no_cookie = client
+        .delete(format!("{origin}/api/channels/shroud"))
+        .header(ORIGIN, &origin)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_no_cookie.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    for bad_login in [
+        "bad.login",
+        "Shroud",
+        "foo%20bar",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        let bad_del = client
+            .delete(format!("{origin}/api/channels/{bad_login}"))
+            .header(ORIGIN, &origin)
+            .header(COOKIE, &cookie)
+            .header(CSRF_HEADER_NAME, &csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_del.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for login {bad_login}"
+        );
+    }
+
+    // Raw literal `..` segment (not normalized by URL client) also yields 400 when authenticated
+    let encoded = hash_password_with_iterations(b"pw", WEB_PBKDF2_MIN_ITERATIONS).unwrap();
+    let hash = PasswordHash::parse(&encoded).unwrap();
+    let (_, stop_rx_fuzz) = watch::channel(false);
+    let fuzz_cfg = WebServerConfig {
+        bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
+        password_hash: hash,
+        allowed_hosts: Vec::new(),
+        allow_non_loopback: false,
+    };
+    let fuzz_state = Arc::new(
+        WebServerState::new(&fuzz_cfg, Arc::new(RichMockBackend::new()), stop_rx_fuzz).unwrap(),
+    );
+    let (raw_cookie, raw_csrf) = lock_mutex(&fuzz_state.sessions)
+        .issue(Instant::now())
+        .unwrap();
+    let raw_req = format!(
+        "DELETE /api/channels/.. HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\nCookie: {SESSION_COOKIE_NAME}={raw_cookie}\r\n{CSRF_HEADER_NAME}: {raw_csrf}\r\n\r\n"
+    );
+    assert_eq!(
+        handle_fuzz_bytes(&fuzz_state, raw_req.as_bytes()).await,
+        400
+    );
+
+    let del_ok = client
+        .delete(format!("{origin}/api/channels/shroud"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), reqwest::StatusCode::OK);
+
+    let del_missing = client
+        .delete(format!("{origin}/api/channels/shroud"))
+        .header(ORIGIN, &origin)
+        .header(COOKIE, &cookie)
+        .header(CSRF_HEADER_NAME, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 405 Method Not Allowed on dynamic channel routes
+    let wrong_method_ch = client
+        .get(format!("{origin}/api/channels/shroud"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong_method_ch.status(),
+        reqwest::StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let wrong_method_ov = client
+        .get(format!("{origin}/api/channels/shroud/override"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong_method_ov.status(),
+        reqwest::StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn sse_stream_emits_both_status_and_dashboard_frames() {
+    let (addr, _backend, stop_tx, handle) = start_rich_test_server().await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://{addr}");
+    let (cookie, _csrf) = login_session(&client, &origin).await;
+
+    let mut sse = client
+        .get(format!("{origin}/api/events"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), reqwest::StatusCode::OK);
+
+    let first = sse.chunk().await.unwrap().unwrap();
+    let text = String::from_utf8_lossy(&first);
+    assert!(text.contains("event: status"), "{text}");
+    assert!(text.contains("event: dashboard"), "{text}");
+    assert!(text.contains("pi-test"), "{text}");
+
+    drop(sse);
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
+
+#[test]
+fn static_assets_satisfy_strict_csp_and_hygiene_invariants() {
+    assert!(
+        !INDEX_HTML.contains(" style="),
+        "inline style= attribute in index.html"
+    );
+    assert!(
+        !INDEX_HTML.contains("<style"),
+        "inline <style> in index.html"
+    );
+    assert!(
+        !INDEX_HTML.contains("·"),
+        "middle dot separator in index.html"
+    );
+    assert!(!APP_CSS.contains("·"), "middle dot separator in app.css");
+    assert!(
+        !APP_JS.contains(".cssText"),
+        "style.cssText usage in app.js"
+    );
+    assert!(
+        !APP_JS.contains("setAttribute(\"style\"") && !APP_JS.contains("setAttribute('style'"),
+        "setAttribute(style) usage in app.js"
+    );
+    assert!(
+        !APP_JS.contains("createElement(\"select\")")
+            && !APP_JS.contains("createElement('select')"),
+        "native select element creation in app.js"
+    );
+    assert!(!APP_JS.contains("·"), "middle dot separator in app.js");
+    // Only external script tag allowed in index.html is <script src="/app.js" defer></script>
+    assert_eq!(INDEX_HTML.matches("<script").count(), 1);
+    assert!(INDEX_HTML.contains("<script src=\"/app.js\" defer></script>"));
+    assert!(!CSP_HEADER.contains("unsafe-inline"));
+}

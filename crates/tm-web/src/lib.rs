@@ -35,8 +35,9 @@ const CSRF_HEADER_NAME: &str = "x-tm-csrf";
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_SSE_STREAMS: usize = 4;
 const MAX_HEADER_BUF_BYTES: usize = 8 * 1024;
-const MAX_BODY_BYTES: usize = 4 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024;
 const MAX_LOGIN_BODY_BYTES: usize = 1024;
+const MAX_CONFIG_BODY_BYTES: usize = 128 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -69,6 +70,23 @@ pub enum WebActionError {
     Unavailable(String),
 }
 
+/// Errors returned by v0.5.0 Web UI API backend handlers.
+#[derive(Debug, Error)]
+pub enum WebApiError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("rate-limited; retry after {retry_after_seconds}s")]
+    RateLimited { retry_after_seconds: u64 },
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
 /// Sanitized live notification pushed over SSE (`event: notify`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebEvent {
@@ -85,6 +103,67 @@ pub trait WebBackend: Send + Sync + 'static {
     fn subscribe(&self) -> broadcast::Receiver<WebEvent>;
     /// Requests a safe control action (`reload-config` or `claim-drops`).
     fn request(&self, action: WebAction) -> Result<(), WebActionError>;
+
+    /// Returns the combined v0.5.0 dashboard snapshot.
+    fn dashboard_json(&self) -> serde_json::Value {
+        serde_json::json!({ "status": self.status_json() })
+    }
+
+    /// Returns bucketed earnings telemetry for the requested range (`1h`, `24h`, `7d`, `30d`).
+    fn earnings_json(&self, _range: &str) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "earnings telemetry unavailable",
+        )))
+    }
+
+    /// Updates watch slot pins or priority actions (`swap`, `auto`, or `slots`).
+    fn set_watch_slots(&self, _body: serde_json::Value) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "watch slot controls unavailable",
+        )))
+    }
+
+    /// Returns sanitized configuration JSON and write-only secret indicators.
+    fn get_config_json(&self) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "config editor unavailable",
+        )))
+    }
+
+    /// Validates and persists updated configuration JSON.
+    fn update_config_json(
+        &self,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "config editor unavailable",
+        )))
+    }
+
+    /// Adds a monitored channel to the configuration.
+    fn add_channel(&self, _body: serde_json::Value) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "channel management unavailable",
+        )))
+    }
+
+    /// Removes a monitored channel from the configuration.
+    fn remove_channel(&self, _login: &str) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "channel management unavailable",
+        )))
+    }
+
+    /// Updates per-streamer overrides for `login`.
+    fn update_channel_override(
+        &self,
+        _login: &str,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "channel overrides unavailable",
+        )))
+    }
 }
 
 /// Configuration for [`serve`].
@@ -321,15 +400,22 @@ async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+fn body_limit_for_path(path: &str) -> usize {
+    if path == "/api/login" {
+        MAX_LOGIN_BODY_BYTES
+    } else if path == "/api/config" {
+        MAX_CONFIG_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
 async fn handle_incoming(state: Arc<WebServerState>, req: Request<Incoming>) -> Response<WebBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
     let headers = req.headers().clone();
-    let limit = if path == "/api/login" {
-        MAX_LOGIN_BODY_BYTES
-    } else {
-        MAX_BODY_BYTES
-    };
+    let limit = body_limit_for_path(&path);
     let body_bytes = match tokio::time::timeout(
         BODY_READ_TIMEOUT,
         Limited::new(req.into_body(), limit).collect(),
@@ -344,7 +430,15 @@ async fn handle_incoming(state: Arc<WebServerState>, req: Request<Incoming>) -> 
             return json_error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
         }
     };
-    dispatch_request(&state, &method, &path, &headers, &body_bytes).await
+    dispatch_request(
+        &state,
+        &method,
+        &path,
+        query.as_deref(),
+        &headers,
+        &body_bytes,
+    )
+    .await
 }
 
 /// Fuzz-friendly entry point exercising Host/Origin/Cookie/CSRF/JSON/routing
@@ -361,7 +455,9 @@ pub async fn handle_fuzz_bytes(state: &Arc<WebServerState>, input: &[u8]) -> u16
         return StatusCode::BAD_REQUEST.as_u16();
     };
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
+    let (path, query) = raw_path
+        .split_once('?')
+        .map_or((raw_path, None), |(p, q)| (p, Some(q)));
     let mut headers = HeaderMap::new();
     for line in lines.take(32) {
         if let Some((name, value)) = line.split_once(':') {
@@ -373,19 +469,100 @@ pub async fn handle_fuzz_bytes(state: &Arc<WebServerState>, input: &[u8]) -> u16
             }
         }
     }
-    let body_slice = &body[..body.len().min(MAX_BODY_BYTES + 1)];
-    if body_slice.len() > MAX_BODY_BYTES {
+    let limit = body_limit_for_path(path);
+    let body_slice = &body[..body.len().min(limit + 1)];
+    if body_slice.len() > limit {
         return StatusCode::PAYLOAD_TOO_LARGE.as_u16();
     }
-    let response = dispatch_request(state, &method, path, &headers, body_slice).await;
+    let response = dispatch_request(state, &method, path, query, &headers, body_slice).await;
     response.status().as_u16()
 }
 
-#[allow(clippy::too_many_lines)]
+enum Endpoint<'a> {
+    Static(&'static str, &'static str),
+    Login,
+    Logout,
+    Status,
+    Dashboard,
+    Earnings,
+    Events,
+    Action(WebAction),
+    SetWatchSlots,
+    GetConfig,
+    UpdateConfig,
+    AddChannel,
+    RemoveChannel(&'a str),
+    UpdateChannelOverride(&'a str),
+}
+
+fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, StatusCode> {
+    match (method, path) {
+        (&Method::GET, "/") => Ok(Endpoint::Static("text/html; charset=utf-8", INDEX_HTML)),
+        (&Method::GET, "/app.css") => Ok(Endpoint::Static("text/css; charset=utf-8", APP_CSS)),
+        (&Method::GET, "/app.js") => Ok(Endpoint::Static(
+            "application/javascript; charset=utf-8",
+            APP_JS,
+        )),
+        (&Method::POST, "/api/login") => Ok(Endpoint::Login),
+        (&Method::POST, "/api/logout") => Ok(Endpoint::Logout),
+        (&Method::GET, "/api/status") => Ok(Endpoint::Status),
+        (&Method::GET, "/api/dashboard") => Ok(Endpoint::Dashboard),
+        (&Method::GET, "/api/earnings") => Ok(Endpoint::Earnings),
+        (&Method::GET, "/api/events") => Ok(Endpoint::Events),
+        (&Method::POST, "/api/actions/reload-config") => {
+            Ok(Endpoint::Action(WebAction::ReloadConfig))
+        }
+        (&Method::POST, "/api/actions/claim-drops") => Ok(Endpoint::Action(WebAction::ClaimDrops)),
+        (&Method::POST, "/api/slots") => Ok(Endpoint::SetWatchSlots),
+        (&Method::GET, "/api/config") => Ok(Endpoint::GetConfig),
+        (&Method::PUT, "/api/config") => Ok(Endpoint::UpdateConfig),
+        (&Method::POST, "/api/channels") => Ok(Endpoint::AddChannel),
+        (
+            _,
+            "/"
+            | "/app.css"
+            | "/app.js"
+            | "/api/login"
+            | "/api/logout"
+            | "/api/status"
+            | "/api/dashboard"
+            | "/api/earnings"
+            | "/api/events"
+            | "/api/actions/reload-config"
+            | "/api/actions/claim-drops"
+            | "/api/slots"
+            | "/api/config"
+            | "/api/channels",
+        ) => Err(StatusCode::METHOD_NOT_ALLOWED),
+        _ => {
+            let Some(rest) = path.strip_prefix("/api/channels/") else {
+                return Err(StatusCode::NOT_FOUND);
+            };
+            if let Some(login) = rest.strip_suffix("/override") {
+                if !login.contains('/') {
+                    return if *method == Method::PUT {
+                        Ok(Endpoint::UpdateChannelOverride(login))
+                    } else {
+                        Err(StatusCode::METHOD_NOT_ALLOWED)
+                    };
+                }
+            } else if !rest.contains('/') {
+                return if *method == Method::DELETE {
+                    Ok(Endpoint::RemoveChannel(rest))
+                } else {
+                    Err(StatusCode::METHOD_NOT_ALLOWED)
+                };
+            }
+            Err(StatusCode::NOT_FOUND)
+        }
+    }
+}
+
 async fn dispatch_request(
     state: &Arc<WebServerState>,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Response<WebBody> {
@@ -396,39 +573,39 @@ async fn dispatch_request(
         return json_error(StatusCode::MISDIRECTED_REQUEST, "disallowed Host header");
     }
 
-    if *method == Method::POST && !origin_matches_host(headers, host) {
+    let endpoint = match match_endpoint(method, path) {
+        Ok(endpoint) => endpoint,
+        Err(StatusCode::METHOD_NOT_ALLOWED) => {
+            return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        Err(_) => return json_error(StatusCode::NOT_FOUND, "not found"),
+    };
+
+    if matches!(
+        *method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    ) && !origin_matches_host(headers, host)
+    {
         return json_error(StatusCode::FORBIDDEN, "Origin header mismatch");
     }
 
-    match (method, path) {
-        (&Method::GET, "/") => static_response("text/html; charset=utf-8", INDEX_HTML),
-        (&Method::GET, "/app.css") => static_response("text/css; charset=utf-8", APP_CSS),
-        (&Method::GET, "/app.js") => {
-            static_response("application/javascript; charset=utf-8", APP_JS)
+    match endpoint {
+        Endpoint::Static(content_type, payload) => static_response(content_type, payload),
+        Endpoint::Login => handle_login(state, body).await,
+        Endpoint::Logout => handle_logout(state, headers),
+        Endpoint::Status => handle_status(state, headers).await,
+        Endpoint::Dashboard => handle_dashboard(state, headers).await,
+        Endpoint::Earnings => handle_earnings(state, headers, query).await,
+        Endpoint::Events => handle_events(state, headers),
+        Endpoint::Action(action) => handle_action(state, headers, action),
+        Endpoint::SetWatchSlots => handle_set_watch_slots(state, headers, body).await,
+        Endpoint::GetConfig => handle_get_config(state, headers).await,
+        Endpoint::UpdateConfig => handle_update_config(state, headers, body).await,
+        Endpoint::AddChannel => handle_add_channel(state, headers, body).await,
+        Endpoint::RemoveChannel(login) => handle_remove_channel(state, headers, login).await,
+        Endpoint::UpdateChannelOverride(login) => {
+            handle_update_channel_override(state, headers, login, body).await
         }
-        (&Method::POST, "/api/login") => handle_login(state, body).await,
-        (&Method::POST, "/api/logout") => handle_logout(state, headers),
-        (&Method::GET, "/api/status") => handle_status(state, headers),
-        (&Method::GET, "/api/events") => handle_events(state, headers),
-        (&Method::POST, "/api/actions/reload-config") => {
-            handle_action(state, headers, WebAction::ReloadConfig)
-        }
-        (&Method::POST, "/api/actions/claim-drops") => {
-            handle_action(state, headers, WebAction::ClaimDrops)
-        }
-        (
-            _,
-            "/"
-            | "/app.css"
-            | "/app.js"
-            | "/api/login"
-            | "/api/logout"
-            | "/api/status"
-            | "/api/events"
-            | "/api/actions/reload-config"
-            | "/api/actions/claim-drops",
-        ) => json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
-        _ => json_error(StatusCode::NOT_FOUND, "not found"),
     }
 }
 
@@ -500,24 +677,240 @@ fn handle_logout(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
     response
 }
 
-fn handle_status(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
+fn require_session(
+    state: &WebServerState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, &'static str)> {
     let Some(cookie) = extract_session_cookie(headers) else {
-        return json_error(StatusCode::UNAUTHORIZED, "authentication required");
+        return Err((StatusCode::UNAUTHORIZED, "authentication required"));
     };
     let Some(csrf) = lock_mutex(&state.sessions).validate(&cookie, Instant::now()) else {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid or expired session");
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired session"));
     };
-    let status = state.backend.status_json();
-    let payload = serde_json::json!({
-        "csrf": csrf,
-        "status": status,
+    Ok(csrf)
+}
+
+fn require_session_and_csrf(
+    state: &WebServerState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, &'static str)> {
+    let Some(cookie) = extract_session_cookie(headers) else {
+        return Err((StatusCode::UNAUTHORIZED, "authentication required"));
+    };
+    let Some(csrf) = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok()) else {
+        return Err((StatusCode::FORBIDDEN, "missing CSRF token"));
+    };
+    if !lock_mutex(&state.sessions).validate_with_csrf(&cookie, csrf, Instant::now()) {
+        return Err((StatusCode::FORBIDDEN, "invalid session or CSRF token"));
+    }
+    Ok(cookie)
+}
+
+fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key && !v.is_empty()).then_some(v)
     })
-    .to_string();
-    build_response(
-        StatusCode::OK,
-        "application/json; charset=utf-8",
-        WebBody::Full(Full::new(Bytes::from(payload))),
-    )
+}
+
+fn is_valid_twitch_login(login: &str) -> bool {
+    let len = login.len();
+    (1..=25).contains(&len)
+        && login
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+async fn run_backend_blocking<F>(
+    backend: &Arc<dyn WebBackend>,
+    op: F,
+) -> Result<serde_json::Value, WebApiError>
+where
+    F: FnOnce(&dyn WebBackend) -> Result<serde_json::Value, WebApiError> + Send + 'static,
+{
+    let backend = Arc::clone(backend);
+    tokio::task::spawn_blocking(move || op(backend.as_ref()))
+        .await
+        .map_err(|_| WebApiError::Internal(String::from("backend task failed")))?
+}
+
+fn api_result_response(
+    status: StatusCode,
+    result: Result<serde_json::Value, WebApiError>,
+) -> Response<WebBody> {
+    match result {
+        Ok(value) => json_value_response(status, &value),
+        Err(WebApiError::BadRequest(msg)) => json_error(StatusCode::BAD_REQUEST, &msg),
+        Err(WebApiError::NotFound(msg)) => json_error(StatusCode::NOT_FOUND, &msg),
+        Err(WebApiError::Conflict(msg)) => json_error(StatusCode::CONFLICT, &msg),
+        Err(WebApiError::RateLimited {
+            retry_after_seconds,
+        }) => rate_limited_response(
+            retry_after_seconds,
+            &format!("rate-limited; retry after {retry_after_seconds}s"),
+        ),
+        Err(WebApiError::Unavailable(msg)) => json_error(StatusCode::SERVICE_UNAVAILABLE, &msg),
+        Err(WebApiError::Internal(msg)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+async fn handle_status(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
+    let csrf = match require_session(state, headers) {
+        Ok(csrf) => csrf,
+        Err((code, msg)) => return json_error(code, msg),
+    };
+    let result = run_backend_blocking(&state.backend, |b| Ok(b.status_json())).await;
+    match result {
+        Ok(status) => {
+            let payload = serde_json::json!({
+                "csrf": csrf,
+                "status": status,
+            });
+            json_value_response(StatusCode::OK, &payload)
+        }
+        Err(err) => api_result_response(StatusCode::OK, Err(err)),
+    }
+}
+
+async fn handle_dashboard(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
+    let csrf = match require_session(state, headers) {
+        Ok(csrf) => csrf,
+        Err((code, msg)) => return json_error(code, msg),
+    };
+    let result = run_backend_blocking(&state.backend, |b| Ok(b.dashboard_json())).await;
+    match result {
+        Ok(dashboard) => {
+            let payload = serde_json::json!({
+                "csrf": csrf,
+                "dashboard": dashboard,
+            });
+            json_value_response(StatusCode::OK, &payload)
+        }
+        Err(err) => api_result_response(StatusCode::OK, Err(err)),
+    }
+}
+
+async fn handle_earnings(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session(state, headers) {
+        return json_error(code, msg);
+    }
+    let range = extract_query_param(query, "range")
+        .unwrap_or("24h")
+        .to_string();
+    let result = run_backend_blocking(&state.backend, move |b| b.earnings_json(&range)).await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_set_watch_slots(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload");
+    };
+    let result = run_backend_blocking(&state.backend, move |b| b.set_watch_slots(payload)).await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_get_config(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session(state, headers) {
+        return json_error(code, msg);
+    }
+    let result = run_backend_blocking(&state.backend, WebBackend::get_config_json).await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_update_config(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload");
+    };
+    let result = run_backend_blocking(&state.backend, move |b| b.update_config_json(payload)).await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_add_channel(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload");
+    };
+    let result = run_backend_blocking(&state.backend, move |b| b.add_channel(payload)).await;
+    api_result_response(StatusCode::CREATED, result)
+}
+
+async fn handle_remove_channel(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    login: &str,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    if !is_valid_twitch_login(login) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid channel login");
+    }
+    let login = login.to_string();
+    let result = run_backend_blocking(&state.backend, move |b| b.remove_channel(&login)).await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_update_channel_override(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    login: &str,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    if !is_valid_twitch_login(login) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid channel login");
+    }
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload");
+    };
+    let login = login.to_string();
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.update_channel_override(&login, payload)
+    })
+    .await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn build_sse_snapshot(backend: &Arc<dyn WebBackend>) -> Option<Bytes> {
+    let backend = Arc::clone(backend);
+    tokio::task::spawn_blocking(move || {
+        let status_data = backend.status_json().to_string().replace(['\r', '\n'], " ");
+        let dashboard_data = backend
+            .dashboard_json()
+            .to_string()
+            .replace(['\r', '\n'], " ");
+        Bytes::from(format!(
+            "event: status\ndata: {status_data}\n\nevent: dashboard\ndata: {dashboard_data}\n\n"
+        ))
+    })
+    .await
+    .ok()
 }
 
 fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
@@ -542,9 +935,10 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
     let mut stop_rx = state.stop_rx.clone();
 
     tokio::spawn(async move {
-        let initial = format_sse_event("status", &backend.status_json().to_string());
-        if tx.send(initial).await.is_err() {
-            return;
+        if let Some(initial) = build_sse_snapshot(&backend).await {
+            if tx.send(initial).await.is_err() {
+                return;
+            }
         }
         let mut status_tick = tokio::time::interval(SSE_STATUS_INTERVAL);
         status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -563,9 +957,10 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
                     {
                         break;
                     }
-                    let frame = format_sse_event("status", &backend.status_json().to_string());
-                    if tx.send(frame).await.is_err() {
-                        break;
+                    if let Some(frame) = build_sse_snapshot(&backend).await {
+                        if tx.send(frame).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 _ = ping_tick.tick() => {
@@ -683,6 +1078,15 @@ fn static_response(content_type: &'static str, body: &'static str) -> Response<W
         StatusCode::OK,
         content_type,
         WebBody::Full(Full::new(Bytes::from_static(body.as_bytes()))),
+    )
+}
+
+fn json_value_response(status: StatusCode, value: &serde_json::Value) -> Response<WebBody> {
+    let payload = value.to_string();
+    build_response(
+        status,
+        "application/json; charset=utf-8",
+        WebBody::Full(Full::new(Bytes::from(payload))),
     )
 }
 
