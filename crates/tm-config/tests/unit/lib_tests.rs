@@ -1814,6 +1814,29 @@ fn apply_redacted_config_update_preserves_or_clears_secrets_normalizes_and_write
     assert!(!cleared.redacted.secrets_set.webhook_url);
     assert!(cleared.restart_keys.contains(&String::from("timezone")));
 
+    // Omitting `discord`, `webhook`, or `web_ui` sections preserves existing secrets when clear flags are false.
+    let mut partial = cleared.redacted.config.clone();
+    if let Some(root) = partial.as_object_mut() {
+        root.remove("discord");
+        root.remove("web_ui");
+    }
+    let preserved_omitted = apply_redacted_config_update(
+        &path,
+        &running,
+        partial,
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        preserved_omitted.config.discord.webhook_api,
+        on_disk.discord.webhook_api
+    );
+    assert_eq!(
+        preserved_omitted.config.web_ui.password_hash,
+        on_disk.web_ui.password_hash
+    );
+
     let before_invalid = fs::read(&path).unwrap();
     let clear_pw_flags = SecretFlags {
         web_ui_password_hash: true,

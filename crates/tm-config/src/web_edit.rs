@@ -255,13 +255,23 @@ fn preserve_or_clear_secrets(
         );
     }
 
-    apply_nested_secret(
-        root,
-        "discord",
-        "webhook_api",
-        &existing.discord.webhook_api,
-        clear_secrets.discord_webhook_api,
-    );
+    if !root.contains_key("discord")
+        && !clear_secrets.discord_webhook_api
+        && !existing.discord.webhook_api.trim().is_empty()
+    {
+        root.insert(
+            String::from("discord"),
+            serde_json::to_value(&existing.discord)?,
+        );
+    } else {
+        apply_nested_secret(
+            root,
+            "discord",
+            "webhook_api",
+            &existing.discord.webhook_api,
+            clear_secrets.discord_webhook_api,
+        );
+    }
 
     if !root.contains_key("webhook")
         && !clear_secrets.webhook_url
