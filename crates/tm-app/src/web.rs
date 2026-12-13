@@ -468,16 +468,16 @@ impl WebBackend for AppWebBackend {
         let previous_disk = load_disk_or_running_config(single)?;
         let outcome = apply_redacted_config_update(
             &single.config_path,
-            &single.running_config,
+            &previous_disk,
             config_val,
             &clear_secrets,
             validate_web_saved_config,
         )
         .map_err(map_config_error)?;
-        let live_keys: Vec<String> = diff_configs(&previous_disk, &outcome.config)
+        let restart_keys: Vec<String> = diff_configs(&single.running_config, &outcome.config)
             .map_err(map_config_error)?
             .into_iter()
-            .filter(|change| matches!(change.class, ReloadClass::Live))
+            .filter(|change| matches!(change.class, ReloadClass::NeedsRestart))
             .map(|change| change.name)
             .collect();
         self.wake_reload();
@@ -485,8 +485,8 @@ impl WebBackend for AppWebBackend {
             "ok": true,
             "config": outcome.redacted.config,
             "secrets_set": outcome.redacted.secrets_set,
-            "live_keys": live_keys,
-            "restart_keys": outcome.restart_keys,
+            "live_keys": outcome.live_keys,
+            "restart_keys": restart_keys,
         }))
     }
 

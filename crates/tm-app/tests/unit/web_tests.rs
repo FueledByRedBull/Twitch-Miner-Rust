@@ -1034,3 +1034,76 @@ async fn single_account_ledger_cache_hits_within_minute_and_invalidates_on_appen
         .unwrap();
     assert_eq!(third_series["total_points"], 150);
 }
+
+#[tokio::test]
+async fn repeated_config_saves_preserve_newly_saved_secrets_and_report_restart_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let work_dir = dir.path().to_path_buf();
+    let config_path = work_dir.join("config.json");
+    let mut initial = ConfigFile::default();
+    initial.username = String::from("tester");
+    initial.streamers = vec![String::from("alpha")];
+    tm_config::save_config_file(&config_path, &initial, super::validate_web_saved_config).unwrap();
+
+    let (events_tx, _) = broadcast::channel(8);
+    let backend = AppWebBackend::single_account(AppWebBackendParams {
+        status_provider: Arc::new(|| json!({ "state": "ready" })),
+        runtime: spawn_runtime_state(RuntimeState::from_config(
+            &initial,
+            OffsetDateTime::UNIX_EPOCH,
+        )),
+        tokio_handle: tokio::runtime::Handle::current(),
+        work_dir,
+        config_path: config_path.clone(),
+        running_config: Arc::new(initial.clone()),
+        session_store_encrypted: true,
+        events_tx,
+        reload_wake: None,
+        drops_wake: None,
+    });
+
+    // Save 1: set both a live secret (discord webhook) and a restart-required secret (proxy).
+    let mut first = backend.get_config_json().unwrap()["config"].clone();
+    first["discord"]["webhook_api"] = json!("https://discord.com/api/webhooks/42/live-secret");
+    first["proxy"] = json!("http://127.0.0.1:8888");
+    let res1 = backend
+        .update_config_json(json!({ "config": first }))
+        .unwrap();
+    assert_eq!(res1["secrets_set"]["discord_webhook_api"], true);
+    assert_eq!(res1["secrets_set"]["proxy"], true);
+    assert!(res1["restart_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "proxy"));
+
+    // Save 2 (before restart): toggle a live setting with redacted secrets omitted/empty.
+    let mut second = backend.get_config_json().unwrap()["config"].clone();
+    second["claim_moments"] = json!(!second["claim_moments"].as_bool().unwrap_or(false));
+    let res2 = backend
+        .update_config_json(json!({ "config": second }))
+        .unwrap();
+    assert_eq!(res2["secrets_set"]["discord_webhook_api"], true);
+    assert_eq!(res2["secrets_set"]["proxy"], true);
+    assert!(res2["live_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "claim_moments"));
+    assert!(res2["restart_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "proxy"));
+
+    // Confirm on-disk config actually retained both newly saved secrets.
+    let reloaded = tm_config::preview_config(&config_path).unwrap().config;
+    assert_eq!(
+        reloaded.discord.webhook_api,
+        "https://discord.com/api/webhooks/42/live-secret"
+    );
+    assert_eq!(
+        serde_json::to_value(&reloaded.proxy).unwrap(),
+        json!("http://127.0.0.1:8888")
+    );
+}
