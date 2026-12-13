@@ -4,9 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f1011">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0c0e">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
   <title>Twitch Miner v0.5 Admin Console</title>
+  <link rel="preload" href="/fonts/inter-latin-var.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -83,33 +84,33 @@
           <nav class="side-nav" role="tablist" aria-label="Dashboard views">
             <button type="button" class="side-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
               <span class="side-btn-left">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
                 <span>Overview</span>
               </span>
             </button>
             <button type="button" class="side-btn" role="tab" id="tab-channels" aria-selected="false" aria-controls="panel-channels" data-tab="channels" tabindex="-1">
               <span class="side-btn-left">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><circle cx="12" cy="12" r="2"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><circle cx="12" cy="12" r="2"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
                 <span>Channels</span>
               </span>
               <span id="nav-count-channels" class="nav-count">0</span>
             </button>
             <button type="button" class="side-btn" role="tab" id="tab-drops" aria-selected="false" aria-controls="panel-drops" data-tab="drops" tabindex="-1">
               <span class="side-btn-left">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/></svg>
                 <span>Drops</span>
               </span>
               <span id="nav-count-drops" class="nav-count">0</span>
             </button>
             <button type="button" class="side-btn" role="tab" id="tab-config" aria-selected="false" aria-controls="panel-config" data-tab="config" tabindex="-1">
               <span class="side-btn-left">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
                 <span>Config</span>
               </span>
             </button>
             <button type="button" class="side-btn" role="tab" id="tab-activity" aria-selected="false" aria-controls="panel-activity" data-tab="activity" tabindex="-1">
               <span class="side-btn-left">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
                 <span>Activity</span>
               </span>
               <span id="nav-count-activity" class="nav-count">0</span>
@@ -143,8 +144,8 @@
               </button>
               <h1 id="view-heading" class="view-title desktop-view-title">Overview</h1>
               <span class="v-div" aria-hidden="true"></span>
-              <span id="status-pill" class="pill pill-live" aria-live="polite">
-                <span class="live-dot" aria-hidden="true"></span>
+              <span id="status-pill" class="status-inline is-muted" aria-live="polite">
+                <span class="status-dot is-muted" aria-hidden="true"></span>
                 <span>Connecting</span>
               </span>
             </div>
@@ -358,7 +359,7 @@
                       <label for="channel-search" class="sr-only">Filter channels</label>
                       <input id="channel-search" type="search" class="field-input" placeholder="Filter by login or game" enterkeyhint="search" autocapitalize="none" autocorrect="off">
                     </div>
-                    <span class="meta-text">Select a row to pin a slot or edit streamer_overrides</span>
+                    <span class="meta-text">Select a row to pin a slot or customize channel overrides</span>
                   </div>
 
                   <div class="scroll-x">
@@ -419,7 +420,13 @@
                     <button type="button" class="seg-btn" data-cfg-sub="system" aria-pressed="false">System &amp; Alerts</button>
                     <button type="button" class="seg-btn" data-cfg-sub="json" aria-pressed="false">Raw JSON</button>
                   </div>
-                  <span class="pill pill-mono">Secrets write-only / Atomic tm-fs write</span>
+                  <div class="cfg-bar-meta">
+                    <span class="meta-text">Changes apply live unless marked Restart</span>
+                    <label class="cfg-keys-toggle" for="cfg-show-keys">
+                      <input id="cfg-show-keys" type="checkbox">
+                      <span>Show keys</span>
+                    </label>
+                  </div>
                 </div>
                 <div id="cfg-sub-body"></div>
               </div>
@@ -493,7 +500,7 @@
         <div id="auth-device-panel" class="modal-section">
           <div id="auth-device-options" class="stack-sm">
             <div id="auth-promote-note" class="info-banner" hidden>
-              <span>Adding a second account atomically moves existing data into accounts/ with a backup and zero restart.</span>
+              <span>Your existing account will be backed up automatically. Mining continues without interruption.</span>
             </div>
 
             <label id="auth-device-copy-row" class="check-row" for="auth-device-copy-from" hidden>
@@ -573,7 +580,7 @@
 
         <form id="auth-token-form" class="modal-section stack-sm" autocomplete="off" hidden>
           <div id="auth-token-promote-note" class="info-banner" hidden>
-            <span>Adding a second account atomically moves existing data into accounts/ with a backup and zero restart.</span>
+            <span>Your existing account will be backed up automatically. Mining continues without interruption.</span>
           </div>
 
           <div class="auth-field-group">

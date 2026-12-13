@@ -55,6 +55,7 @@ const SSE_SNAPSHOT_COALESCE_WINDOW: Duration = Duration::from_secs(2);
 const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
+const INTER_FONT_WOFF2: &[u8] = include_bytes!("../assets/inter-latin-var.woff2");
 
 struct StaticAsset {
     content_type: &'static str,
@@ -101,6 +102,44 @@ impl StaticAsset {
 static INDEX_ASSET: StaticAsset = StaticAsset::new("text/html; charset=utf-8", INDEX_HTML_GZ);
 static CSS_ASSET: StaticAsset = StaticAsset::new("text/css; charset=utf-8", APP_CSS_GZ);
 static JS_ASSET: StaticAsset = StaticAsset::new("application/javascript; charset=utf-8", APP_JS_GZ);
+
+struct RawStaticAsset {
+    content_type: &'static str,
+    bytes: &'static [u8],
+    cache_control: &'static str,
+    etag: OnceLock<HeaderValue>,
+}
+
+impl RawStaticAsset {
+    const fn new(
+        content_type: &'static str,
+        bytes: &'static [u8],
+        cache_control: &'static str,
+    ) -> Self {
+        Self {
+            content_type,
+            bytes,
+            cache_control,
+            etag: OnceLock::new(),
+        }
+    }
+
+    fn etag(&self) -> HeaderValue {
+        self.etag
+            .get_or_init(|| {
+                let tag = format!("\"{:032x}-{:x}\"", fnv1a_128(self.bytes), self.bytes.len());
+                HeaderValue::from_str(&tag)
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"asset\""))
+            })
+            .clone()
+    }
+}
+
+static INTER_FONT_ASSET: RawStaticAsset = RawStaticAsset::new(
+    "font/woff2",
+    INTER_FONT_WOFF2,
+    "private, max-age=31536000, immutable",
+);
 
 const CSP_HEADER: &str =
     "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -697,6 +736,7 @@ pub async fn handle_fuzz_bytes(state: &Arc<WebServerState>, input: &[u8]) -> u16
 
 enum Endpoint<'a> {
     Static(&'static StaticAsset),
+    StaticRaw(&'static RawStaticAsset),
     Login,
     Logout,
     Status,
@@ -771,6 +811,9 @@ fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, St
         (&Method::GET, "/") => Ok(Endpoint::Static(&INDEX_ASSET)),
         (&Method::GET, "/app.css") => Ok(Endpoint::Static(&CSS_ASSET)),
         (&Method::GET, "/app.js") => Ok(Endpoint::Static(&JS_ASSET)),
+        (&Method::GET, "/fonts/inter-latin-var.woff2") => {
+            Ok(Endpoint::StaticRaw(&INTER_FONT_ASSET))
+        }
         (&Method::POST, "/api/login") => Ok(Endpoint::Login),
         (&Method::POST, "/api/logout") => Ok(Endpoint::Logout),
         (&Method::GET, "/api/status") => Ok(Endpoint::Status),
@@ -795,6 +838,7 @@ fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, St
             "/"
             | "/app.css"
             | "/app.js"
+            | "/fonts/inter-latin-var.woff2"
             | "/api/login"
             | "/api/logout"
             | "/api/status"
@@ -857,6 +901,7 @@ async fn dispatch_request(
 
     match endpoint {
         Endpoint::Static(asset) => static_response(asset, headers),
+        Endpoint::StaticRaw(asset) => raw_static_response(asset, headers),
         Endpoint::Login => handle_login(state, headers, body).await,
         Endpoint::Logout => handle_logout(state, headers),
         Endpoint::Status => handle_status(state, headers, query).await,
@@ -1848,6 +1893,33 @@ fn static_response(asset: &StaticAsset, headers: &HeaderMap) -> Response<WebBody
     response
         .headers_mut()
         .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    response.headers_mut().insert(ETAG, etag);
+    response
+}
+
+fn raw_static_response(asset: &RawStaticAsset, headers: &HeaderMap) -> Response<WebBody> {
+    let etag = asset.etag();
+    if if_none_match_matches(headers, &etag) {
+        let mut response = build_response(
+            StatusCode::NOT_MODIFIED,
+            asset.content_type,
+            WebBody::Full(Full::new(Bytes::new())),
+        );
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static(asset.cache_control));
+        response.headers_mut().insert(ETAG, etag);
+        return response;
+    }
+
+    let mut response = build_response(
+        StatusCode::OK,
+        asset.content_type,
+        WebBody::Full(Full::new(Bytes::from_static(asset.bytes))),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(asset.cache_control));
     response.headers_mut().insert(ETAG, etag);
     response
 }

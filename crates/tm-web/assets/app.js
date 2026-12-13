@@ -109,6 +109,7 @@
     chSearch: "",
     expandedChannel: null,
     cfgSub: "drops",
+    showConfigKeys: false,
     feedFilter: "all",
     dirty: false,
     rawJsonDirty: false,
@@ -211,12 +212,19 @@
     return p;
   }
 
+  function statusInline(dotClass, label, textClass) {
+    const sp = el("span", textClass ? `status-inline ${textClass}` : "status-inline");
+    if (dotClass) sp.appendChild(el("span", dotClass));
+    sp.appendChild(el("span", "", label));
+    return sp;
+  }
+
   function applyTheme(theme) {
     const root = document.documentElement;
     if (theme === "dark" || theme === "light") {
       root.setAttribute("data-theme", theme);
       document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
-        m.setAttribute("content", theme === "light" ? "#ffffff" : "#0f1011");
+        m.setAttribute("content", theme === "light" ? "#ffffff" : "#0b0c0e");
       });
     }
   }
@@ -298,16 +306,33 @@
   // Sonner-style interruptible toast with pause-on-hover and pause-when-tab-hidden
   function showToast(msg, undoFn) {
     const reg = $("toast-region");
+    while (reg.childElementCount >= 2 && reg.firstElementChild) {
+      const oldest = reg.firstElementChild;
+      if (typeof oldest._dismissNow === "function") oldest._dismissNow();
+      else oldest.remove();
+    }
     const t = el("div", "toast");
     t.appendChild(el("span", "", msg));
     let gone = false;
+    let remaining = undoFn ? 4500 : 2800;
+    let startedAt = Date.now();
+    let timerId = null;
+    const cleanup = () => {
+      window.clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", onVis);
+    };
     const dismiss = () => {
       if (gone) return;
       gone = true;
-      window.clearTimeout(timerId);
-      document.removeEventListener("visibilitychange", onVis);
+      cleanup();
       t.classList.add("is-leaving");
       window.setTimeout(() => t.remove(), 220);
+    };
+    t._dismissNow = () => {
+      if (gone) return;
+      gone = true;
+      cleanup();
+      t.remove();
     };
     if (undoFn) {
       const b = el("button", "toast-undo", "Undo");
@@ -317,9 +342,6 @@
     }
     reg.appendChild(t);
 
-    let remaining = undoFn ? 4500 : 2800;
-    let startedAt = Date.now();
-    let timerId = null;
     const startTimer = () => {
       if (gone || document.hidden) return;
       startedAt = Date.now();
@@ -739,27 +761,34 @@
   function getAccountStateMeta(accState) {
     const s = String(accState || "").toLowerCase();
     if (s === "ready" || s === "running") {
-      return { label: "Ready", dotClass: "status-dot is-ready", pillClass: "pill-live", icon: null, liveDot: true };
+      return { label: "Ready", dotClass: "status-dot is-ready", pillClass: null, inlineClass: "is-live", icon: null };
     }
     if (s === "needs_auth") {
-      return { label: "Needs Login", dotClass: "status-dot is-warn", pillClass: "pill-warn", icon: "warn", liveDot: false };
+      return { label: "Needs Login", dotClass: "status-dot is-warn", pillClass: "pill-warn", inlineClass: null, icon: "warn" };
     }
     if (s === "starting") {
-      return { label: "Starting", dotClass: "status-dot is-warn", pillClass: "pill-mono", icon: null, liveDot: false };
+      return { label: "Starting", dotClass: "status-dot is-warn", pillClass: null, inlineClass: "", icon: null };
     }
     if (s === "setup") {
-      return { label: "Setup", dotClass: "status-dot is-warn", pillClass: "pill-mono", icon: null, liveDot: false };
+      return { label: "Setup", dotClass: "status-dot is-warn", pillClass: null, inlineClass: "", icon: null };
     }
     if (s === "restarting") {
-      return { label: "Restarting", dotClass: "status-dot is-err", pillClass: "pill-err", icon: "error", liveDot: false };
+      return { label: "Restarting", dotClass: "status-dot is-err", pillClass: "pill-err", inlineClass: null, icon: "error" };
     }
     if (s === "paused") {
-      return { label: "Paused", dotClass: "status-dot is-muted", pillClass: "", icon: "minus", liveDot: false };
+      return { label: "Paused", dotClass: "status-dot is-muted", pillClass: null, inlineClass: "is-muted", icon: null };
     }
     if (s === "stopped") {
-      return { label: "Stopped", dotClass: "status-dot is-muted", pillClass: "", icon: "minus", liveDot: false };
+      return { label: "Stopped", dotClass: "status-dot is-muted", pillClass: null, inlineClass: "is-muted", icon: null };
     }
-    return { label: accState || "Unknown", dotClass: "status-dot is-muted", pillClass: "", icon: "minus", liveDot: false };
+    return { label: accState || "Unknown", dotClass: "status-dot is-muted", pillClass: null, inlineClass: "is-muted", icon: null };
+  }
+
+  function renderAccountStateIndicator(meta) {
+    if (meta.pillClass) {
+      return statusPill(meta.pillClass, meta.icon, meta.label, false);
+    }
+    return statusInline(meta.dotClass, meta.label, meta.inlineClass || "");
   }
 
   function formatAccountHandle(accOrId, username) {
@@ -1355,7 +1384,8 @@
     const pill = $("status-pill");
     pill.replaceChildren();
     if (state.dashboardLoading) {
-      pill.className = "pill pill-mono";
+      pill.className = "status-inline is-muted";
+      pill.appendChild(el("span", "status-dot is-muted"));
       pill.appendChild(el("span", "", "Syncing"));
     } else if (state.setupRequired) {
       pill.className = "pill pill-warn";
@@ -1366,12 +1396,12 @@
       pill.appendChild(svgIcon("warn"));
       pill.appendChild(el("span", "", "Needs Login"));
     } else if (state.accountState === "paused") {
-      pill.className = "pill";
-      pill.appendChild(svgIcon("minus"));
+      pill.className = "status-inline is-muted";
+      pill.appendChild(el("span", "status-dot is-muted"));
       pill.appendChild(el("span", "", "Paused"));
     } else if (stState === "ready") {
-      pill.className = "pill pill-live";
-      pill.appendChild(el("span", "live-dot"));
+      pill.className = "status-inline is-live";
+      pill.appendChild(el("span", "status-dot is-ready"));
       const sseTag = state.sseConnected ? "Online" : "Ready";
       pill.appendChild(el("span", "", sseTag));
     } else if (stState === "degraded") {
@@ -1401,7 +1431,7 @@
       row.appendChild(el("span", "host-val", v));
       hm.appendChild(row);
     });
-    $("mobile-host-meta").textContent = `${hostName} / ${uptimeText}`;
+    $("mobile-host-meta").textContent = `${hostName}, up ${uptimeText}`;
 
     $("nav-count-channels").textContent = String(chCount);
     $("nav-count-drops").textContent = String(dropsCount);
@@ -1422,12 +1452,12 @@
       if (typeof acc.live_channels === "number" && typeof acc.total_channels === "number") {
         bits.push(`${acc.live_channels}/${acc.total_channels} live`);
       } else if (typeof acc.channels_count === "number") {
-        bits.push(`${acc.channels_count} ch`);
+        bits.push(plural(acc.channels_count, "channel", "channels"));
       }
       if (typeof acc.watch_slots_active === "number") {
         bits.push(`${acc.watch_slots_active}/2 slots`);
       }
-      if (acc.restarts > 0) bits.push(`Restarts: ${acc.restarts}`);
+      if (acc.restarts > 0) bits.push(plural(acc.restarts, "restart", "restarts"));
       if (acc.last_exit_class) bits.push(acc.last_exit_class);
       if (acc.heartbeat_at_unix) bits.push(fmtAge(acc.heartbeat_at_unix));
       return {
@@ -1436,10 +1466,10 @@
         state: String(acc.state || "unknown"),
         metaInfo: meta,
         selected: Boolean(state.selectedAccount && acc.id === state.selectedAccount),
-        sub: bits.join(" / ")
+        bits
       };
     }) : [];
-    const sig = JSON.stringify([showStrip, state.maxAccounts, accountRows.map((r) => [r.id, r.username, r.state, r.selected, r.sub])]);
+    const sig = JSON.stringify([showStrip, state.maxAccounts, accountRows.map((r) => [r.id, r.username, r.state, r.selected, r.bits])]);
     if (state.sig.accounts === sig) return;
     state.sig.accounts = sig;
 
@@ -1449,7 +1479,7 @@
       return;
     }
     section.hidden = false;
-    $("accounts-count").textContent = `${accountRows.length} / ${state.maxAccounts} configured`;
+    $("accounts-count").textContent = `${accountRows.length} of ${state.maxAccounts} configured`;
     $("overview-add-account-btn").disabled = accountRows.length >= state.maxAccounts;
     for (const acc of accountRows) {
       const chip = el("button", `account-chip${acc.selected ? " is-selected" : ""}`);
@@ -1457,14 +1487,15 @@
       chip.setAttribute("aria-pressed", String(acc.selected));
       const top = el("div", "slot-top");
       const idWrap = el("div", "acct-chip-id");
-      idWrap.appendChild(el("span", acc.metaInfo.dotClass));
       idWrap.appendChild(el("span", "account-id", `@${acc.username}`));
       top.appendChild(idWrap);
-      top.appendChild(statusPill(acc.metaInfo.pillClass, acc.metaInfo.icon, acc.metaInfo.label, acc.metaInfo.liveDot));
+      top.appendChild(renderAccountStateIndicator(acc.metaInfo));
       chip.appendChild(top);
       const foot = el("div", "acct-chip-meta");
-      foot.appendChild(el("span", "meta-text", acc.sub));
-      if (acc.selected) foot.appendChild(el("span", "k-opt-tag k-opt-tag-live", "Selected"));
+      const metaRow = el("div", "acct-meta-items");
+      acc.bits.forEach((b) => metaRow.appendChild(el("span", "acct-meta-item", b)));
+      foot.appendChild(metaRow);
+      if (acc.selected) foot.appendChild(el("span", "acct-selected-label", "Selected"));
       chip.appendChild(foot);
       chip.addEventListener("click", () => selectAccount(acc.id));
       list.appendChild(chip);
@@ -1539,20 +1570,23 @@
 
     for (let i = 0; i < 2; i++) {
       const sl = slots[i];
-      const card = el("div", `slot-card${sl.stalled ? " is-stalled" : ""}`);
+      const isIdle = !sl.active && !sl.pinnedChannel;
+      const card = el("div", `slot-card${isIdle ? " is-idle" : ""}${sl.stalled ? " is-stalled" : ""}`);
       attachSpringTilt(card);
 
       const top = el("div", "slot-top");
       const idGroup = el("div", "slot-id-group");
-      idGroup.appendChild(el("span", "slot-code", `SLOT 0${i + 1}`));
-      const slotTitle = sl.login || sl.pinnedChannel || "Idle";
-      const nm = el("span", "slot-name", slotTitle);
-      if (sl.login || sl.pinnedChannel) nm.title = sl.login || sl.pinnedChannel;
-      idGroup.appendChild(nm);
+      idGroup.appendChild(el("span", "slot-code", `Slot ${i + 1}`));
+      if (!isIdle) {
+        const slotTitle = sl.login || sl.pinnedChannel;
+        const nm = el("span", "slot-name", slotTitle);
+        nm.title = slotTitle;
+        idGroup.appendChild(nm);
+      }
       top.appendChild(idGroup);
 
-      if (!sl.active && !sl.pinnedChannel) {
-        top.appendChild(statusPill("", "minus", "Idle", false));
+      if (isIdle) {
+        top.appendChild(statusInline("status-dot is-muted", "Idle", "is-muted"));
       } else if (!sl.active && sl.pinnedChannel) {
         top.appendChild(statusPill("pill-warn", "pin", "Pin Offline", false));
       } else if (sl.stalled) {
@@ -1562,79 +1596,79 @@
       } else if (sl.active && sl.pinnedChannel && !sl.pinnedActive) {
         top.appendChild(statusPill("pill-live", null, "Auto Fallback", true));
       } else if (sl.progress === "awaiting_first_credit") {
-        top.appendChild(statusPill("pill-mono", "drop", "Awaiting", false));
+        top.appendChild(statusInline("status-dot is-ready", "Awaiting", ""));
       } else if (sl.progress === "earning") {
-        top.appendChild(statusPill("pill-live", null, "Earning", true));
+        top.appendChild(statusInline("status-dot is-ready", "Earning", "is-live"));
       } else {
-        top.appendChild(statusPill("pill-live", null, sl.progress.replace(/_/g, " "), true));
+        top.appendChild(statusInline("status-dot is-ready", sl.progress.replace(/_/g, " "), "is-live"));
       }
       card.appendChild(top);
 
-      const well = el("div", `slot-well${sl.stalled ? " is-hatch" : ""}`);
-      const r1 = el("div", "slot-row");
-      if (sl.active) {
-        r1.appendChild(el("span", "slot-game", sl.game || sl.reason || "Watching"));
-        const right = el("div", "slot-rate-group");
-        if (!sl.stalled) {
-          const wave = svgEl("svg", { viewBox: "0 0 48 14", class: "pulse-svg", "aria-hidden": "true" });
-          const pathD = "M1 8 H12 L16 2.5 L20 12 L24 8 H35 L38 4 L41 11 L44 8 H47";
-          wave.appendChild(svgEl("path", { class: "pulse-base", d: pathD }));
-          wave.appendChild(svgEl("path", { class: "pulse-lead", d: pathD }));
-          right.appendChild(wave);
-        }
-        if (typeof sl.rateHr === "number" && sl.rateHr > 0) {
-          right.appendChild(el("span", "slot-rate", `+${numFmt.format(sl.rateHr)}/hr`));
-        }
-        r1.appendChild(right);
-      } else if (sl.pinnedChannel) {
-        r1.appendChild(el("span", "slot-game", `Pinned channel ${sl.pinnedChannel} is offline`));
-      } else {
+      if (isIdle) {
         const fallbackText = i === 1 && singleStreamDrops && slots[0] && slots[0].dropActive
           ? "Paused for single-stream Drops mode"
           : "Waiting for live channel";
-        r1.appendChild(el("span", "slot-game", fallbackText));
-      }
-      well.appendChild(r1);
-
-      const r2 = el("div", "slot-row");
-      if (sl.active && sl.dropActive && typeof sl.dropPct === "number") {
-        const pct = Math.max(0, Math.min(100, sl.dropPct));
-        const mw = el("div", "meter-wrap meter-flex");
-        const tk = el("div", "meter-track");
-        const fl = el("div", `meter-fill${sl.stalled ? " is-warn" : pct >= 100 ? " is-live" : ""}`);
-        fl.style.transform = `scaleX(${pct / 100})`;
-        tk.appendChild(fl);
-        mw.appendChild(tk);
-        mw.appendChild(el("span", "meta-text", `Drop ${pct}%`));
-        r2.appendChild(mw);
-        well.appendChild(r2);
-        if (sl.pinnedChannel && !sl.pinnedActive) {
-          const r3 = el("div", "slot-row");
-          r3.appendChild(el("span", "meta-text", `pin ${sl.pinnedChannel} offline / ${sl.reason || "auto"}`));
-          well.appendChild(r3);
-        }
+        card.appendChild(el("div", "slot-idle-msg", fallbackText));
       } else {
-        const subBits = [];
+        const well = el("div", `slot-well${sl.stalled ? " is-hatch" : ""}`);
+        const r1 = el("div", "slot-row");
         if (sl.active) {
-          if (sl.pinnedActive) {
-            subBits.push("manual-pin");
-          } else if (sl.pinnedChannel && !sl.pinnedActive) {
-            subBits.push(`pin ${sl.pinnedChannel} offline`);
-            subBits.push(sl.reason || "auto");
-          } else {
-            subBits.push(sl.reason || "auto");
+          r1.appendChild(el("span", "slot-game", sl.game || sl.reason || "Watching"));
+          const right = el("div", "slot-rate-group");
+          if (!sl.stalled) {
+            const wave = svgEl("svg", { viewBox: "0 0 48 14", class: "pulse-svg", "aria-hidden": "true" });
+            const pathD = "M1 8 H12 L16 2.5 L20 12 L24 8 H35 L38 4 L41 11 L44 8 H47";
+            wave.appendChild(svgEl("path", { class: "pulse-base", d: pathD }));
+            wave.appendChild(svgEl("path", { class: "pulse-lead", d: pathD }));
+            right.appendChild(wave);
           }
-          if (sl.age > 0) subBits.push(`watch ${fmtAge(sl.age)}`);
-          if (sl.failures > 0) subBits.push(`${sl.failures} failures`);
-        } else if (sl.pinnedChannel) {
-          subBits.push("Pin active / waiting for live stream");
+          if (typeof sl.rateHr === "number" && sl.rateHr > 0) {
+            right.appendChild(el("span", "slot-rate", `+${numFmt.format(sl.rateHr)}/hr`));
+          }
+          r1.appendChild(right);
         } else {
-          subBits.push("No stream assigned");
+          r1.appendChild(el("span", "slot-game", `Pinned channel ${sl.pinnedChannel} is offline`));
         }
-        r2.appendChild(el("span", "meta-text", subBits.join(" / ")));
-        well.appendChild(r2);
+        well.appendChild(r1);
+
+        const r2 = el("div", "slot-row");
+        if (sl.active && sl.dropActive && typeof sl.dropPct === "number") {
+          const pct = Math.max(0, Math.min(100, sl.dropPct));
+          const mw = el("div", "meter-wrap meter-flex");
+          const tk = el("div", "meter-track");
+          const fl = el("div", `meter-fill${sl.stalled ? " is-warn" : pct >= 100 ? " is-live" : ""}`);
+          fl.style.transform = `scaleX(${pct / 100})`;
+          tk.appendChild(fl);
+          mw.appendChild(tk);
+          mw.appendChild(el("span", "meta-text", `Drop ${pct}%`));
+          r2.appendChild(mw);
+          well.appendChild(r2);
+          if (sl.pinnedChannel && !sl.pinnedActive) {
+            const r3 = el("div", "slot-row");
+            r3.appendChild(el("span", "meta-text", `Pinned ${sl.pinnedChannel} offline, ${sl.reason || "auto"}`));
+            well.appendChild(r3);
+          }
+        } else {
+          const subBits = [];
+          if (sl.active) {
+            if (sl.pinnedActive) {
+              subBits.push("Manual pin");
+            } else if (sl.pinnedChannel && !sl.pinnedActive) {
+              subBits.push(`Pinned ${sl.pinnedChannel} offline`);
+              subBits.push(sl.reason || "auto");
+            } else {
+              subBits.push(sl.reason || "auto");
+            }
+            if (sl.age > 0) subBits.push(`watch ${fmtAge(sl.age)}`);
+            if (sl.failures > 0) subBits.push(`${sl.failures} failures`);
+          } else {
+            subBits.push("Waiting for live stream");
+          }
+          r2.appendChild(el("span", "meta-text", subBits.join(", ")));
+          well.appendChild(r2);
+        }
+        card.appendChild(well);
       }
-      card.appendChild(well);
 
       const ctrls = el("div", "slot-controls");
       const lbl = el("label", "sr-only", `Assign channel to Watch Slot ${i + 1}`);
@@ -1672,7 +1706,7 @@
           const nextPins = [...pins];
           if (val && nextPins[1 - i] === val) nextPins[1 - i] = null;
           nextPins[i] = val;
-          await updateSlots({ slots: nextPins }, val ? `Slot 0${i + 1} pinned to ${val}` : `Slot 0${i + 1} returned to Auto`);
+          await updateSlots({ slots: nextPins }, val ? `Slot ${i + 1} pinned to ${val}` : `Slot ${i + 1} returned to Auto`);
         }
       });
       ctrls.appendChild(lbl);
@@ -1684,7 +1718,7 @@
         clr.addEventListener("click", async () => {
           const nextPins = [...pins];
           nextPins[i] = null;
-          await updateSlots({ slots: nextPins }, `Slot 0${i + 1} returned to Auto`);
+          await updateSlots({ slots: nextPins }, `Slot ${i + 1} returned to Auto`);
         });
         ctrls.appendChild(clr);
       }
@@ -1861,11 +1895,15 @@
     state.sig.chart = chartSig;
     well.replaceChildren();
 
+    const metaStack = document.querySelector(".chart-meta-stack");
+    const readoutEl = $("chart-readout");
     if (state.earningsLoading) {
+      if (metaStack) metaStack.hidden = false;
+      if (readoutEl) readoutEl.hidden = false;
       renderChartLegend(false);
       $("chart-total").textContent = "Syncing";
       $("chart-peak").textContent = "";
-      $("chart-readout").textContent = "";
+      readoutEl.textContent = "";
       const row = el("div", "skel-row-bars");
       [44, 62, 78, 56, 70, 88, 60, 74, 82, 66].forEach((h) => {
         const b = el("div", "skel skel-bar");
@@ -1878,28 +1916,41 @@
 
     const series = normalizeBuckets(state.earnings);
     const hasOther = series.some((p) => p.other > 0);
-    renderChartLegend(hasOther);
-
     const totals = series.map((p) => p.total);
     const grand = state.earnings && typeof state.earnings.total_points === "number"
       ? state.earnings.total_points
       : totals.reduce((a, b) => a + b, 0);
     const peak = totals.length > 0 ? Math.max(...totals) : 0;
+    const isEmpty = series.length === 0 || (grand === 0 && peak === 0);
 
-    $("chart-total").textContent = `${numFmt.format(grand)} pts (${state.range})`;
-    $("chart-peak").textContent = grand === 0 ? "No earnings" : `Peak ${numFmt.format(peak)} pts`;
     $("chart-caption").textContent = `Earnings telemetry for ${state.range}: ${numFmt.format(grand)} total points.`;
+
+    if (isEmpty) {
+      if (metaStack) metaStack.hidden = true;
+      $("chart-total").textContent = "";
+      $("chart-peak").textContent = "";
+      $("chart-legend").replaceChildren();
+      if (readoutEl) {
+        readoutEl.replaceChildren();
+        readoutEl.hidden = true;
+      }
+      const emp = el("div", "chart-empty");
+      emp.appendChild(el("span", "meta-text", state.earnings && state.earnings.unavailable ? "Earnings telemetry unavailable" : "No points recorded in this window"));
+      well.appendChild(emp);
+      return;
+    }
+
+    if (metaStack) metaStack.hidden = false;
+    if (readoutEl) readoutEl.hidden = false;
+    renderChartLegend(hasOther);
+    $("chart-total").textContent = `${numFmt.format(grand)} pts (${state.range})`;
+    $("chart-peak").textContent = `Peak ${numFmt.format(peak)} pts`;
 
     const setReadout = (idx) => {
       const out = $("chart-readout");
       out.replaceChildren();
       if (idx < 0 || idx >= series.length) {
-        const msg = state.earnings && state.earnings.unavailable
-          ? "Earnings telemetry unavailable"
-          : (grand === 0 || series.length === 0)
-            ? "No points recorded in this window"
-            : "Hover or tab across points to inspect breakdown";
-        out.appendChild(el("span", "chart-readout-detail", msg));
+        out.appendChild(el("span", "chart-readout-detail", "Hover or tab across points to inspect breakdown"));
         return;
       }
       const p = series[idx];
@@ -1908,17 +1959,9 @@
       if (p.streak) parts.push(`Streaks ${numFmt.format(p.streak)}`);
       if (p.raid) parts.push(`Raids ${numFmt.format(p.raid)}`);
       if (p.other) parts.push(`Other ${numFmt.format(p.other)}`);
-      out.appendChild(el("span", "chart-readout-detail", parts.join(" / ")));
+      out.appendChild(el("span", "chart-readout-detail", parts.join(", ")));
     };
     setReadout(state.activeIdx);
-
-    if (series.length === 0) {
-      const emp = el("div", "chart-empty");
-      emp.appendChild(el("strong", "", state.earnings && state.earnings.unavailable ? "Earnings telemetry unavailable" : "No earnings recorded"));
-      emp.appendChild(el("span", "cfg-desc", "Points earned from watch minutes, claims, streaks, and raids appear here once recorded."));
-      well.appendChild(emp);
-      return;
-    }
 
     const maxVal = niceCeiling(peak);
     const H = 166;
@@ -2297,11 +2340,11 @@
   function channelSlotBadge(c, slots) {
     const idx = slots.findIndex((s) => s.active && s.login === c.login);
     if (idx === 0 || idx === 1) {
-      if (slots[idx].stalled || c.status === "stalled") return statusPill("pill-warn", "warn", `Slot 0${idx + 1}`, false);
-      return statusPill("pill-live", null, `Slot 0${idx + 1}`, true);
+      if (slots[idx].stalled || c.status === "stalled") return statusPill("pill-warn", "warn", `Slot ${idx + 1}`, false);
+      return statusInline("status-dot is-ready", `Slot ${idx + 1}`, "is-live");
     }
-    if (c.live) return statusPill("pill-mono", "drop", "Live", false);
-    return statusPill("", "minus", "Offline", false);
+    if (c.live) return statusInline("status-dot is-ready", "Live", "is-live");
+    return statusInline("status-dot is-muted", "Offline", "is-muted");
   }
 
   function renderChannelRows(tbody, list, interactiveOverrides) {
@@ -2374,7 +2417,7 @@
       tdSt.appendChild(channelSlotBadge(c, slots));
       tr.appendChild(tdSt);
 
-      const tdGame = el("td", "cell-trunc col-hide-xs", c.game || (c.live ? "Live" : "Offline"));
+      const tdGame = el("td", "cell-trunc col-hide-xs", c.game || "—");
       tdGame.title = c.game || "";
       tr.appendChild(tdGame);
 
@@ -2409,7 +2452,7 @@
         const actRow = el("div", "btn-row-tight");
         [0, 1].forEach((si) => {
           const isPinned = pins[si] === c.login;
-          const b = el("button", `key3d key3d-sm${isPinned ? " key3d-active" : ""}`, isPinned ? `Pinned Slot 0${si + 1}` : `Pin Slot 0${si + 1}`);
+          const b = el("button", `key3d key3d-sm${isPinned ? " key3d-active" : ""}`, isPinned ? `Pinned Slot ${si + 1}` : `Pin Slot ${si + 1}`);
           b.type = "button";
           b.disabled = slotsLocked;
           b.addEventListener("click", async (e) => {
@@ -2417,7 +2460,7 @@
             const nextPins = [...pins];
             if (nextPins[1 - si] === c.login) nextPins[1 - si] = null;
             nextPins[si] = isPinned ? null : c.login;
-            await updateSlots({ slots: nextPins }, nextPins[si] ? `Pinned ${c.login} to Slot 0${si + 1}` : `Unpinned ${c.login}`);
+            await updateSlots({ slots: nextPins }, nextPins[si] ? `Pinned ${c.login} to Slot ${si + 1}` : `Unpinned ${c.login}`);
           });
           actRow.appendChild(b);
         });
@@ -2595,7 +2638,7 @@
     if (drops.length === 0) {
       const emp = el("div", "empty-state");
       emp.appendChild(el("strong", "", "No active Drop campaigns"));
-      emp.appendChild(el("span", "cfg-desc", "Slot 01 automatically prioritizes Drops whenever an eligible streamer goes live."));
+      emp.appendChild(el("span", "cfg-desc", "Slot 1 automatically prioritizes Drops whenever an eligible streamer goes live."));
       list.appendChild(emp);
     } else {
       for (const dr of drops) {
@@ -2609,10 +2652,10 @@
         const pct = dr.claimed ? 100 : Math.max(0, Math.min(100, Math.round((dr.cur / Math.max(1, dr.req)) * 100)));
         const right = el("div", "slot-rate-group");
         right.appendChild(
-          dr.claimed ? statusPill("pill-live", "check", "Claimed", false)
+          dr.claimed ? statusInline("status-dot is-ready", "Claimed", "is-live")
             : dr.status === "blocked" ? statusPill("pill-err", "error", "Blocked", false)
             : dr.status === "warn" ? statusPill("pill-warn", "warn", "Skipped", false)
-            : statusPill("pill-mono", "drop", `${pct}%`, false)
+            : el("span", "meta-text", `${pct}%`)
         );
         right.appendChild(el("span", "meta-text", `${numFmt.format(dr.cur)}/${numFmt.format(dr.req)}m`));
         top.appendChild(right);
@@ -2710,7 +2753,7 @@
     b.classList.toggle("is-restart", hasRestart);
     $("save-banner-msg").textContent = hasRestart
       ? `Unsaved edits (${Array.from(restartKeys).join(", ")} require restart; remaining keys live-reload)`
-      : "Unsaved edits — all changes apply live on save and 30s reload";
+      : "Unsaved edits — all changes apply live on save";
   }
 
   function markDirty(restartKey) {
@@ -2725,7 +2768,7 @@
     const t = el("div", "cfg-title");
     t.appendChild(el("span", "", label));
     if (jsonKey) t.appendChild(el("code", "cfg-key", jsonKey));
-    t.appendChild(restartKey ? statusPill("pill-warn", "warn", "Restart", false) : statusPill("pill-mono", "check", "Live", false));
+    if (restartKey) t.appendChild(statusPill("pill-warn", "warn", "Restart", false));
     cp.appendChild(t);
     if (desc) cp.appendChild(el("div", "cfg-desc", desc));
     row.appendChild(cp);
@@ -2752,7 +2795,7 @@
     const t = el("div", "cfg-title");
     t.appendChild(el("span", "", label));
     if (jsonKey) t.appendChild(el("code", "cfg-key", jsonKey));
-    t.appendChild(restartKey ? statusPill("pill-warn", "warn", "Restart", false) : statusPill("pill-mono", "check", "Live", false));
+    if (restartKey) t.appendChild(statusPill("pill-warn", "warn", "Restart", false));
     cp.appendChild(t);
     if (desc) cp.appendChild(el("div", "cfg-desc", desc));
     row.appendChild(cp);
@@ -2860,6 +2903,7 @@
     closeActiveMenu(false, true);
     $("config-multi-note").hidden = true;
     const host = $("cfg-sub-body");
+    host.classList.toggle("show-cfg-keys", Boolean(state.showConfigKeys));
     host.replaceChildren();
 
     if (state.setupRequired) {
@@ -2992,7 +3036,7 @@
       const pFoot = el("div", "prio-foot");
       pFoot.appendChild(el("span", "prio-foot-title", "How the 2-slot scheduler evaluates rules"));
       pFoot.appendChild(el("span", "", "Rules run top-to-bottom across live monitored channels to fill Twitch's 2 creditable watch slots. Keeping Active Drops first guarantees Drop campaigns outrank points and streaks."));
-      pFoot.appendChild(el("span", "meta-text", "Manual Slot 01 / Slot 02 pins on Overview override this order until unpinned."));
+      pFoot.appendChild(el("span", "meta-text", "Manual slot pins on Overview override this order until unpinned."));
       pCard.appendChild(pFoot);
       grid.appendChild(pCard);
 
@@ -3003,7 +3047,7 @@
       dCard.appendChild(makeSwitchRow("Farm Drops", "farm_drops", "Prioritize live channels with active Drop campaigns.", cfg.farm_drops, null, locked, (v) => { cfg.farm_drops = v; }));
       dCard.appendChild(makeSwitchRow("Auto-Claim Drops", "claim_drops", "Automatically claim finished Drop rewards.", cfg.claim_drops, null, locked, (v) => { cfg.claim_drops = v; }));
       dCard.appendChild(makeSwitchRow("Claim Drops on Startup", "claim_drops_startup", "Claim already-earned Drops when the miner starts.", cfg.claim_drops_startup, "claim_drops_startup", locked, (v) => { cfg.claim_drops_startup = v; }));
-      dCard.appendChild(makeSwitchRow("Single-Stream Drops Focus", "watch_one_stream_when_drops_active", "Pause Slot 02 while Drops are active on Slot 01.", cfg.watch_one_stream_when_drops_active, null, locked, (v) => { cfg.watch_one_stream_when_drops_active = v; }));
+      dCard.appendChild(makeSwitchRow("Single-Stream Drops Focus", "watch_one_stream_when_drops_active", "Pause Slot 2 while Drops are active on Slot 1.", cfg.watch_one_stream_when_drops_active, null, locked, (v) => { cfg.watch_one_stream_when_drops_active = v; }));
       dCard.appendChild(makeInputRow("Linked Account Filter", "drop_account_link", "Filter Drop campaigns by linked game account.", cfg.drop_account_link || "linked", { options: ["linked", "all", "none"] }, "drop_account_link", locked, (v) => { cfg.drop_account_link = v; }));
       dCard.appendChild(makeSwitchRow("Track Global Rewards", "track_rewards", "Poll global Twitch badge and quest campaigns.", cfg.track_rewards, "track_rewards", locked, (v) => { cfg.track_rewards = v; }));
       dCard.appendChild(makeSwitchRow("Steer Spare Slot to Quests", "steer_rewards", "Use an idle slot for finishable watch quests without displacing Drops.", cfg.steer_rewards, "steer_rewards", locked, (v) => { cfg.steer_rewards = v; }));
@@ -3298,7 +3342,7 @@
       tr.appendChild(el("td", "meta-text", fmtAge(t.last_success_unix)));
       const tf = document.createElement("td");
       const fails = t.consecutive_failures || 0;
-      tf.appendChild(statusPill(fails === 0 ? "pill-live" : "pill-warn", fails === 0 ? "check" : "warn", String(fails), false));
+      tf.appendChild(fails === 0 ? statusInline("status-dot is-ready", "0", "is-live") : statusPill("pill-warn", "warn", String(fails), false));
       tr.appendChild(tf);
       tr.appendChild(el("td", "meta-text", t.last_error_class || "OK"));
       tb.appendChild(tr);
@@ -3830,17 +3874,16 @@
 
       const top = el("div", "acct-mgr-top");
       const idRow = el("div", "acct-mgr-id-row");
-      idRow.appendChild(el("span", meta.dotClass));
       idRow.appendChild(el("span", "acct-mgr-name", `@${uname}`));
       if (acc.username && acc.id && acc.username !== acc.id) {
         idRow.appendChild(el("code", "cfg-key", acc.id));
       }
-      idRow.appendChild(statusPill(meta.pillClass, meta.icon, meta.label, meta.liveDot));
-      if (typeof acc.session_encrypted === "boolean") {
-        idRow.appendChild(el("span", "pill pill-mono", acc.session_encrypted ? "AES-256-GCM" : "Plaintext"));
+      idRow.appendChild(renderAccountStateIndicator(meta));
+      if (acc.session_encrypted === false) {
+        idRow.appendChild(statusPill("pill-warn", "warn", "Unencrypted", false));
       }
       if (isSelected) {
-        idRow.appendChild(el("span", "k-opt-tag k-opt-tag-live", "Selected"));
+        idRow.appendChild(el("span", "acct-selected-label", "Selected"));
       }
       top.appendChild(idRow);
 
@@ -3882,18 +3925,20 @@
 
       const metaLine = el("div", "acct-mgr-meta");
       const telemetryBits = [];
-      if (typeof acc.session_points === "number") telemetryBits.push(`Session: ${numFmt.format(acc.session_points)} pts`);
-      if (typeof acc.today_points === "number") telemetryBits.push(`Today: ${numFmt.format(acc.today_points)} pts`);
+      if (typeof acc.session_points === "number") telemetryBits.push(`${numFmt.format(acc.session_points)} session pts`);
+      if (typeof acc.today_points === "number") telemetryBits.push(`${numFmt.format(acc.today_points)} today`);
       if (typeof acc.live_channels === "number" && typeof acc.total_channels === "number") {
-        telemetryBits.push(`Channels: ${acc.live_channels}/${acc.total_channels} live`);
+        telemetryBits.push(`${acc.live_channels}/${acc.total_channels} channels live`);
       } else if (typeof acc.channels_count === "number") {
-        telemetryBits.push(`Channels: ${acc.channels_count}`);
+        telemetryBits.push(plural(acc.channels_count, "channel", "channels"));
       }
-      if (typeof acc.watch_slots_active === "number") telemetryBits.push(`Slots: ${acc.watch_slots_active}/2`);
-      if (typeof acc.active_drops === "number") telemetryBits.push(`Drops: ${acc.active_drops}`);
+      if (typeof acc.watch_slots_active === "number") telemetryBits.push(`${acc.watch_slots_active}/2 slots`);
+      if (typeof acc.active_drops === "number") telemetryBits.push(plural(acc.active_drops, "drop", "drops"));
       if (acc.proxy_in_use) telemetryBits.push(acc.proxy_scheme ? `Proxy (${acc.proxy_scheme})` : "Proxy");
-      if (telemetryBits.length === 0) telemetryBits.push(`Restarts: ${acc.restarts ?? 0}`);
-      metaLine.appendChild(el("span", "", telemetryBits.join(" / ")));
+      if (telemetryBits.length === 0) telemetryBits.push(plural(acc.restarts ?? 0, "restart", "restarts"));
+      const itemsWrap = el("div", "acct-meta-items");
+      telemetryBits.forEach((b) => itemsWrap.appendChild(el("span", "acct-meta-item", b)));
+      metaLine.appendChild(itemsWrap);
       if (acc.auth_error) {
         metaLine.appendChild(el("span", "field-error", acc.auth_error));
       }
@@ -4735,7 +4780,7 @@
 
   // Top & overview controls
   $("goto-channels-btn").addEventListener("click", () => setTab("channels"));
-  $("swap-slots-btn").addEventListener("click", () => updateSlots({ action: "swap" }, "Swapped Watch Slot 01 and Slot 02"));
+  $("swap-slots-btn").addEventListener("click", () => updateSlots({ action: "swap" }, "Swapped Slot 1 and Slot 2"));
   $("auto-slots-btn").addEventListener("click", () => updateSlots({ action: "auto" }, "Both Watch Slots returned to Auto priority"));
 
   $("sync-btn").addEventListener("click", async () => {
@@ -4853,6 +4898,11 @@
       document.querySelectorAll("[data-cfg-sub]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
       renderConfigTab();
     });
+  });
+
+  $("cfg-show-keys").addEventListener("change", (e) => {
+    state.showConfigKeys = Boolean(e.target.checked);
+    $("cfg-sub-body").classList.toggle("show-cfg-keys", state.showConfigKeys);
   });
 
   document.querySelectorAll("[data-feed-filter]").forEach((b) => {

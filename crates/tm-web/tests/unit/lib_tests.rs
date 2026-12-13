@@ -2386,3 +2386,84 @@ async fn handle_fuzz_bytes_covers_account_and_auth_routes() {
     over_auth.extend(std::iter::repeat_n(b' ', MAX_AUTH_BODY_BYTES + 1));
     assert_eq!(handle_fuzz_bytes(&state, &over_auth).await, 413);
 }
+
+#[tokio::test]
+async fn inter_font_woff2_is_served_with_immutable_cache_etag_304_and_security_headers() {
+    let (addr, _backend, stop_tx, handle) = start_test_server().await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://{addr}");
+
+    let resp = client
+        .get(format!("{origin}/fonts/inter-latin-var.woff2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "font/woff2");
+    assert!(resp.headers().contains_key(CONTENT_SECURITY_POLICY));
+    assert_eq!(
+        resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(resp.headers().get(REFERRER_POLICY).unwrap(), "no-referrer");
+    let cache_ctrl = resp.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap();
+    assert!(cache_ctrl.contains("immutable"), "{cache_ctrl}");
+    assert_eq!(cache_ctrl, "private, max-age=31536000, immutable");
+    let etag = resp
+        .headers()
+        .get(ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!etag.is_empty());
+
+    let body = resp.bytes().await.unwrap();
+    assert!(body.starts_with(b"wOF2"));
+    assert_eq!(body.as_ref(), INTER_FONT_WOFF2);
+
+    // Matching If-None-Match returns 304 Not Modified with security headers & Cache-Control.
+    let not_mod = client
+        .get(format!("{origin}/fonts/inter-latin-var.woff2"))
+        .header(IF_NONE_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert!(not_mod.headers().contains_key(CONTENT_SECURITY_POLICY));
+    assert_eq!(
+        not_mod.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        not_mod.headers().get(REFERRER_POLICY).unwrap(),
+        "no-referrer"
+    );
+    assert_eq!(
+        not_mod.headers().get(CACHE_CONTROL).unwrap(),
+        "private, max-age=31536000, immutable"
+    );
+    assert_eq!(not_mod.headers().get(ETAG).unwrap(), etag.as_str());
+    assert!(not_mod.bytes().await.unwrap().is_empty());
+
+    // Non-GET methods return 405 Method Not Allowed.
+    let post_resp = client
+        .post(format!("{origin}/fonts/inter-latin-var.woff2"))
+        .header(ORIGIN, &origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+    // Disallowed Host is rejected with 421.
+    let rebind = client
+        .get(format!("{origin}/fonts/inter-latin-var.woff2"))
+        .header(HOST, "evil.example:8787")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebind.status(), reqwest::StatusCode::MISDIRECTED_REQUEST);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
