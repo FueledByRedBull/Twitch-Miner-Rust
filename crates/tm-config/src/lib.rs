@@ -40,7 +40,8 @@ pub use reload::{
 pub use settings::{build_base_streamer_settings, build_override_settings, parse_chat_presence};
 pub use web_edit::{
     apply_redacted_config_update, parse_twitch_login, redacted_config_view, save_config_file,
-    ConfigSaveOutcome, RedactedConfigView, SecretFlags,
+    validate_web_proxy_url, validate_web_webhook_url, ConfigSaveOutcome, RedactedConfigView,
+    SecretFlags,
 };
 
 #[derive(Debug, Error)]

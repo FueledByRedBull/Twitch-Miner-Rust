@@ -389,6 +389,7 @@ impl DiscordClient {
         Ok(Self {
             client: NetworkPolicy::direct()
                 .http_client_builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
                 .build()?,
         })

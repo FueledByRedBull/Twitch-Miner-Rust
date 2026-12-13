@@ -239,9 +239,12 @@ impl SessionStore {
         let message = session_message(cookie_token);
         for entry in &mut self.entries {
             if hmac::verify(&self.key, &message, &entry.tag).is_ok() {
-                entry.last_seen = now;
                 let csrf_msg = csrf_message(&entry.tag);
-                return hmac::verify(&self.key, &csrf_msg, &supplied_bytes).is_ok();
+                if hmac::verify(&self.key, &csrf_msg, &supplied_bytes).is_ok() {
+                    entry.last_seen = now;
+                    return true;
+                }
+                return false;
             }
         }
         false

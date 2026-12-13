@@ -11,12 +11,12 @@ use crate::{
     WebUiConfig,
 };
 
-const STATE_DIRS: &[&str] = &["cookies", "ledger"];
+const STATE_DIRS: &[&str] = &["cookies", "earnings"];
 const STATE_FILES: &[&str] = &[
     "session.key",
     "streak-cache.json",
-    "identity-cache.json",
-    "prediction-journal.json",
+    "startup-identity.json",
+    "prediction-placements.json",
     "runtime-status.json",
 ];
 

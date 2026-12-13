@@ -2,6 +2,7 @@
 //! config updates for the Web UI and API.
 
 use std::collections::HashSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,17 @@ const RESERVED_TWITCH_ROUTES: &[&str] = &[
 const RESERVED_WINDOWS_DEVICES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+const INTERNAL_HOST_SUFFIXES: &[&str] = &[
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".home.arpa",
+    ".arpa",
+    ".lan",
+    ".ts.net",
 ];
 
 /// Indicates which write-only secret fields are currently populated.
@@ -188,6 +200,208 @@ pub fn save_config_file(
     Ok(())
 }
 
+/// Validates that a Web UI-supplied webhook URL uses `http://` or `https://`
+/// and targets a public host or IP address. Empty or whitespace-only inputs
+/// are allowed.
+pub fn validate_web_webhook_url(raw: &str) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(ConfigError::Validation(String::from(
+            "config.webhook.url must not contain whitespace or control characters",
+        )));
+    }
+    let after_scheme = strip_prefix_ascii_ci(trimmed, "https://")
+        .or_else(|| strip_prefix_ascii_ci(trimmed, "http://"))
+        .ok_or_else(|| {
+            ConfigError::Validation(String::from(
+                "config.webhook.url must be an http:// or https:// URL",
+            ))
+        })?;
+    let host_port = extract_authority_host_port(after_scheme);
+    validate_public_host_port(host_port, "config.webhook.url")
+}
+
+/// Validates that a Web UI-supplied proxy URL satisfies
+/// [`ProxySetting::network_policy`] and targets a public host or IP address.
+/// Empty or whitespace-only inputs are allowed.
+pub fn validate_web_proxy_url(raw: &str) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    ProxySetting::from_setting(trimmed).network_policy()?;
+    let (_, after_scheme) = trimmed.split_once("://").ok_or_else(|| {
+        ConfigError::Validation(String::from("config.proxy must include a URL scheme"))
+    })?;
+    let host_port = extract_authority_host_port(after_scheme);
+    validate_public_host_port(host_port, "config.proxy")
+}
+
+fn extract_authority_host_port(after_scheme: &str) -> &str {
+    let authority_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port)
+}
+
+fn validate_public_host_port(host_port: &str, field: &str) -> Result<(), ConfigError> {
+    if host_port.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field} must include a host"
+        )));
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let (addr_str, after_close) = after_open.split_once(']').ok_or_else(|| {
+            ConfigError::Validation(format!("{field} has a malformed bracketed IPv6 host"))
+        })?;
+        if !after_close.is_empty() {
+            let Some(port) = after_close.strip_prefix(':') else {
+                return Err(ConfigError::Validation(format!(
+                    "{field} has unexpected characters after IPv6 host"
+                )));
+            };
+            validate_port(port, field)?;
+        }
+        let ip = addr_str
+            .parse::<Ipv6Addr>()
+            .map_err(|_| ConfigError::Validation(format!("{field} has an invalid IPv6 host")))?;
+        if is_non_public_ipv6(ip) {
+            return Err(ConfigError::Validation(format!(
+                "{field} cannot target a private, loopback, or non-public IPv6 address"
+            )));
+        }
+        return Ok(());
+    }
+
+    if host_port.contains('[') || host_port.contains(']') {
+        return Err(ConfigError::Validation(format!(
+            "{field} has a malformed host"
+        )));
+    }
+
+    let host = if let Some((host, port)) = host_port.split_once(':') {
+        validate_port(port, field)?;
+        host
+    } else {
+        host_port
+    };
+    validate_public_host_or_ipv4(host, field)
+}
+
+fn validate_port(port: &str, field: &str) -> Result<(), ConfigError> {
+    if port.is_empty()
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+        || matches!(port.parse::<u16>(), Ok(0) | Err(_))
+    {
+        return Err(ConfigError::Validation(format!(
+            "{field} has an invalid port"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_public_host_or_ipv4(host: &str, field: &str) -> Result<(), ConfigError> {
+    if host.is_empty()
+        || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || host.contains('%')
+    {
+        return Err(ConfigError::Validation(format!(
+            "{field} must target a valid public host"
+        )));
+    }
+
+    if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
+        if is_non_public_ipv4(ipv4) {
+            return Err(ConfigError::Validation(format!(
+                "{field} cannot target a private, loopback, or non-public IPv4 address"
+            )));
+        }
+        return Ok(());
+    }
+
+    let normalized = host.strip_suffix('.').unwrap_or(host);
+    if normalized.is_empty() || normalized.split('.').any(str::is_empty) {
+        return Err(ConfigError::Validation(format!(
+            "{field} must target a valid public host"
+        )));
+    }
+
+    if normalized.split('.').all(is_numeric_ipv4_label) {
+        return Err(ConfigError::Validation(format!(
+            "{field} cannot use non-canonical numeric, octal, or hex IPv4 host forms"
+        )));
+    }
+
+    let lower = normalized.to_ascii_lowercase();
+    if !lower.contains('.')
+        || INTERNAL_HOST_SUFFIXES
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+    {
+        return Err(ConfigError::Validation(format!(
+            "{field} cannot target an internal or single-label hostname"
+        )));
+    }
+
+    Ok(())
+}
+
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    } else {
+        !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit())
+    }
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 0
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 168)
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    let segments = ip.segments();
+    if segments[0..6] == [0; 6] {
+        let [a, b] = segments[6].to_be_bytes();
+        let [c, d] = segments[7].to_be_bytes();
+        return is_non_public_ipv4(Ipv4Addr::new(a, b, c, d));
+    }
+    (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xffc0) == 0xfec0
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+}
+
 /// Applies a redacted config edit payload, preserving untouched write-only
 /// secrets unless explicitly cleared, normalizing channel lists, validating,
 /// computing live vs. restart diffs against `running`, and writing atomically.
@@ -198,6 +412,12 @@ pub fn apply_redacted_config_update(
     clear_secrets: &SecretFlags,
     extra_validate: impl FnOnce(&ConfigFile) -> Result<(), ConfigError>,
 ) -> Result<ConfigSaveOutcome, ConfigError> {
+    if clear_secrets.web_ui_password_hash {
+        return Err(ConfigError::Validation(String::from(
+            "web_ui.password_hash cannot be cleared from the Web UI",
+        )));
+    }
+
     let existing = if path.is_file() {
         preview_config(path)?.config
     } else {
@@ -209,6 +429,8 @@ pub fn apply_redacted_config_update(
             ConfigError::Validation(String::from("config root must be a JSON object"))
         })?;
 
+        restore_or_reject_web_ui_password_hash(root, &existing)?;
+        populate_frozen_fields_if_absent(root, &existing)?;
         preserve_or_clear_secrets(root, &existing, clear_secrets)?;
         normalize_channel_list(root, "streamers")?;
         normalize_channel_list(root, "streamers_exclude")?;
@@ -216,7 +438,14 @@ pub fn apply_redacted_config_update(
 
     validate_raw_config_value(&incoming)?;
     let parsed: ConfigFile = serde_json::from_value(incoming)?;
+    verify_frozen_fields_unchanged(&parsed, &existing)?;
     validate_config(&parsed)?;
+    if parsed.webhook.url != existing.webhook.url && !parsed.webhook.url.trim().is_empty() {
+        validate_web_webhook_url(&parsed.webhook.url)?;
+    }
+    if parsed.proxy != existing.proxy && !parsed.proxy.as_str().trim().is_empty() {
+        validate_web_proxy_url(parsed.proxy.as_str())?;
+    }
     extra_validate(&parsed)?;
 
     let changes = diff_configs(running, &parsed)?;
@@ -239,6 +468,74 @@ pub fn apply_redacted_config_update(
         live_keys,
         restart_keys,
     })
+}
+
+fn restore_or_reject_web_ui_password_hash(
+    root: &mut Map<String, Value>,
+    existing: &ConfigFile,
+) -> Result<(), ConfigError> {
+    let Some(web_ui_obj) = root.get_mut("web_ui").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    if is_missing_or_blank(web_ui_obj.get("password_hash")) {
+        web_ui_obj.insert(
+            String::from("password_hash"),
+            Value::String(existing.web_ui.password_hash.clone()),
+        );
+        return Ok(());
+    }
+    Err(ConfigError::Validation(String::from(
+        "web_ui cannot be modified from the Web UI; edit config.json on the host",
+    )))
+}
+
+fn populate_frozen_fields_if_absent(
+    root: &mut Map<String, Value>,
+    existing: &ConfigFile,
+) -> Result<(), ConfigError> {
+    insert_if_missing_or_null(root, "integrity_helper", &existing.integrity_helper)?;
+    insert_if_missing_or_null(root, "web_ui", &existing.web_ui)?;
+    insert_if_missing_or_null(root, "accounts", &existing.accounts)?;
+    insert_if_missing_or_null(root, "username", &existing.username)?;
+    Ok(())
+}
+
+fn insert_if_missing_or_null<T: Serialize>(
+    root: &mut Map<String, Value>,
+    key: &str,
+    existing_value: &T,
+) -> Result<(), ConfigError> {
+    if matches!(root.get(key), None | Some(Value::Null)) {
+        root.insert(key.to_string(), serde_json::to_value(existing_value)?);
+    }
+    Ok(())
+}
+
+fn verify_frozen_fields_unchanged(
+    parsed: &ConfigFile,
+    existing: &ConfigFile,
+) -> Result<(), ConfigError> {
+    if parsed.integrity_helper != existing.integrity_helper {
+        return Err(ConfigError::Validation(String::from(
+            "integrity_helper cannot be modified from the Web UI; edit config.json on the host",
+        )));
+    }
+    if parsed.web_ui != existing.web_ui {
+        return Err(ConfigError::Validation(String::from(
+            "web_ui cannot be modified from the Web UI; edit config.json on the host",
+        )));
+    }
+    if parsed.accounts != existing.accounts {
+        return Err(ConfigError::Validation(String::from(
+            "accounts cannot be modified via PUT /api/config; use the Accounts API or edit config.json on the host",
+        )));
+    }
+    if parsed.username != existing.username {
+        return Err(ConfigError::Validation(String::from(
+            "username cannot be modified via PUT /api/config; use the Accounts API or edit config.json on the host",
+        )));
+    }
+    Ok(())
 }
 
 fn preserve_or_clear_secrets(
@@ -270,14 +567,6 @@ fn preserve_or_clear_secrets(
         &existing.webhook,
         &existing.webhook.url,
         clear_secrets.webhook_url,
-    )?;
-    preserve_or_clear_nested_section(
-        root,
-        "web_ui",
-        "password_hash",
-        &existing.web_ui,
-        &existing.web_ui.password_hash,
-        clear_secrets.web_ui_password_hash,
     )?;
 
     Ok(())

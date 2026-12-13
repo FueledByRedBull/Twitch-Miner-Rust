@@ -2118,16 +2118,16 @@ fn seed_legacy_root_state(work_dir: &Path) {
     )
     .unwrap();
     fs::write(work_dir.join("session.key"), b"0123456789abcdef").unwrap();
-    fs::create_dir_all(work_dir.join("ledger")).unwrap();
+    fs::create_dir_all(work_dir.join("earnings")).unwrap();
     fs::write(
-        work_dir.join("ledger").join("2026-12.jsonl"),
+        work_dir.join("earnings").join("2026-12.jsonl"),
         b"{\"points\":10}\n",
     )
     .unwrap();
     for (name, content) in [
         ("streak-cache.json", b"{\"s\":1}".as_slice()),
-        ("identity-cache.json", b"{\"id\":2}".as_slice()),
-        ("prediction-journal.json", b"{\"p\":3}".as_slice()),
+        ("startup-identity.json", b"{\"id\":2}".as_slice()),
+        ("prediction-placements.json", b"{\"p\":3}".as_slice()),
         ("runtime-status.json", b"{\"r\":4}".as_slice()),
     ] {
         fs::write(work_dir.join(name), content).unwrap();
@@ -2155,7 +2155,13 @@ fn assert_promoted_state_files(root_paths: &AppPaths, account_paths: &AppPaths) 
         b"0123456789abcdef"
     );
     assert_eq!(
-        fs::read(account_paths.work_dir.join("ledger").join("2026-12.jsonl")).unwrap(),
+        fs::read(
+            account_paths
+                .work_dir
+                .join("earnings")
+                .join("2026-12.jsonl")
+        )
+        .unwrap(),
         b"{\"points\":10}\n"
     );
     assert_eq!(
@@ -2163,11 +2169,11 @@ fn assert_promoted_state_files(root_paths: &AppPaths, account_paths: &AppPaths) 
         b"{\"s\":1}"
     );
     assert_eq!(
-        fs::read(account_paths.work_dir.join("identity-cache.json")).unwrap(),
+        fs::read(account_paths.work_dir.join("startup-identity.json")).unwrap(),
         b"{\"id\":2}"
     );
     assert_eq!(
-        fs::read(account_paths.work_dir.join("prediction-journal.json")).unwrap(),
+        fs::read(account_paths.work_dir.join("prediction-placements.json")).unwrap(),
         b"{\"p\":3}"
     );
     assert_eq!(
@@ -2177,10 +2183,10 @@ fn assert_promoted_state_files(root_paths: &AppPaths, account_paths: &AppPaths) 
     for old in [
         "cookies",
         "session.key",
-        "ledger",
+        "earnings",
         "streak-cache.json",
-        "identity-cache.json",
-        "prediction-journal.json",
+        "startup-identity.json",
+        "prediction-placements.json",
         "runtime-status.json",
     ] {
         assert!(
@@ -2539,4 +2545,308 @@ fn remove_account_data_dir_removes_isolated_dir_and_refuses_invalid_ids() {
         let err = remove_account_data_dir(&root_paths, bad_id).unwrap_err();
         assert!(matches!(err, ConfigError::Validation(_)));
     }
+}
+
+fn sample_frozen_config() -> ConfigFile {
+    let exe_path = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    ConfigFile {
+        username: String::new(),
+        accounts: vec![String::from("main")],
+        integrity_helper: IntegrityHelperConfig {
+            command: vec![exe_path],
+            timeout_seconds: 45,
+            min_interval_minutes: 20,
+        },
+        web_ui: WebUiConfig {
+            enabled: true,
+            bind: String::from("127.0.0.1:8787"),
+            password_hash: String::from("pbkdf2$secret-hash"),
+            allowed_hosts: vec![String::from("localhost")],
+        },
+        ..ConfigFile::default()
+    }
+}
+
+#[test]
+fn apply_redacted_config_update_allows_omitted_or_null_frozen_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let on_disk = sample_frozen_config();
+    save_config_file(&path, &on_disk, |_| Ok(())).unwrap();
+    let initial_bytes = fs::read(&path).unwrap();
+
+    // Omitted or null frozen fields are populated from existing and succeed.
+    let mut partial = redacted_config_view(&on_disk).unwrap().config;
+    if let Some(root) = partial.as_object_mut() {
+        root.remove("integrity_helper");
+        root.insert(String::from("web_ui"), Value::Null);
+        root.remove("accounts");
+        root.insert(String::from("username"), Value::Null);
+    }
+    partial["emojis"] = json!(!on_disk.emojis);
+    let outcome = apply_redacted_config_update(
+        &path,
+        &on_disk,
+        partial,
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(outcome.config.integrity_helper, on_disk.integrity_helper);
+    assert_eq!(outcome.config.web_ui, on_disk.web_ui);
+    assert_eq!(outcome.config.accounts, on_disk.accounts);
+    assert_eq!(outcome.config.username, on_disk.username);
+    assert_ne!(fs::read(&path).unwrap(), initial_bytes);
+}
+
+#[test]
+fn apply_redacted_config_update_rejects_frozen_field_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let on_disk = sample_frozen_config();
+    save_config_file(&path, &on_disk, |_| Ok(())).unwrap();
+    let saved_bytes = fs::read(&path).unwrap();
+
+    let mut cases: Vec<(&str, Value, SecretFlags)> = Vec::new();
+
+    let mut bad_helper = redacted_config_view(&on_disk).unwrap().config;
+    bad_helper["integrity_helper"]["timeout_seconds"] = json!(90);
+    cases.push((
+        "integrity_helper cannot be modified",
+        bad_helper,
+        SecretFlags::default(),
+    ));
+
+    let mut bad_web_ui = redacted_config_view(&on_disk).unwrap().config;
+    bad_web_ui["web_ui"]["enabled"] = json!(false);
+    cases.push((
+        "web_ui cannot be modified",
+        bad_web_ui,
+        SecretFlags::default(),
+    ));
+
+    // Reject any non-empty password_hash (even matching existing, preventing hash-guessing probes).
+    let mut hash_probe = redacted_config_view(&on_disk).unwrap().config;
+    hash_probe["web_ui"]["password_hash"] = json!("pbkdf2$secret-hash");
+    cases.push((
+        "web_ui cannot be modified",
+        hash_probe,
+        SecretFlags::default(),
+    ));
+
+    let mut non_string_hash = redacted_config_view(&on_disk).unwrap().config;
+    non_string_hash["web_ui"]["password_hash"] = json!(1234);
+    cases.push((
+        "web_ui cannot be modified",
+        non_string_hash,
+        SecretFlags::default(),
+    ));
+
+    cases.push((
+        "web_ui.password_hash cannot be cleared from the Web UI",
+        redacted_config_view(&on_disk).unwrap().config,
+        SecretFlags {
+            web_ui_password_hash: true,
+            ..SecretFlags::default()
+        },
+    ));
+
+    let mut bad_accounts = redacted_config_view(&on_disk).unwrap().config;
+    bad_accounts["accounts"] = json!(["main", "alt"]);
+    cases.push((
+        "accounts cannot be modified",
+        bad_accounts,
+        SecretFlags::default(),
+    ));
+
+    let mut bad_username = redacted_config_view(&on_disk).unwrap().config;
+    bad_username["username"] = json!("mallory");
+    cases.push((
+        "username cannot be modified",
+        bad_username,
+        SecretFlags::default(),
+    ));
+
+    for (expected_substr, payload, flags) in cases {
+        let err =
+            apply_redacted_config_update(&path, &on_disk, payload, &flags, |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Validation(ref msg) if msg.contains(expected_substr)),
+            "expected {expected_substr:?}, got {err:?}"
+        );
+    }
+
+    assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+}
+
+#[test]
+fn validate_web_ssrf_blocks_internal_targets_and_allows_public_ones() {
+    for empty in ["", "   "] {
+        validate_web_webhook_url(empty).unwrap();
+        validate_web_proxy_url(empty).unwrap();
+    }
+
+    for public_webhook in [
+        "https://hooks.example.com/notify",
+        "http://webhook.example.org:8080/hook?k=v",
+        "https://user:pass@hooks.example.com/notify",
+        "https://8.8.8.8/hook",
+        "https://[2606:4700:4700::1111]:8443/hook",
+    ] {
+        validate_web_webhook_url(public_webhook).unwrap_or_else(|err| {
+            panic!("expected public webhook {public_webhook} to pass: {err}")
+        });
+    }
+
+    for public_proxy in [
+        "socks5h://proxy.example.com:1080",
+        "http://user:pass@8.8.8.8:8080",
+        "socks5h://[2606:4700:4700::1111]:1080",
+    ] {
+        validate_web_proxy_url(public_proxy)
+            .unwrap_or_else(|err| panic!("expected public proxy {public_proxy} to pass: {err}"));
+    }
+
+    let ssrf_hosts = [
+        "127.0.0.1",
+        "127.1.2.3",
+        "0.0.0.0",
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "100.127.255.254",
+        "224.0.0.1",
+        "255.255.255.255",
+        "192.0.0.1",
+        "192.0.2.1",
+        "198.18.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "240.0.0.1",
+        "[::]",
+        "[::1]",
+        "[fc00::1]",
+        "[fd12:3456::1]",
+        "[fe80::1]",
+        "[fec0::1]",
+        "[ff02::1]",
+        "[2001:db8::1]",
+        "[::ffff:127.0.0.1]",
+        "[::127.0.0.1]",
+        "localhost",
+        "LOCALHOST.",
+        "sub.localhost",
+        "tailscale-admin",
+        "foo.local",
+        "foo.internal",
+        "foo.localdomain",
+        "router.home.arpa",
+        "1.0.0.127.in-addr.arpa",
+        "nas.lan",
+        "box.tailnet.ts.net",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "127.1",
+    ];
+
+    for host in ssrf_hosts {
+        let webhook_url = format!("https://{host}/hook");
+        assert!(
+            validate_web_webhook_url(&webhook_url).is_err(),
+            "expected SSRF rejection for webhook {webhook_url}"
+        );
+        let proxy_url = format!("http://{host}:8080");
+        assert!(
+            validate_web_proxy_url(&proxy_url).is_err(),
+            "expected SSRF rejection for proxy {proxy_url}"
+        );
+    }
+
+    assert!(validate_web_webhook_url("https://user@127.0.0.1/hook").is_err());
+    assert!(validate_web_webhook_url("https://127.0.0.1\\@evil.com/hook").is_err());
+    assert!(validate_web_webhook_url("ftp://hooks.example.com/hook").is_err());
+}
+
+#[test]
+fn apply_redacted_config_update_enforces_ssrf_on_changes_and_preserves_existing_internal_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let on_disk = ConfigFile {
+        username: String::from("alice"),
+        proxy: ProxySetting::from_setting("http://127.0.0.1:8080"),
+        webhook: WebhookConfig {
+            url: String::from("http://127.0.0.1:9000/internal-hook"),
+            events: vec![String::from("STARTUP")],
+        },
+        ..ConfigFile::default()
+    };
+    save_config_file(&path, &on_disk, |_| Ok(())).unwrap();
+
+    // Editing an unrelated field preserves pre-existing host-edited internal proxy & webhook.url.
+    let mut unrelated_edit = redacted_config_view(&on_disk).unwrap().config;
+    unrelated_edit["emojis"] = json!(!on_disk.emojis);
+    let preserved = apply_redacted_config_update(
+        &path,
+        &on_disk,
+        unrelated_edit,
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(preserved.config.proxy, on_disk.proxy);
+    assert_eq!(preserved.config.webhook.url, on_disk.webhook.url);
+
+    // Changing webhook.url to a new internal target fails SSRF validation.
+    let mut bad_webhook = redacted_config_view(&preserved.config).unwrap().config;
+    bad_webhook["webhook"]["url"] = json!("http://169.254.169.254/latest/meta-data/");
+    let err = apply_redacted_config_update(
+        &path,
+        &preserved.config,
+        bad_webhook,
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(_)), "{err:?}");
+
+    // Changing proxy to a new internal target fails SSRF validation.
+    let mut bad_proxy = redacted_config_view(&preserved.config).unwrap().config;
+    bad_proxy["proxy"] = json!("socks5h://100.64.0.1:1080");
+    let err = apply_redacted_config_update(
+        &path,
+        &preserved.config,
+        bad_proxy,
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(_)), "{err:?}");
+
+    // Changing webhook.url and proxy to public targets succeeds.
+    let mut public_edit = redacted_config_view(&preserved.config).unwrap().config;
+    public_edit["webhook"]["url"] = json!("https://hooks.example.com/public");
+    public_edit["proxy"] = json!("socks5h://proxy.example.com:1080");
+    let updated = apply_redacted_config_update(
+        &path,
+        &preserved.config,
+        public_edit,
+        &SecretFlags::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        updated.config.webhook.url,
+        "https://hooks.example.com/public"
+    );
+    assert_eq!(
+        updated.config.proxy,
+        ProxySetting::from_setting("socks5h://proxy.example.com:1080")
+    );
 }
