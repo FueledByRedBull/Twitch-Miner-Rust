@@ -1445,6 +1445,16 @@ async fn handle_device_auth_status(
         b.device_auth_status(target.as_deref())
     })
     .await;
+    if let Ok(value) = &result {
+        let is_pending = value
+            .get("flow")
+            .and_then(|flow| flow.get("status"))
+            .and_then(serde_json::Value::as_str)
+            == Some("pending");
+        if !is_pending {
+            invalidate_sse_cache(state);
+        }
+    }
     api_result_response(StatusCode::OK, result)
 }
 
@@ -1597,6 +1607,12 @@ fn handle_events(
                 received = events_rx.recv() => {
                     match received {
                         Ok(event) => {
+                            if matches!(
+                                event.event.as_str(),
+                                "auth_completed" | "auth_required" | "account_removed"
+                            ) {
+                                invalidate_sse_cache(&sse_state);
+                            }
                             if let Ok(json) = serde_json::to_string(&event) {
                                 let frame = format_sse_event("notify", &json);
                                 if tx.send(frame).await.is_err() {

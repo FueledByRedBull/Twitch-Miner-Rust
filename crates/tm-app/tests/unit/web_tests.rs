@@ -1659,6 +1659,7 @@ mod wave2_supervisor_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn setup_mode_boots_cleanly_and_onboards_via_device_code_without_leaking_secrets() {
         let pw_hash = sample_password_hash();
         let h = HubHarness::start_with_config(setup_config(&pw_hash)).await;
@@ -1684,6 +1685,8 @@ mod wave2_supervisor_tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(accts["mode"], "setup");
         assert_eq!(accts["setup_required"], true);
+        assert_eq!(accts["max_accounts"], 8);
+        assert_eq!(accts["default_account"], Value::Null);
         assert_eq!(accts["accounts"], json!([]));
 
         let disk_status = read_status(&h.work_dir.join(STATUS_FILE_NAME)).unwrap();
@@ -1985,7 +1988,7 @@ mod wave2_supervisor_tests {
             .contains("Signed in as @charlie, expected @alice"));
         assert_eq!(std::fs::read(&alice_cookie_path).unwrap(), before_cookies);
 
-        // Re-auth matching login succeeds
+        // Re-auth matching login succeeds and cleanly restarts live account back to ready
         let (st, _, match_resp) = h
             .post_json(
                 "/api/auth/import-token",
@@ -1994,6 +1997,7 @@ mod wave2_supervisor_tests {
             .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(match_resp["login"], "alice");
+        h.wait_for_account_state("alice", "ready").await;
 
         h.stop().await;
         proxy.stop().await;

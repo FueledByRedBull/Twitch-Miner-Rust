@@ -1421,9 +1421,13 @@
       }
       if (typeof acc.live_channels === "number" && typeof acc.total_channels === "number") {
         bits.push(`${acc.live_channels}/${acc.total_channels} live`);
-      } else {
-        bits.push(`Restarts: ${acc.restarts ?? 0}`);
+      } else if (typeof acc.channels_count === "number") {
+        bits.push(`${acc.channels_count} ch`);
       }
+      if (typeof acc.watch_slots_active === "number") {
+        bits.push(`${acc.watch_slots_active}/2 slots`);
+      }
+      if (acc.restarts > 0) bits.push(`Restarts: ${acc.restarts}`);
       if (acc.last_exit_class) bits.push(acc.last_exit_class);
       if (acc.heartbeat_at_unix) bits.push(fmtAge(acc.heartbeat_at_unix));
       return {
@@ -3585,6 +3589,27 @@
     state.dashboardLoading = true;
     state.earningsLoading = true;
     renderAll();
+    if (!nextId) {
+      await fetchDashboard();
+      if (!state.setupRequired && !state.selectedAccount && state.accounts.length > 0) {
+        state.selectedAccount = state.accounts[0].id;
+        saveStoredAccount(state.selectedAccount);
+        await fetchDashboard();
+      }
+      openStream();
+      if (!state.setupRequired) {
+        await Promise.all([
+          fetchEarnings(state.range),
+          fetchConfig()
+        ]);
+      } else {
+        state.earnings = { buckets: [] };
+        state.earningsLoading = false;
+      }
+      renderAll();
+      if (!opts.silent) playSyncSettle();
+      return;
+    }
     openStream();
     await Promise.all([
       fetchDashboard(),
@@ -3861,10 +3886,12 @@
       if (typeof acc.today_points === "number") telemetryBits.push(`Today: ${numFmt.format(acc.today_points)} pts`);
       if (typeof acc.live_channels === "number" && typeof acc.total_channels === "number") {
         telemetryBits.push(`Channels: ${acc.live_channels}/${acc.total_channels} live`);
+      } else if (typeof acc.channels_count === "number") {
+        telemetryBits.push(`Channels: ${acc.channels_count}`);
       }
       if (typeof acc.watch_slots_active === "number") telemetryBits.push(`Slots: ${acc.watch_slots_active}/2`);
       if (typeof acc.active_drops === "number") telemetryBits.push(`Drops: ${acc.active_drops}`);
-      if (acc.proxy_in_use) telemetryBits.push("Proxy");
+      if (acc.proxy_in_use) telemetryBits.push(acc.proxy_scheme ? `Proxy (${acc.proxy_scheme})` : "Proxy");
       if (telemetryBits.length === 0) telemetryBits.push(`Restarts: ${acc.restarts ?? 0}`);
       metaLine.appendChild(el("span", "", telemetryBits.join(" / ")));
       if (acc.auth_error) {
@@ -4221,6 +4248,10 @@
     $("auth-token-advanced").hidden = isReauth;
     $("auth-device-advanced").open = false;
     $("auth-token-advanced").open = false;
+    const devIdGroup = $("auth-device-account-id").closest(".auth-field-group");
+    const tokIdGroup = $("auth-token-account-id").closest(".auth-field-group");
+    if (devIdGroup) devIdGroup.hidden = !isAdd;
+    if (tokIdGroup) tokIdGroup.hidden = !isAdd;
     $("auth-device-account-id").value = "";
     $("auth-device-proxy").value = "";
     $("auth-include-predictions").checked = false;
@@ -4232,8 +4263,9 @@
 
     setAuthMethod(method);
 
+    const targetPending = targetObj && (targetObj.pending_auth || targetObj.active_auth_flow);
     const existingPending = isReauth
-      ? (targetObj && targetObj.active_auth_flow && targetObj.active_auth_flow.status === "pending" ? targetObj.active_auth_flow : null)
+      ? (targetPending && targetPending.status === "pending" ? targetPending : null)
       : (state.pendingNewAuth && state.pendingNewAuth.status === "pending" ? state.pendingNewAuth : null);
 
     if (existingPending) {
@@ -4354,6 +4386,15 @@
       if (!res.ok) {
         showAuth(res.status === 401 ? "" : "Unable to load miner dashboard.");
         return;
+      }
+      if (!state.setupRequired && !state.selectedAccount && state.accounts.length > 0) {
+        state.selectedAccount = state.accounts[0].id;
+        saveStoredAccount(state.selectedAccount);
+        const scoped = await fetchDashboard();
+        if (!scoped.ok) {
+          showAuth(scoped.status === 401 ? "" : "Unable to load selected account.");
+          return;
+        }
       }
       showConsole();
       renderAll();

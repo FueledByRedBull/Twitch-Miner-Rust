@@ -111,6 +111,8 @@ pub(crate) struct AccountCardInfo {
     pub(crate) session_points: Option<i64>,
     pub(crate) today_points: Option<i64>,
     pub(crate) channels_count: usize,
+    pub(crate) watch_slots_active: Option<usize>,
+    pub(crate) active_drops: Option<usize>,
     pub(crate) pending_auth: Option<PublicAuthFlow>,
 }
 
@@ -611,8 +613,15 @@ impl WebControlHub {
     }
 
     fn build_account_cards(&self, now: u64) -> Vec<AccountCardInfo> {
-        let flows = lock(&self.auth_flows);
         let root_cfg = read_lock(&self.root_config).clone();
+        let pending_by_target: BTreeMap<String, PublicAuthFlow> = {
+            let flows = lock(&self.auth_flows);
+            flows
+                .flows
+                .iter()
+                .map(|(k, v)| (k.clone(), v.public.clone()))
+                .collect()
+        };
         let accounts = read_lock(&self.accounts);
         let ordered_ids: Vec<String> = if root_cfg.accounts.is_empty() {
             accounts.keys().cloned().collect()
@@ -642,7 +651,17 @@ impl WebControlHub {
                 } else {
                     None
                 };
-                let pending_auth = flows.flows.get(&id).map(|flow| flow.public.clone());
+                let pending_auth = pending_by_target.get(&id).cloned();
+                let watch_slots_active = child
+                    .as_ref()
+                    .map(|c| c.watch_slots.iter().filter(|slot| slot.selected).count());
+                let active_drops = child.as_ref().map(|c| {
+                    c.counters
+                        .drop_progress
+                        .iter()
+                        .filter(|drop| !drop.is_claimed)
+                        .count()
+                });
                 Some(AccountCardInfo {
                     id: entry.id.clone(),
                     username: entry.username.clone(),
@@ -660,6 +679,8 @@ impl WebControlHub {
                     session_points: child.as_ref().and_then(|c| c.earnings.session_points),
                     today_points: child.as_ref().and_then(|c| c.earnings.today_points),
                     channels_count: entry.channels_count,
+                    watch_slots_active,
+                    active_drops,
                     pending_auth,
                 })
             })
@@ -1088,11 +1109,13 @@ impl WebControlHub {
                     let status = NetworkStatus::from(&policy);
                     (status.proxy_in_use, status.proxy_scheme)
                 });
-        let mut accounts = write_lock(&self.accounts);
-        if let Some(entry) = accounts.get_mut(id) {
-            entry.channels_count = cfg.streamers.len();
-            entry.proxy_in_use = proxy_in_use;
-            entry.proxy_scheme = proxy_scheme;
+        {
+            let mut accounts = write_lock(&self.accounts);
+            if let Some(entry) = accounts.get_mut(id) {
+                entry.channels_count = cfg.streamers.len();
+                entry.proxy_in_use = proxy_in_use;
+                entry.proxy_scheme = proxy_scheme;
+            }
         }
         if self.current_mode() == SupervisorMode::Single {
             *write_lock(&self.root_config) = cfg.clone();
@@ -1103,6 +1126,7 @@ impl WebControlHub {
         let now = unix_now_infallible();
         let mode = self.current_mode();
         let accounts = self.build_account_cards(now);
+        let default_account = accounts.first().map(|a| a.id.clone());
         let pending_new_auth = lock(&self.auth_flows)
             .flows
             .get(NEW_ACCOUNT_TARGET)
@@ -1111,6 +1135,8 @@ impl WebControlHub {
             "mode": mode.as_str(),
             "setup_required": mode == SupervisorMode::Setup,
             "multi_account": mode == SupervisorMode::Multi,
+            "max_accounts": MAX_ACCOUNTS,
+            "default_account": default_account,
             "accounts": accounts,
             "pending_new_auth": pending_new_auth,
         })
@@ -1537,6 +1563,9 @@ impl WebControlHub {
             )
             .await?;
 
+        let target_key = req.account.as_deref().unwrap_or(NEW_ACCOUNT_TARGET);
+        self.cancel_pending_flow_for_target(target_key);
+
         Ok(serde_json::json!({
             "ok": true,
             "account_id": committed.account_id,
@@ -1663,18 +1692,39 @@ impl WebControlHub {
                 &tokens,
                 &validation,
             )?;
-            let wake = {
+            let (wake, restart_handles) = {
                 let mut accounts = write_lock(&self.accounts);
                 if let Some(entry) = accounts.get_mut(target_id) {
                     entry.auth_error = None;
                     entry.has_saved_session = true;
                     entry.session_encrypted = encrypted;
-                    (!entry.paused).then(|| Arc::clone(&entry.auth_wake))
+                    if !entry.paused && entry.live.is_some() {
+                        entry.state = String::from("starting");
+                        entry.restarting_since_unix = None;
+                        entry.last_exit_class = None;
+                        (None, Some((entry.stop_tx.take(), entry.join_handle.take())))
+                    } else {
+                        ((!entry.paused).then(|| Arc::clone(&entry.auth_wake)), None)
+                    }
                 } else {
-                    None
+                    (None, None)
                 }
             };
-            if let Some(wake) = wake {
+            if let Some((stop_tx, join_handle)) = restart_handles {
+                if let Some(tx) = stop_tx {
+                    let _ = tx.send(true);
+                }
+                if let Some(handle) = join_handle {
+                    let _ = handle.await;
+                }
+                {
+                    let mut accounts = write_lock(&self.accounts);
+                    if let Some(entry) = accounts.get_mut(target_id) {
+                        entry.live = None;
+                    }
+                }
+                self.spawn_account_supervisor(target_id);
+            } else if let Some(wake) = wake {
                 wake.notify_one();
             }
             self.invalidate_aggregate_cache();

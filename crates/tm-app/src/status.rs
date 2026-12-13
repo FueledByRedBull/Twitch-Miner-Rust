@@ -246,7 +246,7 @@ pub(crate) struct WatchSlotStatus {
     broadcast_key: Option<String>,
     last_server_confirmed_points_unix: Option<u64>,
     last_context_observed_unix: Option<u64>,
-    selected: bool,
+    pub(crate) selected: bool,
     selection_reason: Option<String>,
     last_activity_unix: u64,
     last_accepted_watch_unix: Option<u64>,
