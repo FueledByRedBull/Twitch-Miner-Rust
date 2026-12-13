@@ -676,16 +676,20 @@
     const st = getStatus();
     const channels = getChannels();
     const pins = getSlotPins();
-    const rawSlots = Array.isArray(st.watch_slots) ? st.watch_slots : [];
+    const dashSlots = state.dashboard && Array.isArray(state.dashboard.watch_slots)
+      ? state.dashboard.watch_slots
+      : null;
+    const rawSlots = dashSlots || (Array.isArray(st.watch_slots) ? st.watch_slots : []);
     const out = [];
     for (let i = 0; i < 2; i++) {
       const ws = rawSlots.find((s) => s && s.slot === i) || rawSlots[i] || null;
       const pin = pins[i];
-      const login = (ws && ws.selected && ws.channel_key) ? ws.channel_key : pin;
+      const wsLogin = ws && ws.selected ? (ws.login || ws.channel_key || null) : null;
+      const login = wsLogin || pin;
       const ch = login ? channels.find((c) => c.login === login) : null;
       const progress = ws && ws.progress ? String(ws.progress) : (login ? "earning" : "idle");
       const stalled = progress === "stalled" || progress === "first_credit_overdue" || (ch && ch.status === "stalled");
-      const active = Boolean((ws && ws.selected && ws.channel_key) || ch);
+      const active = Boolean(wsLogin || (ch && ch.live));
       out.push({
         slot: i,
         login: login || null,
@@ -2377,26 +2381,35 @@
 
   function buildConfigPayloadForSave() {
     const payload = JSON.parse(JSON.stringify(state.config || {}));
-    if (state.secretEdits.proxy.clear) {
+    const clearSecrets = {
+      proxy: Boolean(state.secretEdits.proxy.clear),
+      discord_webhook_api: Boolean(state.secretEdits["discord.webhook_api"].clear),
+      webhook_url: Boolean(state.secretEdits["webhook.url"].clear),
+      web_ui_password_hash: false
+    };
+    if (clearSecrets.proxy) {
       payload.proxy = "";
     } else if (state.secretEdits.proxy.value) {
       payload.proxy = state.secretEdits.proxy.value;
     }
-    if (state.secretEdits["discord.webhook_api"].clear) {
+    if (clearSecrets.discord_webhook_api) {
       payload.discord ||= {};
       payload.discord.webhook_api = "";
     } else if (state.secretEdits["discord.webhook_api"].value) {
       payload.discord ||= {};
       payload.discord.webhook_api = state.secretEdits["discord.webhook_api"].value;
     }
-    if (state.secretEdits["webhook.url"].clear) {
+    if (clearSecrets.webhook_url) {
       payload.webhook ||= {};
       payload.webhook.url = "";
     } else if (state.secretEdits["webhook.url"].value) {
       payload.webhook ||= {};
       payload.webhook.url = state.secretEdits["webhook.url"].value;
     }
-    return payload;
+    return {
+      config: payload,
+      clear_secrets: clearSecrets
+    };
   }
 
   function renderActivityTab() {
@@ -2925,11 +2938,17 @@
         showToast(await readErrorMsg(resp, "Failed to save configuration."));
         return;
       }
-      const needsRestart = state.dirtyRestartKeys.size > 0;
+      const resData = await resp.json().catch(() => null);
+      const restartKeys = resData && Array.isArray(resData.restart_keys)
+        ? resData.restart_keys
+        : Array.from(state.dirtyRestartKeys);
+      const needsRestart = restartKeys.length > 0;
       await fetchConfig();
       await fetchDashboard();
       renderAll();
-      showToast(needsRestart ? "Saved config.json — restart-only keys queued" : "Saved config.json atomically — live reload queued");
+      showToast(needsRestart
+        ? `Saved config.json (${restartKeys.join(", ")} require restart)`
+        : "Saved config.json atomically — live reload queued");
     } catch (_) {
       showToast("Network error while saving configuration.");
     } finally {

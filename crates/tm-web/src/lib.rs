@@ -900,11 +900,12 @@ async fn handle_update_channel_override(
 async fn build_sse_snapshot(backend: &Arc<dyn WebBackend>) -> Option<Bytes> {
     let backend = Arc::clone(backend);
     tokio::task::spawn_blocking(move || {
-        let status_data = backend.status_json().to_string().replace(['\r', '\n'], " ");
-        let dashboard_data = backend
-            .dashboard_json()
-            .to_string()
+        let dashboard = backend.dashboard_json();
+        let status_data = dashboard
+            .get("status")
+            .map_or_else(|| backend.status_json().to_string(), ToString::to_string)
             .replace(['\r', '\n'], " ");
+        let dashboard_data = dashboard.to_string().replace(['\r', '\n'], " ");
         Bytes::from(format!(
             "event: status\ndata: {status_data}\n\nevent: dashboard\ndata: {dashboard_data}\n\n"
         ))
