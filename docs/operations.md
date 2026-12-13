@@ -889,6 +889,28 @@ The built-in Web UI is off by default. To enable it:
    session cookies `HttpOnly; Secure; SameSite=Strict` and emits
    `X-Accel-Buffering: no` on `/api/events`.
 
+### Onboarding and accounts in the Web UI
+
+When the miner starts without a linked Twitch account (`username` left as the
+placeholder), the Web UI opens on a setup card in Overview. Select **Connect
+Twitch Account** to run a Twitch Device Login and authorize the code at
+`https://www.twitch.tv/activate`, or switch to **Paste OAuth Token** to import
+an existing `auth-token`. Once validated, the miner saves the session
+encrypted with `AES-256-GCM` and starts watching right away.
+
+The sidebar account switcher (or the header switcher pill on narrow screens)
+switches between up to 8 accounts, opens **Manage Accounts...**, or adds an
+account through **+ Add Twitch Account**. Adding a second account to a
+single-account setup moves the existing `config.json`, cookies, ledger, and
+caches into `accounts/<id>/` with a backup and keeps mining without a manual
+restart.
+
+Watch Slots, Channels, Drops, Config, and Activity apply to whichever account
+is selected in the switcher. From **Manage Accounts...**, you can pause or
+resume an account, reconnect an expired session in place, or remove an account
+while choosing whether to keep or delete its saved cookies, config, and
+earnings history.
+
 ## Building images yourself
 
 `scripts/build-multiarch.ps1` needs Docker with buildx. Without `-Push` it

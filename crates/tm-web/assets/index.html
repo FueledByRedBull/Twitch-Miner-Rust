@@ -58,6 +58,28 @@
             <span id="side-version" class="ver-tag">v0.5</span>
           </div>
 
+          <div class="side-acct-wrap">
+            <button
+              id="account-switcher-btn"
+              type="button"
+              class="acct-switch-btn"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-label="Switch Twitch account"
+            >
+              <span class="acct-switch-main">
+                <span id="side-acct-dot" class="status-dot is-muted" aria-hidden="true"></span>
+                <span id="side-acct-label" class="acct-switch-label">Connecting</span>
+              </span>
+              <span class="acct-switch-right">
+                <span id="side-acct-count" class="nav-count" hidden>0</span>
+                <span class="k-select-chev" aria-hidden="true">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </span>
+              </span>
+            </button>
+          </div>
+
           <nav class="side-nav" role="tablist" aria-label="Dashboard views">
             <button type="button" class="side-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
               <span class="side-btn-left">
@@ -104,6 +126,21 @@
           <header class="pane-header">
             <div class="header-left">
               <span class="mobile-brand">Twitch Miner</span>
+              <button
+                id="account-switcher-mobile-btn"
+                type="button"
+                class="account-pill-mobile"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-label="Switch Twitch account"
+              >
+                <span id="mob-acct-dot" class="status-dot is-muted" aria-hidden="true"></span>
+                <span id="mob-acct-label" class="acct-switch-label">Connecting</span>
+                <span id="mob-acct-count" class="nav-count" hidden>0</span>
+                <span class="k-select-chev" aria-hidden="true">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </span>
+              </button>
               <h1 id="view-heading" class="view-title desktop-view-title">Overview</h1>
               <span class="v-div" aria-hidden="true"></span>
               <span id="status-pill" class="pill pill-live" aria-live="polite">
@@ -135,6 +172,27 @@
           </nav>
 
           <main id="main-content" class="workspace">
+            <div id="auth-alert-banner" class="alert-banner is-warn" role="alert" hidden>
+              <div class="alert-banner-copy">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                <span id="auth-alert-msg" class="alert-banner-msg"></span>
+                <span id="auth-alert-detail" class="meta-text" hidden></span>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="key3d key3d-sm key3d-primary" id="auth-alert-btn">Reconnect Twitch</button>
+              </div>
+            </div>
+
+            <div id="paused-alert-banner" class="alert-banner" hidden>
+              <div class="alert-banner-copy">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+                <span id="paused-alert-msg" class="alert-banner-msg"></span>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="key3d key3d-sm key3d-primary" id="paused-resume-btn">Resume Account</button>
+              </div>
+            </div>
+
             <div id="save-banner" class="save-banner" hidden>
               <span id="save-banner-msg" class="save-banner-msg">Unsaved configuration changes</span>
               <div class="btn-row">
@@ -144,12 +202,38 @@
             </div>
 
             <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
-              <div class="stack-md">
+              <div id="onboarding-card" class="onboarding-wrap" hidden>
+                <div class="panel onboarding-card">
+                  <div class="onboarding-head">
+                    <span class="brand-mark" aria-hidden="true">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                    </span>
+                    <div class="onboarding-titles">
+                      <h2 class="onboarding-title">Connect your Twitch account</h2>
+                      <span class="meta-text">First-time setup</span>
+                    </div>
+                  </div>
+                  <div class="onboarding-copy">
+                    <p>Sign in with official Twitch Device Login to auto-detect your Twitch username and start mining Watch Points and Drops immediately.</p>
+                    <p>Your session is saved locally with AES-256-GCM encryption and refreshes automatically.</p>
+                  </div>
+                  <div class="onboarding-actions">
+                    <button id="onboarding-connect-btn" type="button" class="key3d key3d-primary">Connect Twitch Account</button>
+                    <button id="onboarding-token-btn" type="button" class="key3d">Paste OAuth Token instead</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="overview-normal-content" class="stack-md">
                 <section id="accounts-section" class="panel" aria-labelledby="accounts-heading" hidden>
                   <div class="panel-head">
                     <div class="panel-title-row">
                       <h2 id="accounts-heading" class="panel-title">Supervised Accounts</h2>
                       <span id="accounts-count" class="meta-text"></span>
+                    </div>
+                    <div class="btn-row-tight">
+                      <button type="button" class="key3d key3d-sm" id="overview-manage-accounts-btn">Manage Accounts</button>
+                      <button type="button" class="key3d key3d-sm key3d-primary" id="overview-add-account-btn">+ Add Account</button>
                     </div>
                   </div>
                   <div id="accounts-list" class="accounts-strip"></div>
@@ -242,9 +326,7 @@
 
             <section id="panel-channels" role="tabpanel" aria-labelledby="tab-channels" hidden>
               <div class="stack-sm">
-                <div id="channels-multi-note" class="info-banner" hidden>
-                  <span>Multi-account supervision is active. Per-account channel lists and overrides are managed individually in each account configuration.</span>
-                </div>
+                <div id="channels-multi-note" class="info-banner" hidden></div>
                 <div class="panel">
                   <div class="panel-head">
                     <div class="panel-title-row">
@@ -329,9 +411,7 @@
 
             <section id="panel-config" role="tabpanel" aria-labelledby="tab-config" hidden>
               <div class="stack-sm">
-                <div id="config-multi-note" class="info-banner" hidden>
-                  <span>Multi-account supervision is active. Per-account configurations are managed individually and single-account edits are disabled here.</span>
-                </div>
+                <div id="config-multi-note" class="info-banner" hidden></div>
                 <div class="section-bar">
                   <div class="segmented" role="group" aria-label="Configuration sections">
                     <button type="button" class="seg-btn" data-cfg-sub="drops" aria-pressed="true">Priority &amp; Drops</button>
@@ -389,6 +469,171 @@
           </footer>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title" hidden>
+    <div class="modal-dialog modal-auth">
+      <div class="modal-head">
+        <div class="panel-title-row">
+          <h2 id="auth-modal-title" class="modal-title">Connect Twitch Account</h2>
+          <span id="auth-modal-badge" class="pill pill-mono" hidden></span>
+        </div>
+        <button id="auth-modal-close" type="button" class="key3d key3d-sm key3d-icon" aria-label="Close Twitch connection dialog">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="segmented modal-seg" role="tablist" aria-label="Twitch authorization method">
+          <button type="button" class="seg-btn" role="tab" id="auth-tab-device" data-auth-method="device" aria-selected="true">Twitch Device Login</button>
+          <button type="button" class="seg-btn" role="tab" id="auth-tab-token" data-auth-method="token" aria-selected="false">Paste OAuth Token</button>
+        </div>
+
+        <div id="auth-device-panel" class="modal-section">
+          <div id="auth-device-options" class="stack-sm">
+            <div id="auth-promote-note" class="info-banner" hidden>
+              <span>Adding a second account atomically moves existing data into accounts/ with a backup and zero restart.</span>
+            </div>
+
+            <label id="auth-device-copy-row" class="check-row" for="auth-device-copy-from" hidden>
+              <input id="auth-device-copy-from" type="checkbox" checked>
+              <span id="auth-device-copy-label">Copy monitored channels &amp; drop defaults</span>
+            </label>
+
+            <details id="auth-device-advanced" class="adv-details">
+              <summary class="adv-summary">Advanced options</summary>
+              <div class="adv-body stack-sm">
+                <div class="auth-field-group">
+                  <label class="field-label" for="auth-device-account-id">Custom Account ID (optional)</label>
+                  <input id="auth-device-account-id" type="text" class="field-input" placeholder="Auto-filled from Twitch login" autocapitalize="none" autocorrect="off" spellcheck="false">
+                </div>
+                <div class="auth-field-group">
+                  <label class="field-label" for="auth-device-proxy">Proxy URL (optional)</label>
+                  <input id="auth-device-proxy" type="text" class="field-input" placeholder="socks5h://host:1080" autocapitalize="none" autocorrect="off" spellcheck="false">
+                </div>
+                <label class="check-row" for="auth-include-predictions">
+                  <input id="auth-include-predictions" type="checkbox">
+                  <span>Include predictions scope</span>
+                </label>
+              </div>
+            </details>
+
+            <p id="auth-device-options-error" class="field-error" role="alert" hidden></p>
+
+            <div class="modal-actions">
+              <button id="auth-generate-btn" type="button" class="key3d key3d-primary">Generate Activation Code</button>
+            </div>
+          </div>
+
+          <div id="auth-device-active" class="stack-sm" hidden>
+            <p class="auth-subtitle">Open Twitch activation and enter this code to authorize your account:</p>
+            <div class="device-code-well">
+              <code id="auth-user-code" class="device-code-val">----</code>
+              <button id="auth-copy-code-btn" type="button" class="key3d key3d-sm">Copy Code</button>
+            </div>
+            <div class="device-activate-row">
+              <a id="auth-activate-link" href="https://www.twitch.tv/activate" target="_blank" rel="noopener noreferrer" class="key3d key3d-primary key3d-full">Open twitch.tv/activate</a>
+            </div>
+            <div class="auth-progress-track" aria-hidden="true">
+              <div id="auth-progress-fill" class="auth-progress-fill"></div>
+            </div>
+            <div class="device-status-row">
+              <span id="auth-flow-status" class="meta-text" aria-live="polite">Waiting for Twitch approval...</span>
+              <span id="auth-countdown" class="meta-text" aria-live="polite">15:00 remaining</span>
+            </div>
+            <div class="modal-actions">
+              <button id="auth-cancel-btn" type="button" class="key3d">Cancel</button>
+            </div>
+          </div>
+
+          <div id="auth-device-complete" class="auth-complete-box" hidden>
+            <div class="auth-complete-head">
+              <span class="pill pill-live">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Connected</span>
+              </span>
+              <span id="auth-complete-msg" class="drop-name">Connected — starting miner...</span>
+            </div>
+          </div>
+
+          <div id="auth-device-error-state" class="stack-sm" hidden>
+            <div class="alert-banner is-err" role="alert">
+              <div class="alert-banner-copy">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+                <span id="auth-device-fail-msg" class="alert-banner-msg">Authorization failed.</span>
+              </div>
+            </div>
+            <div class="modal-actions">
+              <button id="auth-retry-btn" type="button" class="key3d key3d-primary">Generate New Code</button>
+              <button id="auth-fail-back-btn" type="button" class="key3d">Back</button>
+            </div>
+          </div>
+        </div>
+
+        <form id="auth-token-form" class="modal-section stack-sm" autocomplete="off" hidden>
+          <div id="auth-token-promote-note" class="info-banner" hidden>
+            <span>Adding a second account atomically moves existing data into accounts/ with a backup and zero restart.</span>
+          </div>
+
+          <div class="auth-field-group">
+            <label class="field-label" for="auth-token-input">Twitch OAuth Token</label>
+            <input
+              id="auth-token-input"
+              type="password"
+              class="field-input"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Paste Twitch auth-token cookie or OAuth token"
+              required
+            >
+            <span class="cfg-desc">Validated directly with Twitch and stored encrypted locally.</span>
+          </div>
+
+          <label id="auth-token-copy-row" class="check-row" for="auth-token-copy-from" hidden>
+            <input id="auth-token-copy-from" type="checkbox" checked>
+            <span id="auth-token-copy-label">Copy monitored channels &amp; drop defaults</span>
+          </label>
+
+          <details id="auth-token-advanced" class="adv-details">
+            <summary class="adv-summary">Advanced options</summary>
+            <div class="adv-body stack-sm">
+              <div class="auth-field-group">
+                <label class="field-label" for="auth-token-account-id">Custom Account ID (optional)</label>
+                <input id="auth-token-account-id" type="text" class="field-input" placeholder="Auto-filled from Twitch login" autocapitalize="none" autocorrect="off" spellcheck="false">
+              </div>
+              <div class="auth-field-group">
+                <label class="field-label" for="auth-token-proxy">Proxy URL (optional)</label>
+                <input id="auth-token-proxy" type="text" class="field-input" placeholder="socks5h://host:1080" autocapitalize="none" autocorrect="off" spellcheck="false">
+              </div>
+            </div>
+          </details>
+
+          <p id="auth-token-error" class="field-error" role="alert" hidden></p>
+
+          <div class="modal-actions">
+            <button id="auth-import-btn" type="submit" class="key3d key3d-primary">Validate &amp; Connect</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="accounts-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="accounts-modal-title" hidden>
+    <div class="modal-dialog modal-accounts">
+      <div class="modal-head">
+        <div class="panel-title-row">
+          <h2 id="accounts-modal-title" class="modal-title">Manage Twitch Accounts</h2>
+          <span id="accounts-modal-counter" class="meta-text">0 / 8 accounts</span>
+        </div>
+        <div class="btn-row-tight">
+          <button id="accounts-modal-add-btn" type="button" class="key3d key3d-sm key3d-primary">+ Add Twitch Account</button>
+          <button id="accounts-modal-close" type="button" class="key3d key3d-sm key3d-icon" aria-label="Close account manager">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="accounts-modal-list" class="modal-body accounts-mgr-list"></div>
     </div>
   </div>
 

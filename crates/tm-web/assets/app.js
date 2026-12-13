@@ -51,11 +51,40 @@
   const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const nowUnix = () => Math.floor(Date.now() / 1000);
 
+  const SELECTED_ACCOUNT_STORAGE_KEY = "tm-selected-account";
+
+  function loadStoredAccount() {
+    try {
+      const val = window.sessionStorage.getItem(SELECTED_ACCOUNT_STORAGE_KEY);
+      if (val && /^[a-z0-9_]{1,25}$/.test(val)) return val;
+    } catch (_) {}
+    return null;
+  }
+
+  function saveStoredAccount(accountId) {
+    try {
+      if (accountId && /^[a-z0-9_]{1,25}$/.test(accountId)) {
+        window.sessionStorage.setItem(SELECTED_ACCOUNT_STORAGE_KEY, accountId);
+      } else {
+        window.sessionStorage.removeItem(SELECTED_ACCOUNT_STORAGE_KEY);
+      }
+    } catch (_) {}
+  }
+
   const state = {
     csrf: "",
     authenticated: false,
     dashboard: null,
     dashboardLoading: true,
+    mode: "single",
+    setupRequired: false,
+    selectedAccount: loadStoredAccount(),
+    selectedUsername: null,
+    accountState: "ready",
+    accountAuthError: null,
+    accounts: [],
+    maxAccounts: 8,
+    pendingNewAuth: null,
     earnings: null,
     earningsLoading: true,
     config: null,
@@ -99,7 +128,27 @@
       activity: "",
       chart: ""
     },
-    dirtyRestartKeys: new Set()
+    dirtyRestartKeys: new Set(),
+    modal: {
+      open: null,
+      lastFocus: null
+    },
+    authModal: {
+      mode: "onboarding",
+      targetAccount: null,
+      method: "device",
+      flow: null,
+      pollTimer: 0,
+      tickTimer: 0,
+      autoCloseTimer: 0,
+      starting: false,
+      importing: false
+    },
+    accountsModal: {
+      loading: false,
+      confirmRemoveId: null,
+      deleteDataById: {}
+    }
   };
 
   function el(tag, cls, text) {
@@ -356,6 +405,56 @@
     closeActiveMenu(false, true);
   }, { capture: true, passive: true });
 
+  function handleMenuKeydown(e, triggerBtn, onTypeChar) {
+    if (!activeMenu || activeMenu.trigger !== triggerBtn) return false;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeActiveMenu(true, false);
+    } else if (e.key === "Tab") {
+      closeActiveMenu(false, true);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      activeMenu.setActive((activeMenu.getActive() + 1) % activeMenu.count, true);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      activeMenu.setActive((activeMenu.getActive() - 1 + activeMenu.count) % activeMenu.count, true);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      activeMenu.setActive(0, true);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      activeMenu.setActive(activeMenu.count - 1, true);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      activeMenu.commit(activeMenu.getActive());
+    } else if (onTypeChar && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      onTypeChar(e.key.toLowerCase());
+    }
+    return true;
+  }
+
+  function positionPortalMenu(btn, menu, minWidth) {
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const menuW = Math.min(vw - 16, Math.max(rect.width, minWidth));
+    const left = Math.max(8, Math.min(rect.left, vw - menuW - 8));
+    const below = vh - rect.bottom - 12;
+    const above = rect.top - 12;
+
+    menu.style.width = `${Math.round(menuW)}px`;
+    menu.style.left = `${Math.round(left)}px`;
+    if (below < 176 && above > below) {
+      menu.dataset.side = "top";
+      menu.style.maxHeight = `${Math.max(110, Math.min(320, Math.floor(above)))}px`;
+      menu.style.bottom = `${Math.round(vh - rect.top + 5)}px`;
+    } else {
+      menu.dataset.side = "bottom";
+      menu.style.maxHeight = `${Math.max(110, Math.min(320, Math.floor(below)))}px`;
+      menu.style.top = `${Math.round(rect.bottom + 5)}px`;
+    }
+  }
+
   function createSelect({ id, variant = "field", ariaLabel, items, value, minWidth = 176, disabled = false, onChange }) {
     let currentValue = value ?? "";
     const btn = el("button", `k-select k-select-${variant}`);
@@ -468,25 +567,7 @@
         }
       });
 
-      const rect = btn.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const menuW = Math.min(vw - 16, Math.max(rect.width, minWidth));
-      const left = Math.max(8, Math.min(rect.left, vw - menuW - 8));
-      const below = vh - rect.bottom - 12;
-      const above = rect.top - 12;
-
-      menu.style.width = `${Math.round(menuW)}px`;
-      menu.style.left = `${Math.round(left)}px`;
-      if (below < 176 && above > below) {
-        menu.dataset.side = "top";
-        menu.style.maxHeight = `${Math.max(110, Math.min(272, Math.floor(above)))}px`;
-        menu.style.bottom = `${Math.round(vh - rect.top + 5)}px`;
-      } else {
-        menu.dataset.side = "bottom";
-        menu.style.maxHeight = `${Math.max(110, Math.min(272, Math.floor(below)))}px`;
-        menu.style.top = `${Math.round(rect.bottom + 5)}px`;
-      }
+      positionPortalMenu(btn, menu, minWidth);
 
       const hostCard = btn.closest(".slot-card");
       if (hostCard) hostCard.style.transform = "";
@@ -508,36 +589,213 @@
         }
         return;
       }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeActiveMenu(true, false);
-      } else if (e.key === "Tab") {
-        closeActiveMenu(false, true);
-      } else if (e.key === "ArrowDown") {
-        e.preventDefault();
-        activeMenu.setActive((activeMenu.getActive() + 1) % activeMenu.count, true);
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        activeMenu.setActive((activeMenu.getActive() - 1 + activeMenu.count) % activeMenu.count, true);
-      } else if (e.key === "Home") {
-        e.preventDefault();
-        activeMenu.setActive(0, true);
-      } else if (e.key === "End") {
-        e.preventDefault();
-        activeMenu.setActive(activeMenu.count - 1, true);
-      } else if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        activeMenu.commit(activeMenu.getActive());
-      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        typeBuf += e.key.toLowerCase();
+      handleMenuKeydown(e, btn, (ch) => {
+        typeBuf += ch;
         window.clearTimeout(typeTimer);
         typeTimer = window.setTimeout(() => { typeBuf = ""; }, 550);
         const matchIdx = items.findIndex((it) => it.label.toLowerCase().startsWith(typeBuf));
         if (matchIdx >= 0) activeMenu.setActive(matchIdx, true);
-      }
+      });
     });
 
     return btn;
+  }
+
+  function openAccountSwitcherMenu(triggerBtn) {
+    if (!triggerBtn) return;
+    if (activeMenu && activeMenu.trigger === triggerBtn) {
+      closeActiveMenu(true, false);
+      return;
+    }
+    closeActiveMenu(false, true);
+
+    const accounts = getManagedAccounts();
+    const portal = $("dropdown-portal");
+    const menuId = `k-listbox-${++menuSeq}`;
+    const menu = el("div", "k-menu");
+    menu.id = menuId;
+    menu.setAttribute("role", "listbox");
+    menu.setAttribute("aria-label", "Switch Twitch account");
+
+    const entries = [];
+    accounts.forEach((acc, idx) => {
+      const id = String(acc.id || "");
+      const uname = acc.username || id;
+      const meta = getAccountStateMeta(acc.state || (acc.paused ? "paused" : "ready"));
+      const isSel = id && id === state.selectedAccount;
+      const pts = typeof acc.session_points === "number" ? `${compactFmt.format(acc.session_points)} pts` : "";
+      entries.push({
+        kind: "account",
+        acc,
+        id,
+        label: `@${uname}`,
+        subId: acc.username && acc.id && acc.username !== acc.id ? acc.id : "",
+        meta,
+        isSel,
+        pts,
+        dividerAfter: idx === accounts.length - 1
+      });
+    });
+
+    const atLimit = accounts.length >= state.maxAccounts;
+    entries.push({
+      kind: "manage",
+      label: "Manage Accounts...",
+      meta: accounts.length > 0 ? `${accounts.length}/${state.maxAccounts}` : ""
+    });
+    entries.push({
+      kind: "add",
+      label: "+ Add Twitch Account",
+      disabled: atLimit,
+      meta: atLimit ? `Max ${state.maxAccounts}` : ""
+    });
+
+    let activeIdx = Math.max(0, entries.findIndex((en) => en.isSel));
+    const optEls = [];
+
+    const setActive = (nextIdx, scrollInto = true) => {
+      if (!optEls.length) return;
+      activeIdx = Math.max(0, Math.min(optEls.length - 1, nextIdx));
+      optEls.forEach((node, idx) => node.classList.toggle("is-active", idx === activeIdx));
+      const act = optEls[activeIdx];
+      triggerBtn.setAttribute("aria-activedescendant", act.id);
+      if (scrollInto) act.scrollIntoView({ block: "nearest" });
+    };
+
+    const commit = (idx) => {
+      const entry = entries[idx];
+      if (!entry || entry.disabled) return;
+      closeActiveMenu(false, false);
+      if (entry.kind === "account") {
+        selectAccount(entry.id);
+      } else if (entry.kind === "manage") {
+        openAccountsModal(triggerBtn);
+      } else if (entry.kind === "add") {
+        openAuthModal({
+          mode: state.setupRequired ? "onboarding" : "add",
+          method: "device",
+          returnFocus: triggerBtn
+        });
+      }
+    };
+
+    entries.forEach((entry, idx) => {
+      const opt = el("div", `k-option${entry.disabled ? " is-disabled" : ""}${entry.kind !== "account" ? " is-action" : ""}`);
+      opt.id = `${menuId}-opt-${idx}`;
+      opt.setAttribute("role", "option");
+      opt.setAttribute("aria-selected", String(Boolean(entry.isSel)));
+      if (entry.disabled) opt.setAttribute("aria-disabled", "true");
+      if (idx === activeIdx) opt.classList.add("is-active");
+
+      const main = el("span", "k-opt-main");
+      if (entry.kind === "account") {
+        main.appendChild(el("span", entry.meta.dotClass));
+        main.appendChild(el("span", "k-opt-text", entry.label));
+        if (entry.subId) main.appendChild(el("span", "k-opt-muted", entry.subId));
+      } else {
+        main.appendChild(el("span", "k-opt-text", entry.label));
+      }
+      opt.appendChild(main);
+
+      const right = el("span", "k-opt-right");
+      if (entry.kind === "account") {
+        const tagText = entry.acc.state === "ready" && entry.pts ? entry.pts : entry.meta.label;
+        right.appendChild(el("span", `k-opt-tag${entry.acc.state === "ready" ? " k-opt-tag-live" : ""}`, tagText));
+        const chk = el("span", "k-opt-check");
+        if (entry.isSel) chk.appendChild(svgIcon("check"));
+        right.appendChild(chk);
+      } else if (entry.meta) {
+        right.appendChild(el("span", "k-opt-muted", entry.meta));
+      }
+      opt.appendChild(right);
+
+      opt.addEventListener("pointermove", () => {
+        if (activeIdx !== idx) setActive(idx, false);
+      });
+      opt.addEventListener("pointerdown", (e) => e.preventDefault());
+      opt.addEventListener("click", () => commit(idx));
+
+      menu.appendChild(opt);
+      optEls.push(opt);
+      if (entry.dividerAfter) {
+        menu.appendChild(el("div", "k-menu-sep"));
+      }
+    });
+
+    positionPortalMenu(triggerBtn, menu, 240);
+    portal.replaceChildren(menu);
+    triggerBtn.setAttribute("aria-expanded", "true");
+    triggerBtn.setAttribute("aria-controls", menuId);
+    activeMenu = { trigger: triggerBtn, menu, setActive, commit, getActive: () => activeIdx, count: entries.length };
+    setActive(activeIdx, true);
+  }
+
+  function withAccountQuery(path) {
+    if (!state.selectedAccount) return path;
+    const sep = path.includes("?") ? "&" : "?";
+    return `${path}${sep}account=${encodeURIComponent(state.selectedAccount)}`;
+  }
+
+  function getAccountStateMeta(accState) {
+    const s = String(accState || "").toLowerCase();
+    if (s === "ready" || s === "running") {
+      return { label: "Ready", dotClass: "status-dot is-ready", pillClass: "pill-live", icon: null, liveDot: true };
+    }
+    if (s === "needs_auth") {
+      return { label: "Needs Login", dotClass: "status-dot is-warn", pillClass: "pill-warn", icon: "warn", liveDot: false };
+    }
+    if (s === "starting") {
+      return { label: "Starting", dotClass: "status-dot is-warn", pillClass: "pill-mono", icon: null, liveDot: false };
+    }
+    if (s === "setup") {
+      return { label: "Setup", dotClass: "status-dot is-warn", pillClass: "pill-mono", icon: null, liveDot: false };
+    }
+    if (s === "restarting") {
+      return { label: "Restarting", dotClass: "status-dot is-err", pillClass: "pill-err", icon: "error", liveDot: false };
+    }
+    if (s === "paused") {
+      return { label: "Paused", dotClass: "status-dot is-muted", pillClass: "", icon: "minus", liveDot: false };
+    }
+    if (s === "stopped") {
+      return { label: "Stopped", dotClass: "status-dot is-muted", pillClass: "", icon: "minus", liveDot: false };
+    }
+    return { label: accState || "Unknown", dotClass: "status-dot is-muted", pillClass: "", icon: "minus", liveDot: false };
+  }
+
+  function formatAccountHandle(accOrId, username) {
+    if (accOrId && typeof accOrId === "object") {
+      const u = accOrId.username || accOrId.id || "";
+      return u ? `@${u}` : "Account";
+    }
+    const u = username || accOrId || "";
+    return u ? `@${u}` : "Account";
+  }
+
+  function clearAuthTimers() {
+    if (state.authModal.pollTimer) {
+      window.clearInterval(state.authModal.pollTimer);
+      state.authModal.pollTimer = 0;
+    }
+    if (state.authModal.tickTimer) {
+      window.clearInterval(state.authModal.tickTimer);
+      state.authModal.tickTimer = 0;
+    }
+    if (state.authModal.autoCloseTimer) {
+      window.clearTimeout(state.authModal.autoCloseTimer);
+      state.authModal.autoCloseTimer = 0;
+    }
+  }
+
+  function stopModalsForAuthGate() {
+    clearAuthTimers();
+    state.modal.open = null;
+    state.modal.lastFocus = null;
+    const am = $("auth-modal");
+    const acm = $("accounts-modal");
+    if (am) am.hidden = true;
+    if (acm) acm.hidden = true;
+    const tok = $("auth-token-input");
+    if (tok) tok.value = "";
   }
 
   // HTTP / API helpers
@@ -580,9 +838,19 @@
 
   function showAuth(message) {
     closeStream();
+    stopModalsForAuthGate();
     state.authenticated = false;
     state.csrf = "";
     state.dashboard = null;
+    state.mode = "single";
+    state.setupRequired = false;
+    state.selectedAccount = null;
+    state.selectedUsername = null;
+    state.accountState = "ready";
+    state.accountAuthError = null;
+    state.accounts = [];
+    state.pendingNewAuth = null;
+    saveStoredAccount(null);
     state.earnings = null;
     state.config = null;
     state.configOriginal = null;
@@ -597,6 +865,8 @@
     for (const k of Object.keys(state.sig)) state.sig[k] = "";
     state.dirtyRestartKeys.clear();
     $("save-banner").hidden = true;
+    $("auth-alert-banner").hidden = true;
+    $("paused-alert-banner").hidden = true;
     $("console").hidden = true;
     $("auth-gate").hidden = false;
     const err = $("auth-error");
@@ -629,7 +899,20 @@
   }
 
   function isMultiAccount() {
-    return Boolean(state.dashboard && state.dashboard.multi_account === true);
+    return state.mode === "multi" || Boolean(state.dashboard && state.dashboard.multi_account === true);
+  }
+
+  function isAccountWatchBlocked() {
+    return Boolean(
+      state.setupRequired
+      || state.accountState === "needs_auth"
+      || state.accountState === "paused"
+      || state.accountState === "stopped"
+    );
+  }
+
+  function getManagedAccounts() {
+    return Array.isArray(state.accounts) ? state.accounts : [];
   }
 
   function getSlotPins() {
@@ -674,7 +957,7 @@
           status: String(c.status || (live ? "earning" : "offline"))
         };
       }).filter((c) => c.login && !state.pendingRemovedLogins.has(c.login.toLowerCase()));
-      if (!isMultiAccount() && state.configOriginal && Array.isArray(state.configOriginal.streamers)) {
+      if (state.configOriginal && Array.isArray(state.configOriginal.streamers)) {
         const seen = new Set(list.map((c) => c.login.toLowerCase()));
         for (const raw of state.configOriginal.streamers) {
           const login = String(raw || "").trim().toLowerCase();
@@ -841,20 +1124,183 @@
     }
   }
 
+  function applyAccountsPayload(data) {
+    if (!data || typeof data !== "object") return;
+    if (typeof data.mode === "string") state.mode = data.mode;
+    if (typeof data.setup_required === "boolean") state.setupRequired = data.setup_required;
+    if (typeof data.max_accounts === "number" && data.max_accounts > 0) {
+      state.maxAccounts = data.max_accounts;
+    }
+    if (Array.isArray(data.accounts)) {
+      state.accounts = data.accounts;
+    }
+    if ("pending_new_auth" in data) {
+      state.pendingNewAuth = data.pending_new_auth || null;
+    }
+    if (state.selectedAccount && Array.isArray(state.accounts) && state.accounts.length > 0) {
+      const found = state.accounts.find((a) => a && a.id === state.selectedAccount);
+      if (found) {
+        state.selectedUsername = found.username || state.selectedUsername;
+        if (typeof found.state === "string") state.accountState = found.state;
+        if ("auth_error" in found) state.accountAuthError = found.auth_error || null;
+      }
+    }
+  }
+
   function applyDashboard(dash) {
     state.dashboard = dash && typeof dash === "object" ? dash : {};
-    if (Array.isArray(state.dashboard.channels) && state.pendingRemovedLogins.size > 0) {
+    const d = state.dashboard;
+    if (typeof d.mode === "string") {
+      state.mode = d.mode;
+    } else {
+      state.mode = d.multi_account ? "multi" : "single";
+    }
+    state.setupRequired = typeof d.setup_required === "boolean"
+      ? d.setup_required
+      : (state.mode === "setup");
+
+    if ("selected_account" in d) {
+      state.selectedAccount = d.selected_account || null;
+      saveStoredAccount(state.selectedAccount);
+    }
+    if ("selected_username" in d) {
+      state.selectedUsername = d.selected_username || null;
+    }
+
+    const st = getStatus();
+    if (typeof d.account_state === "string") {
+      state.accountState = d.account_state;
+    } else if (state.setupRequired) {
+      state.accountState = "setup";
+    } else {
+      state.accountState = st.state ? String(st.state) : "ready";
+    }
+    state.accountAuthError = d.account_auth_error || null;
+
+    if (Array.isArray(d.accounts)) {
+      state.accounts = d.accounts;
+    } else if (Array.isArray(st.accounts)) {
+      state.accounts = st.accounts.map((acc) => ({
+        id: acc.id || "account",
+        username: acc.username || acc.id || "account",
+        state: String(acc.state || "unknown"),
+        paused: acc.state === "paused",
+        restarts: acc.restarts ?? 0,
+        last_exit_class: acc.last_exit_class || null,
+        heartbeat_at_unix: acc.heartbeat_at_unix || 0
+      }));
+    } else {
+      state.accounts = [];
+    }
+
+    if ("pending_new_auth" in d) {
+      state.pendingNewAuth = d.pending_new_auth || null;
+    }
+    if (state.setupRequired) {
+      state.earningsLoading = false;
+    }
+
+    if (Array.isArray(d.channels) && state.pendingRemovedLogins.size > 0) {
       const liveSet = new Set(
-        state.dashboard.channels.map((c) => String(c.login || c.channel || "").toLowerCase())
+        d.channels.map((c) => String(c.login || c.channel || "").toLowerCase())
       );
       for (const removed of Array.from(state.pendingRemovedLogins)) {
         if (!liveSet.has(removed)) state.pendingRemovedLogins.delete(removed);
       }
     }
-    if (Array.isArray(state.dashboard.recent_events)) {
-      mergeRecentEvents(state.dashboard.recent_events);
+    if (Array.isArray(d.recent_events)) {
+      mergeRecentEvents(d.recent_events);
     }
     state.dashboardLoading = false;
+  }
+
+  function renderAccountSwitcher() {
+    const accounts = getManagedAccounts();
+    const curAcc = state.selectedAccount
+      ? accounts.find((a) => a && a.id === state.selectedAccount)
+      : accounts[0] || null;
+    const activeState = state.setupRequired
+      ? "setup"
+      : (curAcc && curAcc.state ? curAcc.state : state.accountState);
+    const meta = getAccountStateMeta(activeState);
+    const label = state.dashboardLoading
+      ? "Connecting"
+      : state.setupRequired
+        ? "No account linked"
+        : (state.selectedUsername || (curAcc && (curAcc.username || curAcc.id)) || state.selectedAccount)
+          ? `@${state.selectedUsername || (curAcc && (curAcc.username || curAcc.id)) || state.selectedAccount}`
+          : "Primary";
+
+    const showCount = accounts.length > 1;
+    $("side-acct-dot").className = meta.dotClass;
+    $("side-acct-label").textContent = label;
+    $("side-acct-count").textContent = String(accounts.length);
+    $("side-acct-count").hidden = !showCount;
+
+    $("mob-acct-dot").className = meta.dotClass;
+    $("mob-acct-label").textContent = label;
+    $("mob-acct-count").textContent = String(accounts.length);
+    $("mob-acct-count").hidden = !showCount;
+  }
+
+  function renderWorkspaceBanners() {
+    const authBanner = $("auth-alert-banner");
+    const pausedBanner = $("paused-alert-banner");
+    if (state.dashboardLoading || state.setupRequired) {
+      authBanner.hidden = true;
+      pausedBanner.hidden = true;
+      return;
+    }
+
+    const accounts = getManagedAccounts();
+    const needingAuth = accounts.filter((a) => a && a.state === "needs_auth");
+    const selectedNeedsAuth = state.accountState === "needs_auth";
+
+    if (selectedNeedsAuth || needingAuth.length > 0) {
+      let targetAcc = null;
+      let msg = "";
+      let detail = "";
+      if (selectedNeedsAuth) {
+        targetAcc = state.selectedAccount || (needingAuth[0] && needingAuth[0].id) || null;
+        const handle = formatAccountHandle(state.selectedAccount, state.selectedUsername);
+        msg = `Twitch authorization required for ${handle}`;
+        detail = state.accountAuthError || (needingAuth[0] && needingAuth[0].auth_error) || "";
+      } else if (needingAuth.length === 1) {
+        targetAcc = needingAuth[0].id;
+        msg = `Twitch authorization required for ${formatAccountHandle(needingAuth[0])}`;
+        detail = needingAuth[0].auth_error || "";
+      } else {
+        targetAcc = needingAuth[0].id;
+        msg = `${needingAuth.length} accounts need Twitch sign-in`;
+        detail = needingAuth.map((a) => formatAccountHandle(a)).join(", ");
+      }
+      $("auth-alert-msg").textContent = msg;
+      const detEl = $("auth-alert-detail");
+      if (detail) {
+        detEl.textContent = detail;
+        detEl.hidden = false;
+      } else {
+        detEl.hidden = true;
+      }
+      $("auth-alert-btn").dataset.targetAccount = targetAcc || "";
+      authBanner.hidden = false;
+    } else {
+      authBanner.hidden = true;
+    }
+
+    if (state.accountState === "paused" && state.selectedAccount) {
+      const handle = formatAccountHandle(state.selectedAccount, state.selectedUsername);
+      $("paused-alert-msg").textContent = `Mining is paused for ${handle}`;
+      pausedBanner.hidden = false;
+    } else {
+      pausedBanner.hidden = true;
+    }
+  }
+
+  function renderOverviewMode() {
+    const isSetup = !state.dashboardLoading && state.setupRequired;
+    $("onboarding-card").hidden = !isSetup;
+    $("overview-normal-content").hidden = isSetup;
   }
 
   // Rendering
@@ -862,7 +1308,9 @@
     const st = getStatus();
     const host = getHost();
     const ver = st.version ? `v${st.version}` : "v0.5";
-    const stState = String(st.state || (state.dashboardLoading ? "syncing" : "unknown"));
+    const stState = state.setupRequired
+      ? "setup"
+      : String(st.state || (state.dashboardLoading ? "syncing" : "unknown"));
     const hostName = host.hostname || host.host || host.name || st.target || "local";
     const uptimeSec = typeof host.uptime_seconds === "number"
       ? host.uptime_seconds
@@ -875,9 +1323,18 @@
     const chCount = getChannels().length;
     const dropsCount = getDrops().length;
     const evCount = state.events.length;
+    const accounts = getManagedAccounts();
+
+    renderAccountSwitcher();
+    renderWorkspaceBanners();
+    renderOverviewMode();
 
     const sig = JSON.stringify([
       state.dashboardLoading,
+      state.setupRequired,
+      state.selectedAccount,
+      state.selectedUsername,
+      state.accountState,
       ver,
       stState,
       state.sseConnected,
@@ -887,7 +1344,8 @@
       hbText,
       chCount,
       dropsCount,
-      evCount
+      evCount,
+      accounts.length
     ]);
     if (state.sig.header === sig) return;
     state.sig.header = sig;
@@ -899,6 +1357,18 @@
     if (state.dashboardLoading) {
       pill.className = "pill pill-mono";
       pill.appendChild(el("span", "", "Syncing"));
+    } else if (state.setupRequired) {
+      pill.className = "pill pill-warn";
+      pill.appendChild(svgIcon("warn"));
+      pill.appendChild(el("span", "", "Setup Required"));
+    } else if (state.accountState === "needs_auth") {
+      pill.className = "pill pill-warn";
+      pill.appendChild(svgIcon("warn"));
+      pill.appendChild(el("span", "", "Needs Login"));
+    } else if (state.accountState === "paused") {
+      pill.className = "pill";
+      pill.appendChild(svgIcon("minus"));
+      pill.appendChild(el("span", "", "Paused"));
     } else if (stState === "ready") {
       pill.className = "pill pill-live";
       pill.appendChild(el("span", "live-dot"));
@@ -913,6 +1383,9 @@
       pill.appendChild(svgIcon("error"));
       pill.appendChild(el("span", "", stState));
     }
+
+    $("claim-btn").disabled = isAccountWatchBlocked();
+    $("sync-btn").disabled = state.setupRequired || state.dashboardLoading;
 
     const hm = $("side-host-meta");
     hm.replaceChildren();
@@ -936,53 +1409,69 @@
   }
 
   function renderAccounts() {
-    const st = getStatus();
-    const accounts = Array.isArray(st.accounts) ? st.accounts : [];
-    const accountRows = accounts.map((acc) => {
-      const bits = [`Restarts: ${acc.restarts ?? 0}`];
+    const accounts = getManagedAccounts();
+    const section = $("accounts-section");
+    const list = $("accounts-list");
+    const showStrip = !state.setupRequired && (accounts.length > 1 || isMultiAccount());
+    const accountRows = showStrip ? accounts.map((acc) => {
+      const meta = getAccountStateMeta(acc.state || (acc.paused ? "paused" : "unknown"));
+      const bits = [];
+      if (typeof acc.session_points === "number") {
+        bits.push(`${numFmt.format(acc.session_points)} pts`);
+      }
+      if (typeof acc.live_channels === "number" && typeof acc.total_channels === "number") {
+        bits.push(`${acc.live_channels}/${acc.total_channels} live`);
+      } else {
+        bits.push(`Restarts: ${acc.restarts ?? 0}`);
+      }
       if (acc.last_exit_class) bits.push(acc.last_exit_class);
       if (acc.heartbeat_at_unix) bits.push(fmtAge(acc.heartbeat_at_unix));
       return {
         id: acc.id || "account",
+        username: acc.username || acc.id || "account",
         state: String(acc.state || "unknown"),
-        meta: bits.join(" / ")
+        metaInfo: meta,
+        selected: Boolean(state.selectedAccount && acc.id === state.selectedAccount),
+        sub: bits.join(" / ")
       };
-    });
-    const sig = JSON.stringify(accountRows);
+    }) : [];
+    const sig = JSON.stringify([showStrip, state.maxAccounts, accountRows.map((r) => [r.id, r.username, r.state, r.selected, r.sub])]);
     if (state.sig.accounts === sig) return;
     state.sig.accounts = sig;
 
-    const section = $("accounts-section");
-    const list = $("accounts-list");
     list.replaceChildren();
-    if (accountRows.length === 0) {
+    if (!showStrip || accountRows.length === 0) {
       section.hidden = true;
       return;
     }
     section.hidden = false;
-    $("accounts-count").textContent = `${accountRows.length} configured`;
+    $("accounts-count").textContent = `${accountRows.length} / ${state.maxAccounts} configured`;
+    $("overview-add-account-btn").disabled = accountRows.length >= state.maxAccounts;
     for (const acc of accountRows) {
-      const chip = el("div", "account-chip");
+      const chip = el("button", `account-chip${acc.selected ? " is-selected" : ""}`);
+      chip.type = "button";
+      chip.setAttribute("aria-pressed", String(acc.selected));
       const top = el("div", "slot-top");
-      top.appendChild(el("span", "account-id", acc.id));
-      if (acc.state === "ready") {
-        top.appendChild(statusPill("pill-live", null, acc.state, true));
-      } else if (acc.state === "restarting") {
-        top.appendChild(statusPill("pill-warn", "warn", acc.state, false));
-      } else {
-        top.appendChild(statusPill("pill-err", "error", acc.state, false));
-      }
+      const idWrap = el("div", "acct-chip-id");
+      idWrap.appendChild(el("span", acc.metaInfo.dotClass));
+      idWrap.appendChild(el("span", "account-id", `@${acc.username}`));
+      top.appendChild(idWrap);
+      top.appendChild(statusPill(acc.metaInfo.pillClass, acc.metaInfo.icon, acc.metaInfo.label, acc.metaInfo.liveDot));
       chip.appendChild(top);
-      chip.appendChild(el("span", "meta-text", acc.meta));
+      const foot = el("div", "acct-chip-meta");
+      foot.appendChild(el("span", "meta-text", acc.sub));
+      if (acc.selected) foot.appendChild(el("span", "k-opt-tag k-opt-tag-live", "Selected"));
+      chip.appendChild(foot);
+      chip.addEventListener("click", () => selectAccount(acc.id));
       list.appendChild(chip);
     }
   }
 
   function renderWatchSlots() {
     const grid = $("slots-grid");
-    const multi = isMultiAccount();
-    $("swap-slots-btn").disabled = multi;
-    $("auto-slots-btn").disabled = multi;
+    const slotsLocked = isAccountWatchBlocked();
+    $("swap-slots-btn").disabled = slotsLocked;
+    $("auto-slots-btn").disabled = slotsLocked;
 
     if (state.dashboardLoading) {
       if (state.sig.slots === "loading") return;
@@ -1016,7 +1505,7 @@
     const singleStreamDrops = Boolean(cfg.watch_one_stream_when_drops_active);
 
     const sig = JSON.stringify([
-      multi,
+      slotsLocked,
       prioTag,
       singleStreamDrops,
       pins,
@@ -1173,7 +1662,7 @@
         items: slotItems,
         value: pins[i] || "",
         minWidth: 230,
-        disabled: multi,
+        disabled: slotsLocked,
         onChange: async (nextVal) => {
           const val = nextVal || null;
           const nextPins = [...pins];
@@ -1187,7 +1676,7 @@
       if (pins[i]) {
         const clr = el("button", "key3d key3d-sm", "Unpin");
         clr.type = "button";
-        clr.disabled = multi;
+        clr.disabled = slotsLocked;
         clr.addEventListener("click", async () => {
           const nextPins = [...pins];
           nextPins[i] = null;
@@ -1845,7 +2334,8 @@
 
     const slots = resolveWatchSlots();
     const pins = getSlotPins();
-    const multi = isMultiAccount();
+    const slotsLocked = isAccountWatchBlocked();
+    const setupLocked = state.setupRequired;
     const cfg = state.config || {};
     const overridesMap = cfg.streamer_overrides || {};
 
@@ -1917,7 +2407,7 @@
           const isPinned = pins[si] === c.login;
           const b = el("button", `key3d key3d-sm${isPinned ? " key3d-active" : ""}`, isPinned ? `Pinned Slot 0${si + 1}` : `Pin Slot 0${si + 1}`);
           b.type = "button";
-          b.disabled = multi;
+          b.disabled = slotsLocked;
           b.addEventListener("click", async (e) => {
             e.stopPropagation();
             const nextPins = [...pins];
@@ -1929,7 +2419,7 @@
         });
         const rm = el("button", "key3d key3d-sm key3d-danger", "Remove");
         rm.type = "button";
-        rm.disabled = multi;
+        rm.disabled = setupLocked;
         rm.addEventListener("click", async (e) => {
           e.stopPropagation();
           await removeChannel(c.login);
@@ -1952,7 +2442,7 @@
           const val = k in ov && ov[k] !== null && ov[k] !== undefined ? Boolean(ov[k]) : fallbackVal;
           const b = el("button", `key3d key3d-sm${val ? " key3d-active" : ""}`, `${label}: ${val ? "On" : "Off"}`);
           b.type = "button";
-          b.disabled = multi || state.configUnavailable;
+          b.disabled = setupLocked || state.configUnavailable;
           b.addEventListener("click", async (e) => {
             e.stopPropagation();
             const nextOv = Object.assign({}, ov, { [k]: !val });
@@ -1970,7 +2460,7 @@
         plIn.inputMode = "numeric";
         plIn.min = "1";
         plIn.placeholder = "No limit";
-        plIn.disabled = multi || state.configUnavailable;
+        plIn.disabled = setupLocked || state.configUnavailable;
         plIn.value = ov.points_limit ?? "";
         plIn.addEventListener("click", (e) => e.stopPropagation());
         plIn.addEventListener("change", async () => {
@@ -2022,10 +2512,11 @@
   }
 
   function renderChannelsTab() {
-    const multi = isMultiAccount();
-    $("channels-multi-note").hidden = !multi;
-    $("streamer-url-input").disabled = multi;
-    $("add-streamer-btn").disabled = multi;
+    const setupLocked = state.setupRequired;
+    const slotsLocked = isAccountWatchBlocked();
+    $("channels-multi-note").hidden = true;
+    $("streamer-url-input").disabled = setupLocked;
+    $("add-streamer-btn").disabled = setupLocked;
 
     const channels = getChannels();
     const q = state.chSearch.trim().toLowerCase();
@@ -2059,7 +2550,8 @@
         ]
       : null;
     const sig = JSON.stringify([
-      multi,
+      setupLocked,
+      slotsLocked,
       state.configUnavailable,
       state.chFilter,
       state.chSearch,
@@ -2077,6 +2569,7 @@
   }
 
   function renderDropsTab() {
+    $("drops-claim-btn").disabled = isAccountWatchBlocked();
     const st = getStatus();
     const drops = getDrops();
     const diag = st.drop_diagnostics || {};
@@ -2361,10 +2854,19 @@
 
   function renderConfigTab() {
     closeActiveMenu(false, true);
-    const multi = isMultiAccount();
-    $("config-multi-note").hidden = !multi;
+    $("config-multi-note").hidden = true;
     const host = $("cfg-sub-body");
     host.replaceChildren();
+
+    if (state.setupRequired) {
+      const p = el("div", "panel");
+      const emp = el("div", "empty-state");
+      emp.appendChild(el("strong", "", "No Twitch account linked yet"));
+      emp.appendChild(el("span", "cfg-desc", "Connect a Twitch account on Overview to configure watch priority, Drops, and predictions."));
+      p.appendChild(emp);
+      host.appendChild(p);
+      return;
+    }
 
     if (state.configUnavailable) {
       const p = el("div", "panel");
@@ -2388,7 +2890,7 @@
     }
 
     const cfg = state.config;
-    const locked = multi;
+    const locked = state.setupRequired;
     const watchPriority = Array.isArray(cfg.watch_priority) ? cfg.watch_priority : ["ORDER"];
     const dropPrefs = (cfg.drop_preferences && typeof cfg.drop_preferences === "object") ? cfg.drop_preferences : {};
     const betCfg = (cfg.bet && typeof cfg.bet === "object") ? cfg.bet : {};
@@ -2846,28 +3348,105 @@
     renderTabContent(state.tab, options);
   }
 
+  // Modal Focus Trap & Lifecycle
+  function getFocusableIn(container) {
+    if (!container) return [];
+    const nodes = container.querySelectorAll(
+      'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])'
+    );
+    return Array.from(nodes).filter((n) => !n.hidden && n.offsetParent !== null);
+  }
+
+  function openModal(modalId, initialFocusEl, returnFocusEl) {
+    closeActiveMenu(false, true);
+    const prev = state.modal.open;
+    if (prev && prev !== modalId) {
+      const prevEl = $(prev);
+      if (prevEl) prevEl.hidden = true;
+    }
+    if (!state.modal.lastFocus) {
+      state.modal.lastFocus = returnFocusEl || document.activeElement;
+    }
+    state.modal.open = modalId;
+    const modal = $(modalId);
+    modal.hidden = false;
+    window.requestAnimationFrame(() => {
+      const target = initialFocusEl && !initialFocusEl.disabled ? initialFocusEl : getFocusableIn(modal)[0];
+      if (target && typeof target.focus === "function") target.focus();
+    });
+  }
+
+  function closeModal(modalId, restoreFocus = true) {
+    if (modalId === "auth-modal") {
+      clearAuthTimers();
+      const tok = $("auth-token-input");
+      if (tok) tok.value = "";
+    }
+    if (modalId === "accounts-modal") {
+      state.accountsModal.confirmRemoveId = null;
+    }
+    const modal = $(modalId);
+    if (modal) modal.hidden = true;
+    if (state.modal.open === modalId) {
+      state.modal.open = null;
+      const rf = state.modal.lastFocus;
+      state.modal.lastFocus = null;
+      if (restoreFocus) {
+        if (rf && rf.isConnected && rf.offsetParent !== null && typeof rf.focus === "function") {
+          rf.focus();
+        } else {
+          const fallback = state.setupRequired ? $("onboarding-connect-btn") : $("account-switcher-btn");
+          if (fallback && fallback.offsetParent !== null) fallback.focus();
+        }
+      }
+    }
+  }
+
   // API actions
-  async function fetchDashboard() {
-    const resp = await apiFetch("/api/dashboard");
-    if (resp.status === 401) {
-      showAuth("Session expired. Please sign in again.");
+  async function fetchAccounts() {
+    try {
+      const resp = await apiFetch("/api/accounts");
+      if (resp.status === 401) {
+        showAuth("Session expired. Please sign in again.");
+        return false;
+      }
+      if (!resp.ok) return false;
+      const data = await resp.json();
+      applyAccountsPayload(data);
+      return true;
+    } catch (_) {
       return false;
     }
+  }
+
+  async function fetchDashboard(opts = {}) {
+    const resp = await apiFetch(withAccountQuery("/api/dashboard"));
+    if (resp.status === 401) {
+      showAuth("Session expired. Please sign in again.");
+      return { ok: false, status: 401 };
+    }
     if (!resp.ok) {
-      showToast(await readErrorMsg(resp, "Failed to load dashboard."));
-      return false;
+      if (!opts.silentOnInvalidAccount || (resp.status !== 400 && resp.status !== 404)) {
+        showToast(await readErrorMsg(resp, "Failed to load dashboard."));
+      }
+      return { ok: false, status: resp.status };
     }
     const data = await resp.json();
     state.csrf = data.csrf || state.csrf;
     applyDashboard(data.dashboard);
-    return true;
+    return { ok: true, status: resp.status };
   }
 
   async function fetchEarnings(range) {
+    if (state.setupRequired) {
+      state.earningsLoading = false;
+      state.earnings = { buckets: [] };
+      return;
+    }
     state.earningsLoading = true;
     renderChartFlat();
     try {
-      const resp = await apiFetch(`/api/earnings?range=${encodeURIComponent(range)}`);
+      const resp = await apiFetch(withAccountQuery(`/api/earnings?range=${encodeURIComponent(range)}`));
       if (resp.status === 401) {
         showAuth("Session expired. Please sign in again.");
         return;
@@ -2896,8 +3475,16 @@
   }
 
   async function fetchConfig() {
+    if (state.setupRequired) {
+      state.configUnavailable = false;
+      state.config = null;
+      state.configOriginal = null;
+      state.dirty = false;
+      $("save-banner").hidden = true;
+      return;
+    }
     try {
-      const resp = await apiFetch("/api/config");
+      const resp = await apiFetch(withAccountQuery("/api/config"));
       if (resp.status === 401) {
         showAuth("Session expired. Please sign in again.");
         return;
@@ -2944,7 +3531,7 @@
       return;
     }
     try {
-      const resp = await apiFetch("/api/config");
+      const resp = await apiFetch(withAccountQuery("/api/config"));
       if (resp.status === 401) {
         showAuth("Session expired. Please sign in again.");
         return;
@@ -2972,9 +3559,45 @@
     } catch (_) {}
   }
 
+  async function selectAccount(accountId, opts = {}) {
+    const nextId = accountId || null;
+    if (!opts.force && nextId === state.selectedAccount) return;
+    if (!opts.force && state.dirty) {
+      showToast("Save or discard config changes before switching accounts");
+      $("save-banner").hidden = false;
+      return;
+    }
+    closeActiveMenu(false, true);
+    state.selectedAccount = nextId;
+    saveStoredAccount(nextId);
+    state.expandedChannel = null;
+    state.pendingRemovedLogins.clear();
+    state.events = [];
+    state.receivedDashboardEvent = false;
+    state.dirty = false;
+    state.rawJsonDirty = false;
+    state.dirtyRestartKeys.clear();
+    $("save-banner").hidden = true;
+    state.config = null;
+    state.configOriginal = null;
+    state.configUnavailable = false;
+    for (const k of Object.keys(state.sig)) state.sig[k] = "";
+    state.dashboardLoading = true;
+    state.earningsLoading = true;
+    renderAll();
+    openStream();
+    await Promise.all([
+      fetchDashboard(),
+      fetchEarnings(state.range),
+      fetchConfig()
+    ]);
+    renderAll();
+    if (!opts.silent) playSyncSettle();
+  }
+
   async function updateSlots(payload, okMessage) {
     try {
-      const resp = await apiFetch("/api/slots", { method: "POST", body: payload });
+      const resp = await apiFetch(withAccountQuery("/api/slots"), { method: "POST", body: payload });
       if (resp.status === 401 || resp.status === 403) {
         showAuth("Session expired. Please sign in again.");
         return;
@@ -2998,7 +3621,7 @@
 
   async function addChannel(login, okMessage) {
     try {
-      const resp = await apiFetch("/api/channels", { method: "POST", body: { login } });
+      const resp = await apiFetch(withAccountQuery("/api/channels"), { method: "POST", body: { login } });
       if (resp.status === 401 || resp.status === 403) {
         showAuth("Session expired. Please sign in again.");
         return false;
@@ -3022,7 +3645,7 @@
 
   async function removeChannel(login) {
     try {
-      const resp = await apiFetch(`/api/channels/${encodeURIComponent(login)}`, { method: "DELETE" });
+      const resp = await apiFetch(withAccountQuery(`/api/channels/${encodeURIComponent(login)}`), { method: "DELETE" });
       if (resp.status === 401 || resp.status === 403) {
         showAuth("Session expired. Please sign in again.");
         return;
@@ -3046,7 +3669,7 @@
 
   async function saveChannelOverride(login, overrideObj, okMessage) {
     try {
-      const resp = await apiFetch(`/api/channels/${encodeURIComponent(login)}/override`, {
+      const resp = await apiFetch(withAccountQuery(`/api/channels/${encodeURIComponent(login)}/override`), {
         method: "PUT",
         body: overrideObj
       });
@@ -3072,7 +3695,7 @@
     b1.disabled = true;
     b2.disabled = true;
     try {
-      const resp = await apiFetch("/api/actions/claim-drops", { method: "POST", body: {} });
+      const resp = await apiFetch(withAccountQuery("/api/actions/claim-drops"), { method: "POST", body: {} });
       if (resp.status === 401 || resp.status === 403) {
         showAuth("Session expired. Please sign in again.");
       } else if (resp.status === 429) {
@@ -3086,8 +3709,546 @@
     } catch (_) {
       showToast("Network error while requesting drop claim.");
     } finally {
-      b1.disabled = false;
-      b2.disabled = false;
+      const blocked = isAccountWatchBlocked();
+      b1.disabled = blocked;
+      b2.disabled = blocked;
+    }
+  }
+
+  // Account Lifecycle Actions & Account Manager Modal
+  async function setAccountRunning(accountId, start) {
+    const endpoint = `/api/accounts/${encodeURIComponent(accountId)}/${start ? "start" : "stop"}`;
+    try {
+      const resp = await apiFetch(endpoint, { method: "POST", body: {} });
+      if (resp.status === 401 || resp.status === 403) {
+        showAuth("Session expired. Please sign in again.");
+        return false;
+      }
+      if (!resp.ok) {
+        showToast(await readErrorMsg(resp, `Failed to ${start ? "resume" : "pause"} ${accountId}.`));
+        return false;
+      }
+      const data = await resp.json().catch(() => null);
+      if (data && Array.isArray(data.accounts)) applyAccountsPayload(data);
+      await fetchDashboard();
+      renderAll({ skipConfig: state.dirty });
+      if (state.modal.open === "accounts-modal") renderAccountsModal();
+      showToast(start ? `Resumed @${accountId}` : `Paused @${accountId}`);
+      return true;
+    } catch (_) {
+      showToast(`Network error while ${start ? "resuming" : "pausing"} account.`);
+      return false;
+    }
+  }
+
+  async function removeManagedAccount(accountId, deleteData) {
+    const url = `/api/accounts/${encodeURIComponent(accountId)}?delete_data=${deleteData ? "true" : "false"}`;
+    try {
+      const resp = await apiFetch(url, { method: "DELETE" });
+      if (resp.status === 401 || resp.status === 403) {
+        showAuth("Session expired. Please sign in again.");
+        return false;
+      }
+      if (!resp.ok) {
+        showToast(await readErrorMsg(resp, `Could not remove ${accountId}.`));
+        return false;
+      }
+      const data = await resp.json().catch(() => null);
+      state.accountsModal.confirmRemoveId = null;
+      delete state.accountsModal.deleteDataById[accountId];
+      if (data && Array.isArray(data.accounts)) applyAccountsPayload(data);
+      else await fetchAccounts();
+
+      const remaining = getManagedAccounts();
+      if (state.selectedAccount === accountId) {
+        const nextAcc = remaining[0] ? remaining[0].id : null;
+        await selectAccount(nextAcc, { force: true, silent: true });
+      } else {
+        await fetchDashboard();
+        renderAll({ skipConfig: state.dirty });
+      }
+      if (state.modal.open === "accounts-modal") {
+        if (remaining.length === 0) closeModal("accounts-modal");
+        else renderAccountsModal();
+      }
+      showToast(deleteData ? `Removed ${accountId} and deleted local data` : `Removed ${accountId}`);
+      return true;
+    } catch (_) {
+      showToast("Network error while removing account.");
+      return false;
+    }
+  }
+
+  function renderAccountsModal() {
+    const list = $("accounts-modal-list");
+    const accounts = getManagedAccounts();
+    $("accounts-modal-counter").textContent = `${accounts.length} / ${state.maxAccounts} accounts`;
+    $("accounts-modal-add-btn").disabled = accounts.length >= state.maxAccounts;
+    list.replaceChildren();
+
+    if (accounts.length === 0) {
+      const emp = el("div", "empty-state");
+      emp.appendChild(el("strong", "", "No Twitch accounts connected"));
+      emp.appendChild(el("span", "cfg-desc", "Add a Twitch account to begin mining."));
+      list.appendChild(emp);
+      return;
+    }
+
+    for (const acc of accounts) {
+      const id = String(acc.id || "");
+      const uname = acc.username || id;
+      const accState = String(acc.state || (acc.paused ? "paused" : "ready"));
+      const meta = getAccountStateMeta(accState);
+      const isSelected = id === state.selectedAccount;
+      const isPaused = Boolean(acc.paused || accState === "paused" || accState === "stopped");
+      const card = el("div", `acct-mgr-card${isSelected ? " is-selected" : ""}`);
+
+      const top = el("div", "acct-mgr-top");
+      const idRow = el("div", "acct-mgr-id-row");
+      idRow.appendChild(el("span", meta.dotClass));
+      idRow.appendChild(el("span", "acct-mgr-name", `@${uname}`));
+      if (acc.username && acc.id && acc.username !== acc.id) {
+        idRow.appendChild(el("code", "cfg-key", acc.id));
+      }
+      idRow.appendChild(statusPill(meta.pillClass, meta.icon, meta.label, meta.liveDot));
+      if (typeof acc.session_encrypted === "boolean") {
+        idRow.appendChild(el("span", "pill pill-mono", acc.session_encrypted ? "AES-256-GCM" : "Plaintext"));
+      }
+      if (isSelected) {
+        idRow.appendChild(el("span", "k-opt-tag k-opt-tag-live", "Selected"));
+      }
+      top.appendChild(idRow);
+
+      const actRow = el("div", "acct-mgr-actions");
+      const selBtn = el("button", "key3d key3d-sm", isSelected ? "Active" : "Select");
+      selBtn.type = "button";
+      selBtn.disabled = isSelected;
+      selBtn.addEventListener("click", () => {
+        selectAccount(id);
+        closeModal("accounts-modal");
+      });
+      actRow.appendChild(selBtn);
+
+      const reauthBtn = el("button", `key3d key3d-sm${accState === "needs_auth" ? " key3d-primary" : ""}`, "Reconnect");
+      reauthBtn.type = "button";
+      reauthBtn.addEventListener("click", () => {
+        openAuthModal({ mode: "reauth", targetAccount: id, method: "device", autoStart: true, returnFocus: reauthBtn });
+      });
+      actRow.appendChild(reauthBtn);
+
+      const toggleBtn = el("button", "key3d key3d-sm", isPaused ? "Resume" : "Pause");
+      toggleBtn.type = "button";
+      toggleBtn.addEventListener("click", async () => {
+        toggleBtn.disabled = true;
+        await setAccountRunning(id, isPaused);
+        toggleBtn.disabled = false;
+      });
+      actRow.appendChild(toggleBtn);
+
+      const rmBtn = el("button", "key3d key3d-sm key3d-danger", "Remove");
+      rmBtn.type = "button";
+      rmBtn.addEventListener("click", () => {
+        state.accountsModal.confirmRemoveId = state.accountsModal.confirmRemoveId === id ? null : id;
+        renderAccountsModal();
+      });
+      actRow.appendChild(rmBtn);
+      top.appendChild(actRow);
+      card.appendChild(top);
+
+      const metaLine = el("div", "acct-mgr-meta");
+      const telemetryBits = [];
+      if (typeof acc.session_points === "number") telemetryBits.push(`Session: ${numFmt.format(acc.session_points)} pts`);
+      if (typeof acc.today_points === "number") telemetryBits.push(`Today: ${numFmt.format(acc.today_points)} pts`);
+      if (typeof acc.live_channels === "number" && typeof acc.total_channels === "number") {
+        telemetryBits.push(`Channels: ${acc.live_channels}/${acc.total_channels} live`);
+      }
+      if (typeof acc.watch_slots_active === "number") telemetryBits.push(`Slots: ${acc.watch_slots_active}/2`);
+      if (typeof acc.active_drops === "number") telemetryBits.push(`Drops: ${acc.active_drops}`);
+      if (acc.proxy_in_use) telemetryBits.push("Proxy");
+      if (telemetryBits.length === 0) telemetryBits.push(`Restarts: ${acc.restarts ?? 0}`);
+      metaLine.appendChild(el("span", "", telemetryBits.join(" / ")));
+      if (acc.auth_error) {
+        metaLine.appendChild(el("span", "field-error", acc.auth_error));
+      }
+      card.appendChild(metaLine);
+
+      if (state.accountsModal.confirmRemoveId === id) {
+        const box = el("div", "acct-remove-confirm");
+        const cbId = `del-data-${id}`;
+        const lbl = el("label", "check-row");
+        lbl.htmlFor = cbId;
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.id = cbId;
+        cb.checked = Boolean(state.accountsModal.deleteDataById[id]);
+        cb.addEventListener("change", () => {
+          state.accountsModal.deleteDataById[id] = cb.checked;
+        });
+        lbl.appendChild(cb);
+        lbl.appendChild(el("span", "", "Also delete saved cookies, config, and earnings history"));
+        box.appendChild(lbl);
+
+        const cActs = el("div", "acct-remove-confirm-actions");
+        const confirmBtn = el("button", "key3d key3d-sm key3d-danger", "Confirm Remove");
+        confirmBtn.type = "button";
+        confirmBtn.addEventListener("click", async () => {
+          confirmBtn.disabled = true;
+          await removeManagedAccount(id, Boolean(state.accountsModal.deleteDataById[id]));
+          confirmBtn.disabled = false;
+        });
+        const cancelBtn = el("button", "key3d key3d-sm", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", () => {
+          state.accountsModal.confirmRemoveId = null;
+          renderAccountsModal();
+        });
+        cActs.appendChild(confirmBtn);
+        cActs.appendChild(cancelBtn);
+        box.appendChild(cActs);
+        card.appendChild(box);
+      }
+
+      list.appendChild(card);
+    }
+  }
+
+  async function openAccountsModal(returnFocus) {
+    state.accountsModal.confirmRemoveId = null;
+    renderAccountsModal();
+    openModal("accounts-modal", $("accounts-modal-add-btn"), returnFocus);
+    const ok = await fetchAccounts();
+    if (ok && state.modal.open === "accounts-modal") {
+      renderAccountsModal();
+    }
+  }
+
+  // Connect / Reconnect / Add Account Modal
+  function getCopySourceAccount() {
+    const accounts = getManagedAccounts();
+    if (accounts.length === 0) return null;
+    const found = state.selectedAccount ? accounts.find((a) => a && a.id === state.selectedAccount) : null;
+    return found || accounts[0];
+  }
+
+  function setAuthMethod(method) {
+    state.authModal.method = method === "token" ? "token" : "device";
+    const isDevice = state.authModal.method === "device";
+    $("auth-tab-device").setAttribute("aria-selected", String(isDevice));
+    $("auth-tab-token").setAttribute("aria-selected", String(!isDevice));
+    $("auth-device-panel").hidden = !isDevice;
+    $("auth-token-form").hidden = isDevice;
+    if (!isDevice) {
+      window.requestAnimationFrame(() => $("auth-token-input").focus());
+    }
+  }
+
+  function formatCountdown(secs) {
+    const clamped = Math.max(0, Math.floor(secs));
+    const m = Math.floor(clamped / 60);
+    const s = clamped % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")} remaining`;
+  }
+
+  function updateDeviceCountdownUi() {
+    const flow = state.authModal.flow;
+    if (!flow || flow.status !== "pending") return;
+    const now = nowUnix();
+    const exp = Number(flow.expires_at_unix || 0);
+    const started = Number(flow.started_at_unix || now);
+    if (exp > 0) {
+      const rem = Math.max(0, exp - now);
+      const total = Math.max(1, exp - started);
+      const frac = Math.max(0, Math.min(1, rem / total));
+      $("auth-countdown").textContent = formatCountdown(rem);
+      $("auth-progress-fill").style.transform = `scaleX(${frac.toFixed(4)})`;
+    } else {
+      $("auth-countdown").textContent = "Active";
+      $("auth-progress-fill").style.transform = "scaleX(1)";
+    }
+  }
+
+  function renderDeviceFlowState() {
+    const flow = state.authModal.flow;
+    const optEl = $("auth-device-options");
+    const actEl = $("auth-device-active");
+    const cmpEl = $("auth-device-complete");
+    const errEl = $("auth-device-error-state");
+    optEl.hidden = true;
+    actEl.hidden = true;
+    cmpEl.hidden = true;
+    errEl.hidden = true;
+
+    if (!flow) {
+      optEl.hidden = false;
+      return;
+    }
+    const status = String(flow.status || "pending");
+    if (status === "pending") {
+      actEl.hidden = false;
+      $("auth-user-code").textContent = flow.user_code || "----";
+      const rawUri = typeof flow.verification_uri === "string" ? flow.verification_uri : "";
+      const safeUri = rawUri.startsWith("https://www.twitch.tv/activate")
+        ? rawUri
+        : "https://www.twitch.tv/activate";
+      $("auth-activate-link").href = safeUri;
+      $("auth-flow-status").textContent = "Waiting for Twitch approval...";
+      updateDeviceCountdownUi();
+    } else if (status === "completed") {
+      cmpEl.hidden = false;
+      const login = flow.discovered_login || flow.account_id || state.authModal.targetAccount || "account";
+      $("auth-complete-msg").textContent = `Connected as @${login} — starting miner...`;
+    } else {
+      errEl.hidden = false;
+      const fallback = status === "expired"
+        ? "Authorization code expired. Generate a new code to try again."
+        : status === "cancelled"
+          ? "Authorization cancelled."
+          : "Twitch authorization failed.";
+      $("auth-device-fail-msg").textContent = flow.error || fallback;
+    }
+  }
+
+  function currentAuthTargetQuery() {
+    if (state.authModal.flow && state.authModal.flow.target) {
+      return state.authModal.flow.target;
+    }
+    return state.authModal.mode === "reauth" && state.authModal.targetAccount
+      ? state.authModal.targetAccount
+      : "__new__";
+  }
+
+  async function completeAuthConnection(nextAccountId, loginLabel) {
+    clearAuthTimers();
+    await fetchAccounts();
+    const targetId = nextAccountId || state.selectedAccount;
+    if (targetId) {
+      state.selectedAccount = targetId;
+      saveStoredAccount(targetId);
+    }
+    state.setupRequired = false;
+    state.expandedChannel = null;
+    state.pendingRemovedLogins.clear();
+    state.events = [];
+    state.receivedDashboardEvent = false;
+    for (const k of Object.keys(state.sig)) state.sig[k] = "";
+    openStream();
+    await Promise.all([
+      fetchDashboard(),
+      fetchEarnings(state.range),
+      fetchConfig()
+    ]);
+    renderAll();
+    if (loginLabel) showToast(`Connected as @${loginLabel}`);
+  }
+
+  function startDevicePolling() {
+    clearAuthTimers();
+    updateDeviceCountdownUi();
+    state.authModal.tickTimer = window.setInterval(() => {
+      updateDeviceCountdownUi();
+    }, 1000);
+    state.authModal.pollTimer = window.setInterval(async () => {
+      if (state.modal.open !== "auth-modal" || !state.authModal.flow || state.authModal.flow.status !== "pending") {
+        clearAuthTimers();
+        return;
+      }
+      try {
+        const target = currentAuthTargetQuery();
+        const url = target ? `/api/auth/device/status?target=${encodeURIComponent(target)}` : "/api/auth/device/status";
+        const resp = await apiFetch(url);
+        if (resp.status === 401) {
+          showAuth("Session expired. Please sign in again.");
+          return;
+        }
+        if (!resp.ok) return;
+        const data = await resp.json().catch(() => null);
+        const nextFlow = data && ("flow" in data) ? data.flow : data;
+        if (!nextFlow) {
+          clearAuthTimers();
+          state.authModal.flow = { status: "expired", error: "Authorization session is no longer active." };
+          renderDeviceFlowState();
+          return;
+        }
+        state.authModal.flow = nextFlow;
+        renderDeviceFlowState();
+        if (nextFlow.status === "completed") {
+          const nextAccId = nextFlow.account_id || nextFlow.discovered_login || state.authModal.targetAccount;
+          const loginName = nextFlow.discovered_login || nextAccId;
+          await completeAuthConnection(nextAccId, loginName);
+          state.authModal.autoCloseTimer = window.setTimeout(() => {
+            if (state.modal.open === "auth-modal") closeModal("auth-modal");
+          }, 900);
+        } else if (nextFlow.status !== "pending") {
+          clearAuthTimers();
+        }
+      } catch (_) {}
+    }, 2000);
+  }
+
+  async function startDeviceAuth() {
+    if (state.authModal.starting) return;
+    const errEl = $("auth-device-options-error");
+    errEl.hidden = true;
+
+    const body = {};
+    const mode = state.authModal.mode;
+    if (mode === "reauth" && state.authModal.targetAccount) {
+      body.account = state.authModal.targetAccount;
+    } else {
+      const customId = $("auth-device-account-id").value.trim().toLowerCase();
+      if (customId) {
+        if (!/^[a-z0-9_]{1,25}$/.test(customId)) {
+          errEl.textContent = "Custom Account ID must be 1-25 lowercase letters, digits, or underscores.";
+          errEl.hidden = false;
+          return;
+        }
+        body.account_id = customId;
+      }
+      const proxy = $("auth-device-proxy").value.trim();
+      if (proxy) body.proxy = proxy;
+      if (mode === "add" && $("auth-device-copy-from").checked) {
+        const src = getCopySourceAccount();
+        if (src && src.id) body.copy_from = src.id;
+      }
+    }
+    if ($("auth-include-predictions").checked) {
+      body.include_predictions = true;
+    }
+
+    state.authModal.starting = true;
+    $("auth-generate-btn").disabled = true;
+    try {
+      const resp = await apiFetch("/api/auth/device/start", { method: "POST", body });
+      if (resp.status === 401 || resp.status === 403) {
+        showAuth("Session expired. Please sign in again.");
+        return;
+      }
+      if (resp.status === 429) {
+        const retry = resp.headers.get("Retry-After") || "a few";
+        const msg = `Rate-limited by server. Try again in ${retry}s.`;
+        errEl.textContent = msg;
+        errEl.hidden = false;
+        if (mode === "reauth") {
+          state.authModal.flow = { status: "failed", error: msg };
+          renderDeviceFlowState();
+        }
+        return;
+      }
+      if (!resp.ok) {
+        const msg = await readErrorMsg(resp, "Could not start Twitch Device Login.");
+        errEl.textContent = msg;
+        errEl.hidden = false;
+        if (mode === "reauth") {
+          state.authModal.flow = { status: "failed", error: msg };
+          renderDeviceFlowState();
+        }
+        return;
+      }
+      const data = await resp.json();
+      state.authModal.flow = data && data.flow ? data.flow : data;
+      renderDeviceFlowState();
+      if (state.authModal.flow && state.authModal.flow.status === "pending") {
+        startDevicePolling();
+      }
+    } catch (_) {
+      errEl.textContent = "Network error while starting Twitch Device Login.";
+      errEl.hidden = false;
+    } finally {
+      state.authModal.starting = false;
+      $("auth-generate-btn").disabled = false;
+    }
+  }
+
+  async function cancelDeviceAuth() {
+    clearAuthTimers();
+    const target = currentAuthTargetQuery();
+    try {
+      await apiFetch("/api/auth/device/cancel", {
+        method: "POST",
+        body: target ? { target } : {}
+      });
+    } catch (_) {}
+    state.authModal.flow = null;
+    if (state.authModal.mode === "reauth") {
+      closeModal("auth-modal");
+    } else {
+      renderDeviceFlowState();
+    }
+  }
+
+  function openAuthModal({ mode = "onboarding", targetAccount = null, method = "device", autoStart = false, returnFocus = null } = {}) {
+    clearAuthTimers();
+    state.authModal.mode = mode;
+    state.authModal.targetAccount = targetAccount;
+    state.authModal.flow = null;
+
+    const accounts = getManagedAccounts();
+    const targetObj = targetAccount ? accounts.find((a) => a && a.id === targetAccount) : null;
+    const isReauth = mode === "reauth";
+    const isAdd = mode === "add";
+
+    if (isReauth) {
+      $("auth-modal-title").textContent = `Reconnect ${formatAccountHandle(targetAccount, targetObj && targetObj.username)}`;
+      $("auth-modal-badge").textContent = "Re-authorize";
+      $("auth-modal-badge").hidden = false;
+    } else if (isAdd) {
+      $("auth-modal-title").textContent = "Add Twitch Account";
+      $("auth-modal-badge").textContent = `${accounts.length} / ${state.maxAccounts}`;
+      $("auth-modal-badge").hidden = false;
+    } else {
+      $("auth-modal-title").textContent = "Connect Twitch Account";
+      $("auth-modal-badge").textContent = "First-time setup";
+      $("auth-modal-badge").hidden = false;
+    }
+
+    const showPromote = isAdd && state.mode === "single";
+    $("auth-promote-note").hidden = !showPromote;
+    $("auth-token-promote-note").hidden = !showPromote;
+
+    const src = isAdd ? getCopySourceAccount() : null;
+    const showCopy = Boolean(isAdd && src && src.id);
+    $("auth-device-copy-row").hidden = !showCopy;
+    $("auth-token-copy-row").hidden = !showCopy;
+    if (showCopy) {
+      const copyTxt = `Copy monitored channels & drop defaults from ${formatAccountHandle(src)}`;
+      $("auth-device-copy-label").textContent = copyTxt;
+      $("auth-token-copy-label").textContent = copyTxt;
+      $("auth-device-copy-from").checked = true;
+      $("auth-token-copy-from").checked = true;
+    }
+
+    $("auth-device-advanced").hidden = isReauth;
+    $("auth-token-advanced").hidden = isReauth;
+    $("auth-device-advanced").open = false;
+    $("auth-token-advanced").open = false;
+    $("auth-device-account-id").value = "";
+    $("auth-device-proxy").value = "";
+    $("auth-include-predictions").checked = false;
+    $("auth-token-input").value = "";
+    $("auth-token-account-id").value = "";
+    $("auth-token-proxy").value = "";
+    $("auth-device-options-error").hidden = true;
+    $("auth-token-error").hidden = true;
+
+    setAuthMethod(method);
+
+    const existingPending = isReauth
+      ? (targetObj && targetObj.active_auth_flow && targetObj.active_auth_flow.status === "pending" ? targetObj.active_auth_flow : null)
+      : (state.pendingNewAuth && state.pendingNewAuth.status === "pending" ? state.pendingNewAuth : null);
+
+    if (existingPending) {
+      state.authModal.flow = existingPending;
+      renderDeviceFlowState();
+      openModal("auth-modal", $("auth-copy-code-btn"), returnFocus);
+      startDevicePolling();
+      return;
+    }
+
+    renderDeviceFlowState();
+    const focusEl = method === "token" ? $("auth-token-input") : $("auth-generate-btn");
+    openModal("auth-modal", focusEl, returnFocus);
+    if (autoStart && method === "device") {
+      startDeviceAuth();
     }
   }
 
@@ -3104,7 +4265,7 @@
 
   function openStream() {
     closeStream();
-    const es = new EventSource("/api/events");
+    const es = new EventSource(withAccountQuery("/api/events"));
     state.stream = es;
 
     es.onopen = () => {
@@ -3135,6 +4296,9 @@
         state.sseConnected = true;
         applyDashboard(parsed);
         renderAll({ fromSse: true });
+        if (state.modal.open === "accounts-modal" && !state.accountsModal.confirmRemoveId) {
+          renderAccountsModal();
+        }
       } catch (_) {}
     });
 
@@ -3163,7 +4327,7 @@
       state.sseReconnectTimer = 0;
       if (!state.authenticated) return;
       try {
-        const probe = await apiFetch("/api/status");
+        const probe = await apiFetch(withAccountQuery("/api/status"));
         if (probe.status === 401) {
           showAuth("Session expired. Please sign in again.");
           return;
@@ -3181,18 +4345,16 @@
     state.dashboardLoading = true;
     state.earningsLoading = true;
     try {
-      const resp = await apiFetch("/api/dashboard");
-      if (resp.status === 401) {
-        showAuth("");
+      let res = await fetchDashboard({ silentOnInvalidAccount: Boolean(state.selectedAccount) });
+      if (!res.ok && state.selectedAccount && (res.status === 400 || res.status === 404)) {
+        state.selectedAccount = null;
+        saveStoredAccount(null);
+        res = await fetchDashboard();
+      }
+      if (!res.ok) {
+        showAuth(res.status === 401 ? "" : "Unable to load miner dashboard.");
         return;
       }
-      if (!resp.ok) {
-        showAuth("Unable to load miner dashboard.");
-        return;
-      }
-      const data = await resp.json();
-      state.csrf = data.csrf || "";
-      applyDashboard(data.dashboard);
       showConsole();
       renderAll();
       openStream();
@@ -3306,7 +4468,7 @@
 
   $("add-streamer-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (isMultiAccount()) return;
+    if (state.setupRequired) return;
     const parsed = parseTwitchLogin(urlIn.value);
     if (!parsed.ok) {
       urlIn.setAttribute("aria-invalid", "true");
@@ -3327,10 +4489,206 @@
     const btn = $("add-streamer-btn");
     btn.disabled = true;
     const ok = await addChannel(parsed.login);
-    btn.disabled = isMultiAccount();
+    btn.disabled = state.setupRequired;
     if (ok) {
       urlIn.value = "";
       urlPrev.replaceChildren();
+    }
+  });
+
+  // Account Switcher, Onboarding, Banners & Modal controls
+  [$("account-switcher-btn"), $("account-switcher-mobile-btn")].forEach((btn) => {
+    btn.addEventListener("click", () => openAccountSwitcherMenu(btn));
+    btn.addEventListener("keydown", (e) => {
+      const isOpen = activeMenu && activeMenu.trigger === btn;
+      if (!isOpen) {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openAccountSwitcherMenu(btn);
+        }
+        return;
+      }
+      handleMenuKeydown(e, btn);
+    });
+  });
+
+  $("onboarding-connect-btn").addEventListener("click", () => {
+    openAuthModal({ mode: "onboarding", method: "device", returnFocus: $("onboarding-connect-btn") });
+  });
+  $("onboarding-token-btn").addEventListener("click", () => {
+    openAuthModal({ mode: "onboarding", method: "token", returnFocus: $("onboarding-token-btn") });
+  });
+
+  $("auth-alert-btn").addEventListener("click", () => {
+    const target = $("auth-alert-btn").dataset.targetAccount || state.selectedAccount;
+    openAuthModal({ mode: "reauth", targetAccount: target, method: "device", autoStart: true, returnFocus: $("auth-alert-btn") });
+  });
+  $("paused-resume-btn").addEventListener("click", async () => {
+    if (!state.selectedAccount) return;
+    const btn = $("paused-resume-btn");
+    btn.disabled = true;
+    await setAccountRunning(state.selectedAccount, true);
+    btn.disabled = false;
+  });
+
+  $("overview-manage-accounts-btn").addEventListener("click", () => openAccountsModal($("overview-manage-accounts-btn")));
+  $("overview-add-account-btn").addEventListener("click", () => {
+    openAuthModal({ mode: "add", method: "device", returnFocus: $("overview-add-account-btn") });
+  });
+
+  $("accounts-modal-close").addEventListener("click", () => closeModal("accounts-modal"));
+  $("accounts-modal-add-btn").addEventListener("click", () => {
+    openAuthModal({ mode: "add", method: "device", returnFocus: $("accounts-modal-add-btn") });
+  });
+  $("accounts-modal").addEventListener("click", (e) => {
+    if (e.target === $("accounts-modal")) closeModal("accounts-modal");
+  });
+
+  $("auth-modal-close").addEventListener("click", () => closeModal("auth-modal"));
+  $("auth-modal").addEventListener("click", (e) => {
+    if (e.target === $("auth-modal")) closeModal("auth-modal");
+  });
+
+  document.querySelectorAll("[data-auth-method]").forEach((btn) => {
+    btn.addEventListener("click", () => setAuthMethod(btn.dataset.authMethod));
+  });
+  $("auth-generate-btn").addEventListener("click", startDeviceAuth);
+  $("auth-retry-btn").addEventListener("click", () => {
+    state.authModal.flow = null;
+    startDeviceAuth();
+  });
+  $("auth-fail-back-btn").addEventListener("click", () => {
+    state.authModal.flow = null;
+    if (state.authModal.mode === "reauth") closeModal("auth-modal");
+    else renderDeviceFlowState();
+  });
+  $("auth-cancel-btn").addEventListener("click", cancelDeviceAuth);
+
+  $("auth-copy-code-btn").addEventListener("click", async () => {
+    const code = $("auth-user-code").textContent || "";
+    if (!code || code === "----") return;
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(code);
+        copied = true;
+      } catch (_) {}
+    }
+    if (!copied) {
+      const ta = document.createElement("textarea");
+      ta.value = code;
+      ta.setAttribute("readonly", "");
+      ta.className = "sr-only";
+      document.body.appendChild(ta);
+      ta.select();
+      try { copied = document.execCommand("copy"); } catch (_) {}
+      ta.remove();
+    }
+    if (copied) {
+      const btn = $("auth-copy-code-btn");
+      btn.textContent = "Copied";
+      window.setTimeout(() => {
+        if (btn.isConnected) btn.textContent = "Copy Code";
+      }, 1800);
+    }
+  });
+
+  $("auth-token-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (state.authModal.importing) return;
+    const tokIn = $("auth-token-input");
+    const errEl = $("auth-token-error");
+    errEl.hidden = true;
+    const token = tokIn.value.trim();
+    if (!token) {
+      errEl.textContent = "Paste your Twitch OAuth token to continue.";
+      errEl.hidden = false;
+      tokIn.focus();
+      return;
+    }
+
+    const body = { token };
+    const mode = state.authModal.mode;
+    if (mode === "reauth" && state.authModal.targetAccount) {
+      body.account = state.authModal.targetAccount;
+    } else {
+      const customId = $("auth-token-account-id").value.trim().toLowerCase();
+      if (customId) {
+        if (!/^[a-z0-9_]{1,25}$/.test(customId)) {
+          errEl.textContent = "Custom Account ID must be 1-25 lowercase letters, digits, or underscores.";
+          errEl.hidden = false;
+          return;
+        }
+        body.account_id = customId;
+      }
+      const proxy = $("auth-token-proxy").value.trim();
+      if (proxy) body.proxy = proxy;
+      if (mode === "add" && $("auth-token-copy-from").checked) {
+        const src = getCopySourceAccount();
+        if (src && src.id) body.copy_from = src.id;
+      }
+    }
+
+    state.authModal.importing = true;
+    $("auth-import-btn").disabled = true;
+    try {
+      const resp = await apiFetch("/api/auth/import-token", { method: "POST", body });
+      tokIn.value = "";
+      if (resp.status === 401 || resp.status === 403) {
+        showAuth("Session expired. Please sign in again.");
+        return;
+      }
+      if (!resp.ok) {
+        errEl.textContent = await readErrorMsg(resp, "Token validation failed.");
+        errEl.hidden = false;
+        return;
+      }
+      const res = await resp.json();
+      if (res.client_id_warning) {
+        showToast(typeof res.client_id_warning === "string"
+          ? res.client_id_warning
+          : "Token belongs to a different Twitch client ID; some requests may be rejected.");
+      }
+      const nextId = res.account_id || res.login || state.authModal.targetAccount;
+      const loginName = res.login || nextId;
+      await completeAuthConnection(nextId, loginName);
+      closeModal("auth-modal");
+    } catch (_) {
+      tokIn.value = "";
+      errEl.textContent = "Network error while validating token.";
+      errEl.hidden = false;
+    } finally {
+      tokIn.value = "";
+      state.authModal.importing = false;
+      $("auth-import-btn").disabled = false;
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (!state.modal.open) return;
+    if (e.key === "Escape") {
+      if (activeMenu) {
+        e.preventDefault();
+        closeActiveMenu(true, false);
+        return;
+      }
+      e.preventDefault();
+      closeModal(state.modal.open);
+      return;
+    }
+    if (e.key === "Tab") {
+      const modalEl = $(state.modal.open);
+      const focusable = getFocusableIn(modalEl);
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 
@@ -3340,7 +4698,7 @@
   $("auto-slots-btn").addEventListener("click", () => updateSlots({ action: "auto" }, "Both Watch Slots returned to Auto priority"));
 
   $("sync-btn").addEventListener("click", async () => {
-    if (state.dashboardLoading) return;
+    if (state.dashboardLoading || state.setupRequired) return;
     const syncBtn = $("sync-btn");
     syncBtn.disabled = true;
     state.dashboardLoading = true;
@@ -3349,11 +4707,11 @@
     renderVitals();
     renderOverviewChannels();
     try {
-      await apiFetch("/api/actions/reload-config", { method: "POST", body: {} });
-      const ok = await fetchDashboard();
+      await apiFetch(withAccountQuery("/api/actions/reload-config"), { method: "POST", body: {} });
+      const res = await fetchDashboard();
       await fetchEarnings(state.range);
       if (!state.dirty) await fetchConfig();
-      if (ok) {
+      if (res && res.ok) {
         renderAll({ skipConfig: state.dirty });
         playSyncSettle();
         const hostName = getHost().hostname || getHost().host || "node";
@@ -3364,7 +4722,7 @@
       renderAll({ skipConfig: state.dirty });
       showToast("Sync failed");
     } finally {
-      syncBtn.disabled = false;
+      syncBtn.disabled = state.setupRequired || state.dashboardLoading;
     }
   });
 
@@ -3374,7 +4732,7 @@
   $("auth-theme-btn").addEventListener("click", toggleTheme);
 
   $("save-btn").addEventListener("click", async () => {
-    if (!state.config || isMultiAccount()) return;
+    if (!state.config || state.setupRequired) return;
     if (state.cfgSub === "json" && state.rawJsonDirty) {
       showToast("Click 'Validate & Apply' in Raw JSON before saving.");
       return;
@@ -3383,7 +4741,7 @@
     btn.disabled = true;
     try {
       const payload = buildConfigPayloadForSave();
-      const resp = await apiFetch("/api/config", { method: "PUT", body: payload });
+      const resp = await apiFetch(withAccountQuery("/api/config"), { method: "PUT", body: payload });
       if (resp.status === 401 || resp.status === 403) {
         showAuth("Session expired. Please sign in again.");
         return;
