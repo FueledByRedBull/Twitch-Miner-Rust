@@ -1,27 +1,29 @@
 //! Application wiring for the opt-in authenticated local Web UI (`tm-web`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tm_auth::PasswordHash;
 use tm_config::{
-    apply_redacted_config_update, parse_twitch_login, preview_config, redacted_config_view,
-    save_config_file, BetConfig, ConfigError, ConfigFile, FilterConditionConfig, SecretFlags,
+    apply_redacted_config_update, diff_configs, parse_twitch_login, preview_config,
+    redacted_config_view, save_config_file, ConfigError, ConfigFile, ReloadClass, SecretFlags,
     StreamerSettingsOverride, WebUiConfig,
 };
-use tm_domain::{Stream, Streamer};
-use tm_runtime::{RuntimeHandle, RuntimeState};
+use tm_domain::DropWatchTarget;
+use tm_runtime::{RuntimeHandle, WebDashboardSnapshot, WebStreamerView};
 use tm_web::{WebAction, WebActionError, WebApiError, WebBackend, WebEvent, WebServerConfig};
 use tokio::sync::{broadcast, watch, Notify};
 
 use crate::bootstrap::{validate_app_config, validate_timezone_override, TimezoneValidation};
-use crate::earnings::{channel_points_24h, earnings_series};
+use crate::earnings::{channel_points_24h, earnings_series, earnings_series_window};
+use crate::ledger::{ledger_file_name, utc_month, LEDGER_DIR};
 use crate::status::{anonymized_key, unix_now_infallible, HealthTracker};
 use crate::utilities::{lock, stopped};
 
@@ -29,6 +31,89 @@ pub(crate) const TASK_NAME: &str = "web-ui";
 const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const RECENT_EVENTS_CAP: usize = 50;
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+
+const ALLOWED_OVERRIDE_KEYS: &[&str] = &[
+    "make_predictions",
+    "follow_raid",
+    "farm_drops",
+    "claim_drops",
+    "watch_one_stream_when_drops_active",
+    "claim_moments",
+    "watch_streak",
+    "watch_streak_vod_recovery",
+    "community_goals",
+    "chat_presence",
+    "points_limit",
+    "bet",
+];
+
+const ALLOWED_BET_KEYS: &[&str] = &[
+    "strategy",
+    "percentage",
+    "percentage_gap",
+    "max_points",
+    "stealth_mode",
+    "deduct_stake_on_place",
+    "delay_mode",
+    "delay",
+    "minimum_points",
+    "filter_condition",
+];
+
+const ALLOWED_FILTER_KEYS: &[&str] = &["by", "where", "value"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LedgerFingerprint(Vec<((i32, u8), FileStamp)>);
+
+fn ledger_fingerprint(work_dir: &Path, since: u64, until: u64) -> LedgerFingerprint {
+    let (Some(first), Some(last)) = (utc_month(since), utc_month(until)) else {
+        return LedgerFingerprint(Vec::new());
+    };
+    let mut stamps = Vec::with_capacity(2);
+    let mut month = first;
+    while month <= last {
+        let path = work_dir
+            .join(LEDGER_DIR)
+            .join(ledger_file_name(month.0, month.1));
+        let stamp = match std::fs::metadata(&path) {
+            Ok(meta) => {
+                let (modified_secs, modified_nanos) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+                    .map_or((0, 0), |dur| (dur.as_secs(), dur.subsec_nanos()));
+                FileStamp {
+                    exists: true,
+                    len: meta.len(),
+                    modified_secs,
+                    modified_nanos,
+                }
+            }
+            Err(_) => FileStamp {
+                exists: false,
+                len: 0,
+                modified_secs: 0,
+                modified_nanos: 0,
+            },
+        };
+        stamps.push((month, stamp));
+        month = if month.1 == 12 {
+            (month.0 + 1, 1)
+        } else {
+            (month.0, month.1 + 1)
+        };
+    }
+    LedgerFingerprint(stamps)
+}
 
 pub(crate) struct AppWebBackendParams {
     pub(crate) status_provider: Arc<dyn Fn() -> Value + Send + Sync>,
@@ -43,6 +128,9 @@ pub(crate) struct AppWebBackendParams {
     pub(crate) drops_wake: Option<Arc<Notify>>,
 }
 
+type Points24hCache = Option<(u64, LedgerFingerprint, Arc<BTreeMap<String, i64>>)>;
+type EarningsSeriesCache = BTreeMap<&'static str, (u64, LedgerFingerprint, Value)>;
+
 struct SingleAccountContext {
     runtime: RuntimeHandle,
     tokio_handle: tokio::runtime::Handle,
@@ -51,10 +139,80 @@ struct SingleAccountContext {
     running_config: Arc<ConfigFile>,
     session_store_encrypted: bool,
     config_write_lock: Mutex<()>,
+    points_24h_cache: Mutex<Points24hCache>,
+    earnings_series_cache: Mutex<EarningsSeriesCache>,
+}
+
+impl SingleAccountContext {
+    fn cached_channel_points_24h(&self, now_unix: u64) -> Arc<BTreeMap<String, i64>> {
+        let minute_bucket = now_unix / 60;
+        let since = now_unix.saturating_sub(SECONDS_PER_DAY);
+        let until = now_unix.saturating_add(1);
+        let fingerprint = ledger_fingerprint(&self.work_dir, since, until);
+        {
+            let guard = lock(&self.points_24h_cache);
+            if let Some((cached_min, cached_fp, cached_map)) = &*guard {
+                if *cached_min == minute_bucket && *cached_fp == fingerprint {
+                    return Arc::clone(cached_map);
+                }
+            }
+        }
+        let Ok(computed) = channel_points_24h(&self.work_dir, now_unix) else {
+            return Arc::new(BTreeMap::new());
+        };
+        let arc = Arc::new(computed);
+        let mut guard = lock(&self.points_24h_cache);
+        *guard = Some((minute_bucket, fingerprint, Arc::clone(&arc)));
+        arc
+    }
+
+    fn cached_earnings_series_json(
+        &self,
+        range: &str,
+        now_unix: u64,
+    ) -> Result<Value, WebApiError> {
+        let range_key: &'static str = match range {
+            "1h" => "1h",
+            "24h" => "24h",
+            "7d" => "7d",
+            "30d" => "30d",
+            _ => {
+                return Err(WebApiError::BadRequest(format!(
+                    "unsupported earnings range: {range}"
+                )));
+            }
+        };
+        let minute_bucket = now_unix / 60;
+        let (since, until) = earnings_series_window(range_key, now_unix)
+            .map_err(|err| WebApiError::Internal(err.to_string()))?;
+        let fingerprint = ledger_fingerprint(&self.work_dir, since, until);
+        {
+            let guard = lock(&self.earnings_series_cache);
+            if let Some((cached_min, cached_fp, cached_val)) = guard.get(range_key) {
+                if *cached_min == minute_bucket && *cached_fp == fingerprint {
+                    return Ok(cached_val.clone());
+                }
+            }
+        }
+        let series = earnings_series(&self.work_dir, range_key, now_unix).map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("unsupported earnings range") {
+                WebApiError::BadRequest(msg)
+            } else {
+                WebApiError::Internal(msg)
+            }
+        })?;
+        let value =
+            serde_json::to_value(series).map_err(|err| WebApiError::Internal(err.to_string()))?;
+        let mut guard = lock(&self.earnings_series_cache);
+        guard.insert(range_key, (minute_bucket, fingerprint, value.clone()));
+        Ok(value)
+    }
 }
 
 pub(crate) struct AppWebBackend {
     status_provider: Arc<dyn Fn() -> Value + Send + Sync>,
+    hostname: String,
     events_tx: broadcast::Sender<WebEvent>,
     recent_events: Mutex<(broadcast::Receiver<WebEvent>, VecDeque<WebEvent>)>,
     reload_wake: Option<Arc<Notify>>,
@@ -67,6 +225,7 @@ impl AppWebBackend {
         let events_rx = params.events_tx.subscribe();
         Self {
             status_provider: params.status_provider,
+            hostname: resolve_hostname(),
             events_tx: params.events_tx,
             recent_events: Mutex::new((events_rx, VecDeque::with_capacity(RECENT_EVENTS_CAP))),
             reload_wake: params.reload_wake,
@@ -79,6 +238,8 @@ impl AppWebBackend {
                 running_config: params.running_config,
                 session_store_encrypted: params.session_store_encrypted,
                 config_write_lock: Mutex::new(()),
+                points_24h_cache: Mutex::new(None),
+                earnings_series_cache: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -90,6 +251,7 @@ impl AppWebBackend {
         let events_rx = events_tx.subscribe();
         Self {
             status_provider,
+            hostname: resolve_hostname(),
             events_tx,
             recent_events: Mutex::new((events_rx, VecDeque::with_capacity(RECENT_EVENTS_CAP))),
             reload_wake: None,
@@ -169,32 +331,34 @@ impl WebBackend for AppWebBackend {
         let now_unix = unix_now_infallible();
 
         let Some(single) = &self.single else {
-            let host = build_host_meta(&status_val, now_unix, None);
-            return serde_json::json!({
-                "status": status_val,
-                "multi_account": true,
-                "host": host,
-                "slot_pins": [Value::Null, Value::Null],
-                "watch_slots": [],
-                "channels": [],
-                "recent_events": recent_events,
-            });
+            let host = build_host_meta(&self.hostname, &status_val, now_unix, None);
+            return serde_json::to_value(DashboardPayload {
+                status: status_val,
+                multi_account: true,
+                host,
+                slot_pins: [None, None],
+                watch_slots: Vec::new(),
+                channels: Vec::new(),
+                recent_events,
+            })
+            .unwrap_or_else(|_| serde_json::json!({}));
         };
 
         let snapshot = single
             .tokio_handle
-            .block_on(single.runtime.state_snapshot())
+            .block_on(single.runtime.web_dashboard_snapshot())
             .ok();
-        let points_24h = channel_points_24h(&single.work_dir, now_unix).unwrap_or_default();
-        let host = build_host_meta(&status_val, now_unix, Some(single.session_store_encrypted));
+        let points_24h = single.cached_channel_points_24h(now_unix);
+        let host = build_host_meta(
+            &self.hostname,
+            &status_val,
+            now_unix,
+            Some(single.session_store_encrypted),
+        );
         let slot_pins = snapshot
             .as_ref()
             .map_or_else(|| [None, None], |snap| snap.manual_slot_pins.clone());
         let resolved_slots = resolve_watch_slots(&status_val, snapshot.as_ref(), &slot_pins);
-        let watch_slots_json = resolved_slots
-            .iter()
-            .map(ResolvedSlot::to_json)
-            .collect::<Vec<_>>();
         let drop_progress = extract_drop_progress(&status_val);
         let channels = snapshot
             .as_ref()
@@ -208,34 +372,22 @@ impl WebBackend for AppWebBackend {
             })
             .unwrap_or_default();
 
-        serde_json::json!({
-            "status": status_val,
-            "multi_account": false,
-            "host": host,
-            "slot_pins": slot_pins,
-            "watch_slots": watch_slots_json,
-            "channels": channels,
-            "recent_events": recent_events,
+        serde_json::to_value(DashboardPayload {
+            status: status_val,
+            multi_account: false,
+            host,
+            slot_pins,
+            watch_slots: resolved_slots,
+            channels,
+            recent_events,
         })
+        .unwrap_or_else(|_| serde_json::json!({}))
     }
 
     fn earnings_json(&self, range: &str) -> Result<Value, WebApiError> {
         let single = self.require_single("earnings telemetry")?;
-        if !matches!(range, "1h" | "24h" | "7d" | "30d") {
-            return Err(WebApiError::BadRequest(format!(
-                "unsupported earnings range: {range}"
-            )));
-        }
         let now_unix = unix_now_infallible();
-        let series = earnings_series(&single.work_dir, range, now_unix).map_err(|err| {
-            let msg = err.to_string();
-            if msg.contains("unsupported earnings range") {
-                WebApiError::BadRequest(msg)
-            } else {
-                WebApiError::Internal(msg)
-            }
-        })?;
-        serde_json::to_value(series).map_err(|err| WebApiError::Internal(err.to_string()))
+        single.cached_earnings_series_json(range, now_unix)
     }
 
     fn set_watch_slots(&self, body: Value) -> Result<Value, WebApiError> {
@@ -248,7 +400,7 @@ impl WebBackend for AppWebBackend {
 
         let snapshot = single
             .tokio_handle
-            .block_on(single.runtime.state_snapshot())
+            .block_on(single.runtime.web_dashboard_snapshot())
             .map_err(|err| WebApiError::Internal(err.to_string()))?;
 
         let pins = if let Some(action) = obj.get("action").and_then(Value::as_str) {
@@ -313,6 +465,7 @@ impl WebBackend for AppWebBackend {
         let single = self.require_single("config editor")?;
         let (config_val, clear_secrets) = parse_config_update_body(body)?;
         let _guard = lock(&single.config_write_lock);
+        let previous_disk = load_disk_or_running_config(single)?;
         let outcome = apply_redacted_config_update(
             &single.config_path,
             &single.running_config,
@@ -321,12 +474,18 @@ impl WebBackend for AppWebBackend {
             validate_web_saved_config,
         )
         .map_err(map_config_error)?;
+        let live_keys: Vec<String> = diff_configs(&previous_disk, &outcome.config)
+            .map_err(map_config_error)?
+            .into_iter()
+            .filter(|change| matches!(change.class, ReloadClass::Live))
+            .map(|change| change.name)
+            .collect();
         self.wake_reload();
         Ok(serde_json::json!({
             "ok": true,
             "config": outcome.redacted.config,
             "secrets_set": outcome.redacted.secrets_set,
-            "live_keys": outcome.live_keys,
+            "live_keys": live_keys,
             "restart_keys": outcome.restart_keys,
         }))
     }
@@ -421,7 +580,7 @@ impl WebBackend for AppWebBackend {
         } else {
             single
                 .tokio_handle
-                .block_on(single.runtime.state_snapshot())
+                .block_on(single.runtime.web_dashboard_snapshot())
                 .ok()
                 .is_some_and(|snap| {
                     snap.streamers
@@ -529,7 +688,7 @@ fn parse_config_update_body(body: Value) -> Result<(Value, SecretFlags), WebApiE
 
 fn parse_slot_entry(
     item: &Value,
-    snapshot: &RuntimeState,
+    snapshot: &WebDashboardSnapshot,
     disk_cfg: &ConfigFile,
 ) -> Result<Option<String>, WebApiError> {
     match item {
@@ -581,37 +740,32 @@ fn parse_streamer_override(mut body: Value) -> Result<StreamerSettingsOverride, 
 }
 
 fn validate_override_keys(obj: &Map<String, Value>) -> Result<(), WebApiError> {
-    let default_override = serde_json::to_value(StreamerSettingsOverride::default())
-        .map_err(|err| WebApiError::Internal(err.to_string()))?;
-    if let Some(allowed) = default_override.as_object() {
-        if let Some(unknown) = obj.keys().find(|k| !allowed.contains_key(*k)) {
-            return Err(WebApiError::BadRequest(format!(
-                "unknown channel override key: {unknown}"
-            )));
-        }
+    if let Some(unknown) = obj
+        .keys()
+        .find(|k| !ALLOWED_OVERRIDE_KEYS.contains(&k.as_str()))
+    {
+        return Err(WebApiError::BadRequest(format!(
+            "unknown channel override key: {unknown}"
+        )));
     }
     if let Some(bet_obj) = obj.get("bet").and_then(Value::as_object) {
-        let default_bet = serde_json::to_value(BetConfig::default())
-            .map_err(|err| WebApiError::Internal(err.to_string()))?;
-        if let Some(allowed_bet) = default_bet.as_object() {
-            if let Some(unknown) = bet_obj.keys().find(|k| !allowed_bet.contains_key(*k)) {
-                return Err(WebApiError::BadRequest(format!(
-                    "unknown channel override.bet key: {unknown}"
-                )));
-            }
+        if let Some(unknown) = bet_obj
+            .keys()
+            .find(|k| !ALLOWED_BET_KEYS.contains(&k.as_str()))
+        {
+            return Err(WebApiError::BadRequest(format!(
+                "unknown channel override.bet key: {unknown}"
+            )));
         }
         if let Some(filter_val) = bet_obj.get("filter_condition") {
             if let Some(filter_obj) = filter_val.as_object() {
-                let default_filter = serde_json::to_value(FilterConditionConfig::default())
-                    .map_err(|err| WebApiError::Internal(err.to_string()))?;
-                if let Some(allowed_filter) = default_filter.as_object() {
-                    if let Some(unknown) =
-                        filter_obj.keys().find(|k| !allowed_filter.contains_key(*k))
-                    {
-                        return Err(WebApiError::BadRequest(format!(
-                            "unknown channel override.bet.filter_condition key: {unknown}"
-                        )));
-                    }
+                if let Some(unknown) = filter_obj
+                    .keys()
+                    .find(|k| !ALLOWED_FILTER_KEYS.contains(&k.as_str()))
+                {
+                    return Err(WebApiError::BadRequest(format!(
+                        "unknown channel override.bet.filter_condition key: {unknown}"
+                    )));
                 }
             } else if !filter_val.is_null() {
                 return Err(WebApiError::BadRequest(String::from(
@@ -623,43 +777,42 @@ fn validate_override_keys(obj: &Map<String, Value>) -> Result<(), WebApiError> {
     Ok(())
 }
 
-fn build_host_meta(
+#[derive(Serialize)]
+struct HostMeta<'a> {
+    hostname: &'a str,
+    memory_rss_bytes: Option<u64>,
+    uptime_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_store_encrypted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_store: Option<&'static str>,
+}
+
+fn build_host_meta<'a>(
+    hostname: &'a str,
     status_val: &Value,
     now_unix: u64,
     session_store_encrypted: Option<bool>,
-) -> Value {
-    let hostname = resolve_hostname();
+) -> HostMeta<'a> {
     let memory_rss_bytes = read_memory_rss_bytes();
     let uptime_seconds = status_val
         .get("started_at_unix")
         .and_then(Value::as_u64)
         .map(|started| now_unix.saturating_sub(started));
 
-    let mut host = serde_json::Map::new();
-    host.insert(String::from("hostname"), Value::String(hostname));
-    host.insert(
-        String::from("memory_rss_bytes"),
-        memory_rss_bytes.map_or(Value::Null, |bytes| Value::Number(bytes.into())),
-    );
-    host.insert(
-        String::from("uptime_seconds"),
-        uptime_seconds.map_or(Value::Null, |secs| Value::Number(secs.into())),
-    );
-    if let Some(encrypted) = session_store_encrypted {
-        host.insert(
-            String::from("session_store_encrypted"),
-            Value::Bool(encrypted),
-        );
-        host.insert(
-            String::from("session_store"),
-            Value::String(String::from(if encrypted {
+    HostMeta {
+        hostname,
+        memory_rss_bytes,
+        uptime_seconds,
+        session_store_encrypted,
+        session_store: session_store_encrypted.map(|encrypted| {
+            if encrypted {
                 "AES-256-GCM"
             } else {
                 "Plaintext"
-            })),
-        );
+            }
+        }),
     }
-    Value::Object(host)
 }
 
 fn resolve_hostname() -> String {
@@ -699,10 +852,12 @@ fn read_memory_rss_bytes() -> Option<u64> {
     }
 }
 
+#[derive(Serialize)]
 struct ResolvedSlot {
     slot: usize,
     selected: bool,
     login: Option<String>,
+    #[serde(skip_serializing)]
     channel_index: Option<usize>,
     pinned: bool,
     pinned_channel: Option<String>,
@@ -714,29 +869,39 @@ struct ResolvedSlot {
     consecutive_failures: u32,
 }
 
-impl ResolvedSlot {
-    fn to_json(&self) -> Value {
-        serde_json::json!({
-            "slot": self.slot,
-            "selected": self.selected,
-            "login": self.login,
-            "pinned": self.pinned,
-            "pinned_channel": self.pinned_channel,
-            "game": self.game,
-            "progress": self.progress,
-            "selection_reason": self.selection_reason,
-            "last_accepted_watch_unix": self.last_accepted_watch_unix,
-            "last_activity_unix": self.last_activity_unix,
-            "consecutive_failures": self.consecutive_failures,
-        })
-    }
+#[derive(Serialize)]
+struct ChannelView<'a> {
+    login: &'a str,
+    live: bool,
+    game: &'a str,
+    pts24h: i64,
+    balance: i64,
+    #[serde(rename = "dropActive")]
+    drop_active: bool,
+    #[serde(rename = "dropPct")]
+    drop_pct: Option<u64>,
+    streak: bool,
+    age: u64,
+    status: &'static str,
+    reason: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct DashboardPayload<'a> {
+    status: Value,
+    multi_account: bool,
+    host: HostMeta<'a>,
+    slot_pins: [Option<String>; 2],
+    watch_slots: Vec<ResolvedSlot>,
+    channels: Vec<ChannelView<'a>>,
+    recent_events: Vec<WebEvent>,
 }
 
 fn resolve_slot_streamer<'a>(
-    snapshot: Option<&'a RuntimeState>,
+    snapshot: Option<&'a WebDashboardSnapshot>,
     channel_index: Option<usize>,
     channel_key: Option<&str>,
-) -> Option<&'a Streamer> {
+) -> Option<&'a WebStreamerView> {
     let snap = snapshot?;
     if let Some(idx) = channel_index {
         if let Some(candidate) = snap.streamers.get(idx) {
@@ -757,7 +922,7 @@ fn resolve_slot_streamer<'a>(
 
 fn resolve_watch_slots(
     status_val: &Value,
-    snapshot: Option<&RuntimeState>,
+    snapshot: Option<&WebDashboardSnapshot>,
     slot_pins: &[Option<String>; 2],
 ) -> Vec<ResolvedSlot> {
     let status_slots = status_val.get("watch_slots").and_then(Value::as_array);
@@ -787,10 +952,7 @@ fn resolve_watch_slots(
         let pinned_channel = pin.clone();
         let pinned = pinned_channel.is_some();
         let login = streamer.map(|s| s.username.clone());
-        let game = streamer
-            .and_then(|s| s.stream.as_ref())
-            .map(Stream::game_name)
-            .unwrap_or_default();
+        let game = streamer.map(|s| s.game_name.clone()).unwrap_or_default();
         let progress = ws
             .and_then(|w| w.get("progress"))
             .and_then(Value::as_str)
@@ -869,7 +1031,7 @@ fn extract_drop_progress(status_val: &Value) -> Vec<DropProgressEntry<'_>> {
 }
 
 fn compute_drop_pct(
-    stream: Option<&Stream>,
+    drop_watch_target: Option<DropWatchTarget>,
     game: &str,
     drop_progress: &[DropProgressEntry<'_>],
 ) -> Option<u64> {
@@ -883,7 +1045,7 @@ fn compute_drop_pct(
         u64::try_from(pct.clamp(0, 100)).ok()
     };
 
-    if let Some(target) = stream.and_then(|s| s.drop_watch_target) {
+    if let Some(target) = drop_watch_target {
         let target_rem = target.remaining_minutes.max(0);
         let matches: Vec<&DropProgressEntry<'_>> = drop_progress
             .iter()
@@ -925,12 +1087,12 @@ fn compute_drop_pct(
     None
 }
 
-fn build_channels(
-    streamers: &[Streamer],
+fn build_channels<'a>(
+    streamers: &'a [WebStreamerView],
     resolved_slots: &[ResolvedSlot],
     points_24h: &BTreeMap<String, i64>,
     drop_progress: &[DropProgressEntry<'_>],
-) -> Vec<Value> {
+) -> Vec<ChannelView<'a>> {
     streamers
         .iter()
         .enumerate()
@@ -942,33 +1104,30 @@ fn build_channels(
                         None => slot.channel_index == Some(idx),
                     }
             });
-            let game = streamer
-                .stream
-                .as_ref()
-                .map(Stream::game_name)
-                .unwrap_or_default();
-            let pts24h = points_24h
-                .get(&streamer.username.to_ascii_lowercase())
-                .copied()
-                .or_else(|| {
-                    (!streamer.channel_id.is_empty())
-                        .then(|| points_24h.get(&streamer.channel_id).copied())
-                        .flatten()
-                })
-                .unwrap_or(0);
+            let pts24h = if streamer.username.bytes().any(|b| b.is_ascii_uppercase()) {
+                points_24h
+                    .get(&streamer.username.to_ascii_lowercase())
+                    .copied()
+            } else {
+                points_24h.get(&streamer.username).copied()
+            }
+            .or_else(|| {
+                (!streamer.channel_id.is_empty())
+                    .then(|| points_24h.get(&streamer.channel_id).copied())
+                    .flatten()
+            })
+            .unwrap_or(0);
             let drop_active = streamer.is_online
-                && streamer.stream.as_ref().is_some_and(|stream| {
-                    stream.has_active_drop_campaign() || stream.drop_watch_target.is_some()
-                });
+                && (streamer.has_active_drop_campaign || streamer.drop_watch_target.is_some());
             let drop_pct = if drop_active {
-                compute_drop_pct(streamer.stream.as_ref(), &game, drop_progress)
+                compute_drop_pct(
+                    streamer.drop_watch_target,
+                    &streamer.game_name,
+                    drop_progress,
+                )
             } else {
                 None
             };
-            let streak = streamer
-                .stream
-                .as_ref()
-                .is_some_and(|stream| stream.watch_streak_missing);
             let age = [
                 streamer.last_server_confirmed_points_at,
                 streamer.last_context_observed_at,
@@ -989,27 +1148,32 @@ fn build_channels(
             };
             let reason = active_slot
                 .and_then(|slot| slot.selection_reason.as_deref())
-                .unwrap_or(if streamer.discovered {
-                    "discovered"
-                } else if streamer.is_online {
-                    "live"
-                } else {
-                    "offline"
-                });
+                .map_or_else(
+                    || {
+                        Cow::Borrowed(if streamer.discovered {
+                            "discovered"
+                        } else if streamer.is_online {
+                            "live"
+                        } else {
+                            "offline"
+                        })
+                    },
+                    |r| Cow::Owned(r.to_string()),
+                );
 
-            serde_json::json!({
-                "login": streamer.username,
-                "live": streamer.is_online,
-                "game": game,
-                "pts24h": pts24h,
-                "balance": streamer.channel_points,
-                "dropActive": drop_active,
-                "dropPct": drop_pct,
-                "streak": streak,
-                "age": age,
-                "status": status,
-                "reason": reason,
-            })
+            ChannelView {
+                login: &streamer.username,
+                live: streamer.is_online,
+                game: &streamer.game_name,
+                pts24h,
+                balance: streamer.channel_points,
+                drop_active,
+                drop_pct,
+                streak: streamer.watch_streak_missing,
+                age,
+                status,
+                reason,
+            }
         })
         .collect()
 }

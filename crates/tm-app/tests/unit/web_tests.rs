@@ -7,13 +7,19 @@ use reqwest::header::{COOKIE, ORIGIN, SET_COOKIE};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use tm_auth::{hash_password_with_iterations, PasswordHash, WEB_PBKDF2_MIN_ITERATIONS};
-use tm_config::{preview_config, ConfigFile, ProxySetting};
+use tm_config::{
+    preview_config, BetConfig, ConfigFile, FilterConditionConfig, ProxySetting,
+    StreamerSettingsOverride,
+};
 use tm_domain::{DropWatchTarget, Game, OffsetDateTime, Stream, Streamer};
 use tm_runtime::{spawn_runtime_state, RuntimeHandle, RuntimeState};
 use tm_web::{serve, WebBackend, WebEvent, WebServerConfig};
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
-use super::{AppWebBackend, AppWebBackendParams};
+use super::{
+    AppWebBackend, AppWebBackendParams, ALLOWED_BET_KEYS, ALLOWED_FILTER_KEYS,
+    ALLOWED_OVERRIDE_KEYS,
+};
 use crate::ledger::{ledger_file_name, utc_month, LedgerRecord, LEDGER_DIR};
 use crate::status::{anonymized_key, unix_now_infallible};
 
@@ -856,4 +862,175 @@ async fn recent_events_ring_buffer_caps_at_50_and_handles_lagged() {
     assert_eq!(recent2.len(), 50);
     assert_eq!(recent2[0]["message"], "event-159");
     assert_eq!(recent2[49]["message"], "event-110");
+}
+
+#[test]
+fn override_allowlist_constants_match_serialized_schema_defaults() {
+    fn sorted_serialized_keys<T: serde::Serialize>(value: T) -> Vec<String> {
+        let mut keys = serde_json::to_value(value)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    }
+
+    fn sorted_const(keys: &[&str]) -> Vec<String> {
+        let mut out = keys.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        out.sort();
+        out
+    }
+
+    assert_eq!(
+        sorted_serialized_keys(StreamerSettingsOverride::default()),
+        sorted_const(ALLOWED_OVERRIDE_KEYS)
+    );
+    assert_eq!(
+        sorted_serialized_keys(BetConfig::default()),
+        sorted_const(ALLOWED_BET_KEYS)
+    );
+    assert_eq!(
+        sorted_serialized_keys(FilterConditionConfig::default()),
+        sorted_const(ALLOWED_FILTER_KEYS)
+    );
+}
+
+#[tokio::test]
+async fn repeated_config_saves_diff_live_keys_against_disk_and_restart_keys_against_running() {
+    let h = SingleHarness::start().await;
+
+    let get_cfg = h
+        .client
+        .get(format!("{}/api/config", h.origin))
+        .header(COOKIE, &h.cookie)
+        .send()
+        .await
+        .unwrap();
+    let cfg_view: Value = get_cfg.json().await.unwrap();
+
+    // Save 1: change live key `farm_drops` and restart key `timezone`.
+    let mut save1 = cfg_view["config"].clone();
+    save1["farm_drops"] = json!(false);
+    save1["timezone"] = json!("Europe/Athens");
+    let resp1 = h
+        .client
+        .put(format!("{}/api/config", h.origin))
+        .header(COOKIE, &h.cookie)
+        .header(ORIGIN, &h.origin)
+        .header(CSRF_HEADER, &h.csrf)
+        .json(&json!({ "config": save1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1: Value = resp1.json().await.unwrap();
+    let live1 = body1["live_keys"].as_array().unwrap();
+    let restart1 = body1["restart_keys"].as_array().unwrap();
+    assert!(live1.iter().any(|k| k == "farm_drops"));
+    assert!(restart1.iter().any(|k| k == "timezone"));
+    assert_wake(&h.reload_wake).await;
+
+    // Save 2: change live key `emojis`, keeping `farm_drops` and `timezone` as saved in Save 1.
+    let mut save2 = body1["config"].clone();
+    let current_emojis = save2["emojis"].as_bool().unwrap();
+    save2["emojis"] = json!(!current_emojis);
+    let resp2 = h
+        .client
+        .put(format!("{}/api/config", h.origin))
+        .header(COOKIE, &h.cookie)
+        .header(ORIGIN, &h.origin)
+        .header(CSRF_HEADER, &h.csrf)
+        .json(&json!({ "config": save2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: Value = resp2.json().await.unwrap();
+    let live2 = body2["live_keys"].as_array().unwrap();
+    let restart2 = body2["restart_keys"].as_array().unwrap();
+    assert!(live2.iter().any(|k| k == "emojis"));
+    assert!(
+        !live2.iter().any(|k| k == "farm_drops"),
+        "live_keys should not repeat keys changed in earlier saves: {live2:?}"
+    );
+    assert!(
+        restart2.iter().any(|k| k == "timezone"),
+        "restart_keys must remain flagged until process restart: {restart2:?}"
+    );
+    assert_wake(&h.reload_wake).await;
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn single_account_ledger_cache_hits_within_minute_and_invalidates_on_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let work_dir = dir.path().to_path_buf();
+    let now_unix = 1_793_620_820_u64; // 2026-11-02T12:00:20Z
+    write_ledger_records(
+        &work_dir,
+        &[LedgerRecord::new(
+            now_unix - 60,
+            "1001",
+            "alice",
+            "WATCH",
+            100,
+            None,
+            None,
+        )],
+    );
+    let (events_tx, _) = broadcast::channel(8);
+    let backend = AppWebBackend::single_account(AppWebBackendParams {
+        status_provider: Arc::new(|| json!({ "state": "ready" })),
+        runtime: spawn_runtime_state(RuntimeState::from_config(
+            &ConfigFile::default(),
+            OffsetDateTime::from_unix_timestamp(i64::try_from(now_unix).unwrap()).unwrap(),
+        )),
+        tokio_handle: tokio::runtime::Handle::current(),
+        work_dir: work_dir.clone(),
+        config_path: work_dir.join("config.json"),
+        running_config: Arc::new(ConfigFile::default()),
+        session_store_encrypted: true,
+        events_tx,
+        reload_wake: None,
+        drops_wake: None,
+    });
+    let single = backend.single.as_ref().unwrap();
+
+    let first_pts = single.cached_channel_points_24h(now_unix);
+    let second_pts = single.cached_channel_points_24h(now_unix + 5);
+    assert!(Arc::ptr_eq(&first_pts, &second_pts));
+    assert_eq!(first_pts.get("alice"), Some(&100));
+
+    let first_series = single.cached_earnings_series_json("24h", now_unix).unwrap();
+    let second_series = single
+        .cached_earnings_series_json("24h", now_unix + 5)
+        .unwrap();
+    assert_eq!(first_series["total_points"], 100);
+    assert_eq!(second_series["total_points"], 100);
+
+    // Appending a new record changes file len/mtime and immediately invalidates both caches.
+    write_ledger_records(
+        &work_dir,
+        &[LedgerRecord::new(
+            now_unix + 5,
+            "1001",
+            "alice",
+            "CLAIM",
+            50,
+            None,
+            None,
+        )],
+    );
+    let third_pts = single.cached_channel_points_24h(now_unix + 5);
+    assert!(!Arc::ptr_eq(&first_pts, &third_pts));
+    assert_eq!(third_pts.get("alice"), Some(&150));
+
+    let third_series = single
+        .cached_earnings_series_json("24h", now_unix + 5)
+        .unwrap();
+    assert_eq!(third_series["total_points"], 150);
 }

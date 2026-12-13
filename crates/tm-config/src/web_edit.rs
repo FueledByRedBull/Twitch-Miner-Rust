@@ -255,60 +255,50 @@ fn preserve_or_clear_secrets(
         );
     }
 
-    if !root.contains_key("discord")
-        && !clear_secrets.discord_webhook_api
-        && !existing.discord.webhook_api.trim().is_empty()
-    {
-        root.insert(
-            String::from("discord"),
-            serde_json::to_value(&existing.discord)?,
-        );
-    } else {
-        apply_nested_secret(
-            root,
-            "discord",
-            "webhook_api",
-            &existing.discord.webhook_api,
-            clear_secrets.discord_webhook_api,
-        );
-    }
+    preserve_or_clear_nested_section(
+        root,
+        "discord",
+        "webhook_api",
+        &existing.discord,
+        &existing.discord.webhook_api,
+        clear_secrets.discord_webhook_api,
+    )?;
+    preserve_or_clear_nested_section(
+        root,
+        "webhook",
+        "url",
+        &existing.webhook,
+        &existing.webhook.url,
+        clear_secrets.webhook_url,
+    )?;
+    preserve_or_clear_nested_section(
+        root,
+        "web_ui",
+        "password_hash",
+        &existing.web_ui,
+        &existing.web_ui.password_hash,
+        clear_secrets.web_ui_password_hash,
+    )?;
 
-    if !root.contains_key("webhook")
-        && !clear_secrets.webhook_url
-        && !existing.webhook.url.trim().is_empty()
-    {
-        root.insert(
-            String::from("webhook"),
-            serde_json::to_value(&existing.webhook)?,
-        );
-    } else {
-        apply_nested_secret(
-            root,
-            "webhook",
-            "url",
-            &existing.webhook.url,
-            clear_secrets.webhook_url,
-        );
-    }
+    Ok(())
+}
 
-    if !root.contains_key("web_ui")
-        && !clear_secrets.web_ui_password_hash
-        && !existing.web_ui.password_hash.trim().is_empty()
-    {
-        root.insert(
-            String::from("web_ui"),
-            serde_json::to_value(&existing.web_ui)?,
-        );
-    } else {
-        apply_nested_secret(
-            root,
-            "web_ui",
-            "password_hash",
-            &existing.web_ui.password_hash,
-            clear_secrets.web_ui_password_hash,
-        );
+fn preserve_or_clear_nested_section<T: Serialize>(
+    root: &mut Map<String, Value>,
+    section: &str,
+    field: &str,
+    existing_section: &T,
+    existing_value: &str,
+    clear: bool,
+) -> Result<(), ConfigError> {
+    if !root.contains_key(section) {
+        if clear || !existing_value.trim().is_empty() {
+            root.insert(section.to_string(), serde_json::to_value(existing_section)?);
+        } else {
+            return Ok(());
+        }
     }
-
+    apply_nested_secret(root, section, field, existing_value, clear);
     Ok(())
 }
 

@@ -11,7 +11,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tm_observability::Timezone;
 
-use crate::ledger::{read_range, LedgerRecord};
+use crate::ledger::{read_range, read_range_borrowed, LedgerRecord};
 
 /// Rewards kept in memory for the silent-loss alarm.
 const RECENT_RETENTION_SECONDS: u64 = 3 * 60 * 60;
@@ -176,7 +176,7 @@ pub(crate) fn today_total(
         return Ok(DayTotal::default());
     };
     let mut points = 0_i64;
-    read_range(work_dir, start, end, |record| {
+    read_range_borrowed(work_dir, start, end, |record| {
         points = points.saturating_add(record.points);
     })?;
     Ok(DayTotal { start, end, points })
@@ -472,6 +472,15 @@ impl SeriesRange {
     }
 }
 
+pub(crate) fn earnings_series_window(range: &str, now_unix: u64) -> Result<(u64, u64)> {
+    let spec = SeriesRange::parse(range)?;
+    let (bucket_count, bucket_secs) = spec.bucket_spec();
+    let last_bucket_start = (now_unix / bucket_secs) * bucket_secs;
+    let from_unix = last_bucket_start.saturating_sub((bucket_count - 1) * bucket_secs);
+    let to_unix = now_unix.saturating_add(1);
+    Ok((from_unix, to_unix))
+}
+
 pub(crate) fn earnings_series(
     work_dir: &Path,
     range: &str,
@@ -479,9 +488,7 @@ pub(crate) fn earnings_series(
 ) -> Result<EarningsSeries> {
     let spec = SeriesRange::parse(range)?;
     let (bucket_count, bucket_secs) = spec.bucket_spec();
-    let last_bucket_start = (now_unix / bucket_secs) * bucket_secs;
-    let from_unix = last_bucket_start.saturating_sub((bucket_count - 1) * bucket_secs);
-    let to_unix = now_unix.saturating_add(1);
+    let (from_unix, to_unix) = earnings_series_window(range, now_unix)?;
 
     let mut buckets = (0..bucket_count)
         .map(|index| {
@@ -500,22 +507,28 @@ pub(crate) fn earnings_series(
         .collect::<Vec<_>>();
 
     let mut total_points = 0_i64;
-    let read = read_range(work_dir, from_unix, to_unix, |record| {
+    let read = read_range_borrowed(work_dir, from_unix, to_unix, |record| {
         let offset = record.ts.saturating_sub(from_unix);
         let idx = usize::try_from(offset / bucket_secs).unwrap_or(usize::MAX);
         let Some(bucket) = buckets.get_mut(idx) else {
             return;
         };
-        match record.reason.trim().to_ascii_uppercase().as_str() {
-            "WATCH" => bucket.watch = bucket.watch.saturating_add(record.points),
-            "CLAIM" | "MOMENT" | "COMMUNITY_GOAL" => {
-                bucket.claim = bucket.claim.saturating_add(record.points);
-            }
-            "WATCH_STREAK" | "STREAK" => {
-                bucket.streak = bucket.streak.saturating_add(record.points);
-            }
-            "RAID" => bucket.raid = bucket.raid.saturating_add(record.points),
-            _ => bucket.other = bucket.other.saturating_add(record.points),
+        let reason = record.reason.trim();
+        if reason.eq_ignore_ascii_case("WATCH") {
+            bucket.watch = bucket.watch.saturating_add(record.points);
+        } else if reason.eq_ignore_ascii_case("CLAIM")
+            || reason.eq_ignore_ascii_case("MOMENT")
+            || reason.eq_ignore_ascii_case("COMMUNITY_GOAL")
+        {
+            bucket.claim = bucket.claim.saturating_add(record.points);
+        } else if reason.eq_ignore_ascii_case("WATCH_STREAK")
+            || reason.eq_ignore_ascii_case("STREAK")
+        {
+            bucket.streak = bucket.streak.saturating_add(record.points);
+        } else if reason.eq_ignore_ascii_case("RAID") {
+            bucket.raid = bucket.raid.saturating_add(record.points);
+        } else {
+            bucket.other = bucket.other.saturating_add(record.points);
         }
         bucket.total = bucket.total.saturating_add(record.points);
         total_points = total_points.saturating_add(record.points);
@@ -546,15 +559,39 @@ pub(crate) fn earnings_series(
 pub(crate) fn channel_points_24h(work_dir: &Path, now_unix: u64) -> Result<BTreeMap<String, i64>> {
     let since = now_unix.saturating_sub(SECONDS_PER_DAY);
     let until = now_unix.saturating_add(1);
-    let mut totals = BTreeMap::new();
-    read_range(work_dir, since, until, |record| {
-        let key = if record.login.trim().is_empty() {
-            record.channel_id
+    let mut totals = BTreeMap::<String, i64>::new();
+    read_range_borrowed(work_dir, since, until, |record| {
+        let trimmed = record.login.trim();
+        if trimmed.is_empty() {
+            let id = record.channel_id.as_ref();
+            if let Some(entry) = totals.get_mut(id) {
+                *entry = entry.saturating_add(record.points);
+            } else {
+                totals.insert(id.to_string(), record.points);
+            }
+        } else if !trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            if let Some(entry) = totals.get_mut(trimmed) {
+                *entry = entry.saturating_add(record.points);
+            } else {
+                totals.insert(trimmed.to_string(), record.points);
+            }
+        } else if trimmed.len() <= 64 {
+            let mut buf = [0_u8; 64];
+            for (dst, src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&buf[..trimmed.len()]) {
+                if let Some(entry) = totals.get_mut(lower) {
+                    *entry = entry.saturating_add(record.points);
+                } else {
+                    totals.insert(lower.to_string(), record.points);
+                }
+            }
         } else {
-            record.login.trim().to_ascii_lowercase()
-        };
-        let entry = totals.entry(key).or_insert(0_i64);
-        *entry = entry.saturating_add(record.points);
+            let lower = trimmed.to_ascii_lowercase();
+            let entry = totals.entry(lower).or_insert(0_i64);
+            *entry = entry.saturating_add(record.points);
+        }
     })?;
     Ok(totals)
 }

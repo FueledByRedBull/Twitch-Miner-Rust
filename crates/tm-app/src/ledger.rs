@@ -6,6 +6,7 @@
 //! failing disk never delays mining. Lost records are counted and surfaced
 //! through the status file instead of failing the miner.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -70,6 +71,35 @@ impl LedgerRecord {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BorrowedLedgerRecord<'a> {
+    pub(crate) ts: u64,
+    pub(crate) channel_id: Cow<'a, str>,
+    pub(crate) login: Cow<'a, str>,
+    pub(crate) reason: Cow<'a, str>,
+    pub(crate) points: i64,
+}
+
+#[derive(Deserialize)]
+struct RawBorrowedLedgerRecord<'a> {
+    v: u8,
+    ts: u64,
+    #[serde(borrow)]
+    channel_id: Cow<'a, str>,
+    #[serde(borrow)]
+    login: Cow<'a, str>,
+    #[serde(borrow)]
+    reason: Cow<'a, str>,
+    points: i64,
+}
+
+impl<'a> RawBorrowedLedgerRecord<'a> {
+    fn decode(trimmed: &'a [u8]) -> Option<Self> {
+        let record: Self = serde_json::from_slice(trimmed).ok()?;
+        (record.v == LEDGER_VERSION).then_some(record)
+    }
+}
+
 /// UTC `(year, month)` of a Unix timestamp.
 pub(crate) fn utc_month(ts: u64) -> Option<(i32, u8)> {
     let time = tm_runtime::RuntimeTime::from_unix_timestamp(i64::try_from(ts).ok()?).ok()?;
@@ -104,8 +134,63 @@ pub(crate) fn read_range(
     mut visit: impl FnMut(LedgerRecord),
 ) -> Result<ReadSummary> {
     let mut summary = ReadSummary::default();
+    for_each_month_file(work_dir, since, until, |file| {
+        read_lines_with(file, &mut summary, |trimmed| {
+            match LedgerRecord::decode(trimmed) {
+                Some(record) => {
+                    if record.ts >= since && record.ts < until {
+                        visit(record);
+                    }
+                    true
+                }
+                None => false,
+            }
+        })
+    })?;
+    Ok(summary)
+}
+
+/// Streams every record with `since <= ts < until` to `visit` using borrowed
+/// string slices where unescaped, reusing the line buffer across lines.
+pub(crate) fn read_range_borrowed(
+    work_dir: &Path,
+    since: u64,
+    until: u64,
+    mut visit: impl FnMut(BorrowedLedgerRecord<'_>),
+) -> Result<ReadSummary> {
+    let mut summary = ReadSummary::default();
+    for_each_month_file(work_dir, since, until, |file| {
+        read_lines_with(
+            file,
+            &mut summary,
+            |trimmed| match RawBorrowedLedgerRecord::decode(trimmed) {
+                Some(record) => {
+                    if record.ts >= since && record.ts < until {
+                        visit(BorrowedLedgerRecord {
+                            ts: record.ts,
+                            channel_id: record.channel_id,
+                            login: record.login,
+                            reason: record.reason,
+                            points: record.points,
+                        });
+                    }
+                    true
+                }
+                None => false,
+            },
+        )
+    })?;
+    Ok(summary)
+}
+
+fn for_each_month_file(
+    work_dir: &Path,
+    since: u64,
+    until: u64,
+    mut read_fn: impl FnMut(File) -> std::io::Result<()>,
+) -> Result<()> {
     let (Some(first), Some(last)) = (utc_month(since), utc_month(until)) else {
-        return Ok(summary);
+        return Ok(());
     };
     let mut month = first;
     while month <= last {
@@ -113,8 +198,7 @@ pub(crate) fn read_range(
             .join(LEDGER_DIR)
             .join(ledger_file_name(month.0, month.1));
         match File::open(&path) {
-            Ok(file) => read_file(file, since, until, &mut summary, &mut visit)
-                .with_context(|| format!("read {}", path.display()))?,
+            Ok(file) => read_fn(file).with_context(|| format!("read {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
         }
@@ -124,15 +208,13 @@ pub(crate) fn read_range(
             (month.0, month.1 + 1)
         };
     }
-    Ok(summary)
+    Ok(())
 }
 
-fn read_file(
+fn read_lines_with(
     file: File,
-    since: u64,
-    until: u64,
     summary: &mut ReadSummary,
-    visit: &mut impl FnMut(LedgerRecord),
+    mut decode_and_visit: impl FnMut(&[u8]) -> bool,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -141,13 +223,12 @@ fn read_file(
         if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
-        if line.trim_ascii().is_empty() {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
             continue;
         }
-        match LedgerRecord::decode(&line) {
-            Some(record) if record.ts >= since && record.ts < until => visit(record),
-            Some(_) => {}
-            None => summary.skipped_lines += 1,
+        if !decode_and_visit(trimmed) {
+            summary.skipped_lines += 1;
         }
     }
 }

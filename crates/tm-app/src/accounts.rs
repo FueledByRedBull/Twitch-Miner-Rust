@@ -33,6 +33,7 @@ const RESTART_BACKOFF_BASE_SECONDS: u64 = 30;
 const RESTART_BACKOFF_MAX_SECONDS: u64 = 30 * 60;
 const HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60 * 60);
 const AGGREGATE_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
+const AGGREGATE_CACHE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AccountSupervisorSnapshot {
@@ -334,10 +335,14 @@ pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
             .collect(),
     ));
 
+    let aggregate_cache: Arc<Mutex<Option<(StdInstant, RuntimeStatus)>>> =
+        Arc::new(Mutex::new(None));
+
     let compute_aggregate = {
         let state_map = Arc::clone(&state_map);
         let account_ids = account_ids.clone();
         let root_paths = root_paths.clone();
+        let aggregate_cache = Arc::clone(&aggregate_cache);
         Arc::new(move || -> RuntimeStatus {
             let now = unix_now_infallible();
             let snapshots: Vec<(String, AccountSupervisorSnapshot)> = {
@@ -361,12 +366,30 @@ pub(crate) async fn run_accounts(root: LoadedConfig) -> Result<()> {
                 .zip(children.iter())
                 .map(|((id, snap), child)| (id.as_str(), snap, child.as_ref()))
                 .collect();
-            merge_aggregate_status(started_at_unix, now, &inputs)
+            let status = merge_aggregate_status(started_at_unix, now, &inputs);
+            *lock(&aggregate_cache) = Some((StdInstant::now(), status.clone()));
+            status
+        })
+    };
+
+    let cached_aggregate = {
+        let aggregate_cache = Arc::clone(&aggregate_cache);
+        let compute_aggregate = Arc::clone(&compute_aggregate);
+        Arc::new(move || -> RuntimeStatus {
+            {
+                let guard = lock(&aggregate_cache);
+                if let Some((computed_at, status)) = &*guard {
+                    if computed_at.elapsed() < AGGREGATE_CACHE_TTL {
+                        return status.clone();
+                    }
+                }
+            }
+            compute_aggregate()
         })
     };
 
     let web_task = if root.config.web_ui.enabled {
-        let status_fn = Arc::clone(&compute_aggregate);
+        let status_fn = Arc::clone(&cached_aggregate);
         let backend: Arc<dyn tm_web::WebBackend> =
             Arc::new(crate::web::AppWebBackend::multi_account(
                 Arc::new(move || {

@@ -424,10 +424,12 @@ async fn run_minute_watcher_pass(
     WatchAction::Continue
 }
 
-fn order_watch_requests(selected: Vec<String>, previous: &mut Vec<String>) -> Vec<(usize, String)> {
+fn order_watch_requests(
+    mut requests: Vec<(usize, String)>,
+    previous: &mut Vec<String>,
+) -> Vec<(usize, String)> {
     // Keep logical health slots while moving new channels ahead of retained
     // ones. Preserve that order next pass to avoid a second pacing shift.
-    let mut requests = selected.into_iter().enumerate().collect::<Vec<_>>();
     requests.sort_by_key(|(_, login)| {
         previous
             .iter()
@@ -438,12 +440,43 @@ fn order_watch_requests(selected: Vec<String>, previous: &mut Vec<String>) -> Ve
     requests
 }
 
+fn is_manual_pin_eligible(
+    streamer: &Streamer,
+    game_exclusions: &[String],
+    now: OffsetDateTime,
+) -> bool {
+    let earns_points = streamer.can_earn_channel_points() && !streamer.points_limit_reached();
+    if !streamer.is_online || (!earns_points && !streamer.can_watch_drop_campaign()) {
+        return false;
+    }
+    if streamer.discovered && !tm_domain::should_prioritize_streak(streamer, now) {
+        return false;
+    }
+    if streamer
+        .watch_suspended_until
+        .is_some_and(|until| until > now)
+    {
+        return false;
+    }
+    if let Some(stream) = streamer.stream.as_ref() {
+        let game = stream.game_name();
+        if !game.is_empty()
+            && game_exclusions
+                .iter()
+                .any(|excluded| excluded.eq_ignore_ascii_case(&game))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_lines)]
 async fn select_watch_logins(
     context: &MinuteWatcherContext,
     state: &mut MinuteWatcherState,
     now: tm_runtime::RuntimeTime,
-) -> Option<Vec<String>> {
+) -> Option<Vec<(usize, String)>> {
     reap_metadata_refresh(context, state).await;
     let snapshot = snapshot_or_log(&context.runtime, "minute watcher snapshot failed").await?;
     if state.metadata_refresh.is_none() {
@@ -467,11 +500,28 @@ async fn select_watch_logins(
         })));
         context.health.activity("minute-metadata");
     }
-    let eligible = available_watch_logins(
-        snapshot.watch_target_logins(now),
-        &mut state.watch_failures,
-        now,
-    );
+    let mut target_logins = snapshot.watch_target_logins(now);
+    if snapshot.manual_slot_pins.iter().any(Option::is_some) {
+        // Explicit manual pins still take effect even when
+        // `watch_one_stream_when_drops_active` truncates automatic targets to
+        // a single Drop channel, provided the pinned channel is eligible.
+        for pin_login in snapshot.manual_slot_pins.iter().flatten() {
+            if target_logins.iter().any(|login| login == pin_login) {
+                continue;
+            }
+            if snapshot
+                .streamers
+                .iter()
+                .find(|streamer| &streamer.username == pin_login)
+                .is_some_and(|streamer| {
+                    is_manual_pin_eligible(streamer, &snapshot.game_exclusions, now)
+                })
+            {
+                target_logins.push(pin_login.clone());
+            }
+        }
+    }
+    let eligible = available_watch_logins(target_logins, &mut state.watch_failures, now);
     let streak_candidates = promotable_streaks(&snapshot.streamers, &eligible, now);
     if let Some((login, channel_id)) = state
         .watchdog
@@ -542,7 +592,7 @@ async fn select_watch_logins(
             ))
         })
         .collect::<HashMap<_, _>>();
-    let watch_logins = state.watch_rotation.select_with_manual_pins(
+    let selected = state.watch_rotation.select_with_manual_pins(
         &eligible,
         &campaign_logins,
         &reward_logins,
@@ -552,9 +602,10 @@ async fn select_watch_logins(
         &snapshot.manual_slot_pins,
         now,
     );
-    let selected_channel_ids = watch_logins
+    let watch_slots = state.watch_rotation.slot_assignments(&selected);
+    let selected_channel_ids = watch_slots
         .iter()
-        .filter_map(|login| {
+        .filter_map(|(_, login)| {
             snapshot
                 .streamers
                 .iter()
@@ -566,9 +617,8 @@ async fn select_watch_logins(
         .watchdog
         .select_visits(&snapshot.streamers, &selected_channel_ids, now);
     context.health.set_watch_selection(
-        &watch_logins
+        &watch_slots
             .iter()
-            .enumerate()
             .filter_map(|(slot, login)| {
                 let (channel_index, streamer) = snapshot
                     .streamers
@@ -580,7 +630,7 @@ async fn select_watch_logins(
                     .as_ref()
                     .map_or("", |stream| stream.broadcast_id.as_str());
                 Some((
-                    slot,
+                    *slot,
                     channel_index,
                     streamer.channel_id.as_str(),
                     broadcast_id,
@@ -590,14 +640,14 @@ async fn select_watch_logins(
             .collect::<Vec<_>>(),
     );
     let mut overdue = Vec::new();
-    for (slot, login) in watch_logins.iter().enumerate() {
+    for (slot, login) in &watch_slots {
         if let Some(streamer) = snapshot
             .streamers
             .iter()
             .find(|streamer| &streamer.username == login)
         {
             context.health.watch_slot_measurement(
-                slot,
+                *slot,
                 streamer
                     .last_server_confirmed_points_at
                     .filter(|points_at| {
@@ -617,7 +667,7 @@ async fn select_watch_logins(
                     .map_or("", |stream| stream.broadcast_id.as_str()),
                 StdInstant::now(),
             );
-            context.health.watch_slot_progress(slot, progress, age);
+            context.health.watch_slot_progress(*slot, progress, age);
             if progress == crate::status::WatchProgress::FirstCreditOverdue {
                 overdue.push(format!(
                     "{} ({} minutes)",
@@ -650,7 +700,7 @@ async fn select_watch_logins(
         }
     }
     state.selected_channel_ids = selected_channel_ids;
-    Some(watch_logins)
+    Some(watch_slots)
 }
 
 /// The eligible channels streak promotion may move to the front of the queue.

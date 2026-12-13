@@ -548,6 +548,21 @@ impl WatchRotation {
         hold
     }
 
+    pub(crate) fn slot_assignments(&self, selected: &[String]) -> Vec<(usize, String)> {
+        if let [only] = selected {
+            if self.active_manual_pins[0].is_none()
+                && self.active_manual_pins[1].as_deref() == Some(only.as_str())
+            {
+                return vec![(1, only.clone())];
+            }
+        }
+        selected
+            .iter()
+            .enumerate()
+            .map(|(slot, login)| (slot, login.clone()))
+            .collect()
+    }
+
     pub(crate) fn selection_reason(&self, login: &str) -> &'static str {
         self.selection_reasons
             .get(login)

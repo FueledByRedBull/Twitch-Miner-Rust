@@ -1037,6 +1037,10 @@ fn manual_pin_slot_1_places_pin_at_index_1_and_handles_single_eligible_channel()
         ts(60),
     );
     assert_eq!(only_pinned, logins(&["charlie"]));
+    assert_eq!(
+        rotation.slot_assignments(&only_pinned),
+        vec![(1, String::from("charlie"))]
+    );
     assert_eq!(rotation.selection_reason("charlie"), "manual-pin");
 }
 

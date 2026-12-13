@@ -1443,8 +1443,7 @@ pub(crate) fn write_config_with_backup(path: &Path, payload: &[u8]) -> io::Resul
     }
     if path.is_file() {
         let backup = config_backup_path(path);
-        fs::copy(path, &backup)?;
-        set_private_config_permissions(&backup)?;
+        tm_fs::write_private_atomic(&backup, &fs::read(path)?, tm_fs::Durability::File)?;
     }
     atomic_write(path, payload)
 }

@@ -2988,3 +2988,50 @@ fn config_reload_clears_stale_manual_slot_pins_for_removed_channels_only() {
         [None, Some(String::from("charlie"))]
     );
 }
+
+#[tokio::test]
+async fn web_dashboard_snapshot_projects_active_streamers_and_pins_without_retired() {
+    let mut state = reload_state(&["alpha", "bravo"]);
+    let now = ts(1_000);
+    state.streamers[0].channel_points = 12_345;
+    state.streamers[0].is_online = true;
+    state.streamers[0].last_server_confirmed_points_at = Some(ts(950));
+    state.streamers[0].last_context_observed_at = Some(ts(980));
+    let target = tm_domain::DropWatchTarget::new(ts(5_000), 25, now);
+    state.streamers[0].stream = Some(tm_domain::Stream {
+        game: Some(tm_domain::Game::from_name("Chess")),
+        drop_campaign_eligible: Some(true),
+        drop_watch_target: Some(target),
+        watch_streak_missing: false,
+        payload: vec![serde_json::json!({"heavy": true})],
+        ..tm_domain::Stream::default()
+    });
+    state.retired_streamers.push(tm_domain::Streamer {
+        username: String::from("retired_user"),
+        channel_id: String::from("999"),
+        ..tm_domain::Streamer::default()
+    });
+    state.set_manual_slot_pins([None, Some(String::from("bravo"))]);
+
+    let handle = spawn_runtime_state(state);
+    let snap = handle.web_dashboard_snapshot().await.unwrap();
+    assert_eq!(snap.manual_slot_pins, [None, Some(String::from("bravo"))]);
+    assert_eq!(snap.streamers.len(), 2);
+    assert_eq!(snap.streamers[0].username, "alpha");
+    assert_eq!(snap.streamers[0].channel_id, "100");
+    assert_eq!(snap.streamers[0].channel_points, 12_345);
+    assert!(snap.streamers[0].is_online);
+    assert!(!snap.streamers[0].discovered);
+    assert_eq!(snap.streamers[0].game_name, "Chess");
+    assert!(snap.streamers[0].has_active_drop_campaign);
+    assert_eq!(snap.streamers[0].drop_watch_target, Some(target));
+    assert!(!snap.streamers[0].watch_streak_missing);
+    assert_eq!(
+        snap.streamers[0].last_server_confirmed_points_at,
+        Some(ts(950))
+    );
+    assert_eq!(snap.streamers[0].last_context_observed_at, Some(ts(980)));
+    assert_eq!(snap.streamers[1].username, "bravo");
+    assert_eq!(snap.streamers[1].game_name, "");
+    assert!(!snap.streamers[1].has_active_drop_campaign);
+}

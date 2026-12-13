@@ -138,3 +138,29 @@ pub struct ConfigReloadOutcome {
     /// Channels kept because a prediction placement on them is not settled.
     pub deferred: Vec<String>,
 }
+
+/// Compact per-channel projection used by the Web UI dashboard and slot
+/// controls, avoiding deep clones of prediction history, retired streamers,
+/// or raw playback payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct WebStreamerView {
+    pub username: String,
+    pub channel_id: String,
+    pub channel_points: i64,
+    pub is_online: bool,
+    pub discovered: bool,
+    pub game_name: String,
+    pub has_active_drop_campaign: bool,
+    pub drop_watch_target: Option<tm_domain::DropWatchTarget>,
+    pub watch_streak_missing: bool,
+    pub last_server_confirmed_points_at: Option<OffsetDateTime>,
+    pub last_context_observed_at: Option<OffsetDateTime>,
+}
+
+/// Narrow runtime snapshot for [`crate::RuntimeHandle::web_dashboard_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebDashboardSnapshot {
+    pub manual_slot_pins: [Option<String>; 2],
+    pub streamers: Vec<WebStreamerView>,
+}

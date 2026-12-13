@@ -348,3 +348,82 @@ fn support_bundle_does_not_include_ledger_contents_or_point_totals() {
     assert!(status.contains("424242"));
     assert!(!status.contains("CANARY"));
 }
+
+#[test]
+fn read_range_borrowed_borrows_unescaped_fields_and_handles_escapes_and_torn_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(LEDGER_DIR)).unwrap();
+    let path = dir.path().join(LEDGER_DIR).join("2026-11.jsonl");
+    let unescaped = format!(
+        "{{\"v\":1,\"ts\":{},\"channel_id\":\"100\",\"login\":\"alice\",\"reason\":\"WATCH\",\"points\":10,\"balance\":999,\"game\":\"Chess\"}}\n",
+        FIRST_OF_NOVEMBER + 10
+    );
+    let out_of_range = format!(
+        "{{\"v\":1,\"ts\":{},\"channel_id\":\"200\",\"login\":\"bob\",\"reason\":\"CLAIM\",\"points\":50}}\n",
+        FIRST_OF_NOVEMBER + 500
+    );
+    let escaped = format!(
+        "{{\"v\":1,\"ts\":{},\"channel_id\":\"300\",\"login\":\"carol\\u005f1\",\"reason\":\"RAID\",\"points\":250}}\n",
+        FIRST_OF_NOVEMBER + 20
+    );
+    let future_version = format!(
+        "{{\"v\":2,\"ts\":{},\"channel_id\":\"400\",\"login\":\"dave\",\"reason\":\"WATCH\",\"points\":10}}\n",
+        FIRST_OF_NOVEMBER + 30
+    );
+    let torn = "{\"v\":1,\"ts\":179349";
+    fs::write(
+        &path,
+        format!("{unescaped}{out_of_range}{escaped}{future_version}{torn}"),
+    )
+    .unwrap();
+
+    let mut seen = Vec::new();
+    let summary = read_range_borrowed(
+        dir.path(),
+        FIRST_OF_NOVEMBER,
+        FIRST_OF_NOVEMBER + 100,
+        |rec| {
+            let borrowed_login = matches!(rec.login, Cow::Borrowed(_));
+            let borrowed_channel = matches!(rec.channel_id, Cow::Borrowed(_));
+            let borrowed_reason = matches!(rec.reason, Cow::Borrowed(_));
+            seen.push((
+                rec.ts,
+                rec.channel_id.into_owned(),
+                rec.login.into_owned(),
+                rec.reason.into_owned(),
+                rec.points,
+                borrowed_channel,
+                borrowed_login,
+                borrowed_reason,
+            ));
+        },
+    )
+    .unwrap();
+
+    assert_eq!(summary.skipped_lines, 2);
+    assert_eq!(
+        seen,
+        vec![
+            (
+                FIRST_OF_NOVEMBER + 10,
+                String::from("100"),
+                String::from("alice"),
+                String::from("WATCH"),
+                10,
+                true,
+                true,
+                true,
+            ),
+            (
+                FIRST_OF_NOVEMBER + 20,
+                String::from("300"),
+                String::from("carol_1"),
+                String::from("RAID"),
+                250,
+                true,
+                false,
+                true,
+            ),
+        ]
+    );
+}

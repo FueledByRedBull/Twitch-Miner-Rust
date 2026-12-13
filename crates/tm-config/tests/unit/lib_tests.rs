@@ -1918,3 +1918,81 @@ fn apply_redacted_config_update_rejects_invalid_inputs_without_touching_disk() {
     assert_eq!(fs::read(&path).unwrap(), original);
     assert!(!config_backup_path(&path).exists());
 }
+
+#[test]
+fn apply_redacted_config_update_handles_omitted_sections_with_clear_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+
+    let on_disk = ConfigFile {
+        username: String::from("alice"),
+        discord: DiscordConfig {
+            webhook_api: String::from("https://discord.com/api/webhooks/1/secret"),
+            events: vec![String::from("STARTUP")],
+        },
+        webhook: WebhookConfig {
+            url: String::from("https://hooks.example.com/secret"),
+            events: vec![String::from("STREAM_UP")],
+        },
+        web_ui: WebUiConfig {
+            enabled: true,
+            password_hash: String::from("pbkdf2$hash"),
+            ..WebUiConfig::default()
+        },
+        ..ConfigFile::default()
+    };
+    save_config_file(&path, &on_disk, |_| Ok(())).unwrap();
+
+    // Omitted "discord" + clear_secrets.discord_webhook_api = true succeeds and clears the secret.
+    let mut clear_discord_payload = redacted_config_view(&on_disk).unwrap().config;
+    if let Some(root) = clear_discord_payload.as_object_mut() {
+        root.remove("discord");
+        root.remove("webhook");
+    }
+    let cleared_discord = apply_redacted_config_update(
+        &path,
+        &on_disk,
+        clear_discord_payload,
+        &SecretFlags {
+            discord_webhook_api: true,
+            webhook_url: true,
+            ..SecretFlags::default()
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(cleared_discord.config.discord.webhook_api, "");
+    assert_eq!(
+        cleared_discord.config.discord.events,
+        vec![String::from("STARTUP")]
+    );
+    assert_eq!(cleared_discord.config.webhook.url, "");
+    assert_eq!(
+        cleared_discord.config.webhook.events,
+        vec![String::from("STREAM_UP")]
+    );
+    assert!(!cleared_discord.redacted.secrets_set.discord_webhook_api);
+    assert!(!cleared_discord.redacted.secrets_set.webhook_url);
+
+    // Omitted "web_ui" + clear_secrets.web_ui_password_hash = true fails validation when enabled=true.
+    let before_invalid = fs::read(&path).unwrap();
+    let mut clear_webui_payload = redacted_config_view(&cleared_discord.config)
+        .unwrap()
+        .config;
+    if let Some(root) = clear_webui_payload.as_object_mut() {
+        root.remove("web_ui");
+    }
+    let err = apply_redacted_config_update(
+        &path,
+        &on_disk,
+        clear_webui_payload,
+        &SecretFlags {
+            web_ui_password_hash: true,
+            ..SecretFlags::default()
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::Validation(_)));
+    assert_eq!(fs::read(&path).unwrap(), before_invalid);
+}

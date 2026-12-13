@@ -22,6 +22,7 @@ pub use tm_domain::MinerEvent;
 pub use types::{
     ConfigReload, ConfigReloadOutcome, ContextRequestToken, ContextUpdate, EventApplication,
     RuntimeState, RuntimeSummary, SessionSummary, StreamUpdate, StreamerSummary,
+    WebDashboardSnapshot, WebStreamerView,
 };
 
 #[cfg(test)]

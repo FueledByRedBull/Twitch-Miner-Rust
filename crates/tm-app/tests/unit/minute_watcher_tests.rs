@@ -707,7 +707,7 @@ async fn pending_metadata_does_not_block_watch_selection_and_is_reaped_on_stop()
     .await
     .expect("selection should not wait for metadata")
     .expect("runtime snapshot should remain available");
-    assert_eq!(selected, vec![String::from("alice")]);
+    assert_eq!(selected, vec![(0, String::from("alice"))]);
     tokio::time::timeout(Duration::from_secs(1), async {
         while !request_seen.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
@@ -844,7 +844,7 @@ async fn select_watch_logins_and_dispatch_preserve_logical_slot_01_and_slot_02_w
         .expect("selection should succeed");
     assert_eq!(
         selected,
-        vec![String::from("alice"), String::from("charlie")]
+        vec![(0, String::from("alice")), (1, String::from("charlie"))]
     );
 
     let dispatched = order_watch_requests(selected, &mut state.dispatch_order);
@@ -873,6 +873,190 @@ async fn select_watch_logins_and_dispatch_preserve_logical_slot_01_and_slot_02_w
     assert_eq!(slots[1]["slot"], 1);
     assert_eq!(slots[1]["channel_index"], 2);
     assert_eq!(slots[1]["selection_reason"], "manual-pin");
+
+    stop_metadata_refresh(&mut state).await;
+}
+
+#[tokio::test]
+async fn select_watch_logins_preserves_slot_02_when_only_slot_02_pin_is_live() {
+    let now = timestamp(10_000);
+    let mut runtime_state = tm_runtime::RuntimeState::from_targets(
+        &ConfigFile::default(),
+        &[String::from("alice"), String::from("charlie")],
+        now,
+    );
+    // Only charlie (channel index 1) is live; alice is offline.
+    runtime_state.streamers[0].channel_id = String::from("channel-alice");
+    runtime_state.streamers[0].is_online = false;
+    runtime_state.streamers[0].presence_known = true;
+
+    runtime_state.streamers[1].channel_id = String::from("channel-charlie");
+    runtime_state.streamers[1].is_online = true;
+    runtime_state.streamers[1].presence_known = true;
+    runtime_state.streamers[1].channel_points_enabled = Some(true);
+    runtime_state.streamers[1].stream = Some(Stream {
+        broadcast_id: String::from("broadcast-charlie"),
+        last_update: Some(now),
+        watch_streak_missing: false,
+        ..Stream::default()
+    });
+
+    let runtime = tm_runtime::spawn_runtime_state(runtime_state);
+    runtime
+        .set_manual_slot_pins([None, Some(String::from("charlie"))])
+        .await
+        .expect("set manual slot pin");
+
+    let context = MinuteWatcherContext {
+        runtime,
+        twitch: Arc::new(TwitchClient::with_client_and_endpoints(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("build test HTTP client"),
+            "token",
+            "test-agent",
+            TwitchEndpoints::default(),
+        )),
+        user_id: String::from("viewer"),
+        observability: AppObservability::new(
+            None,
+            DiscordClient::new(Duration::from_secs(1)).expect("test Discord client"),
+            AppObservabilitySettings::default(),
+        ),
+        health: HealthTracker::default(),
+        claim_coordinator: crate::drops::DropClaimCoordinator::default(),
+        reward_targets: None,
+        spade_urls: tokio::sync::Mutex::new(HashMap::new()),
+    };
+    let mut state = MinuteWatcherState {
+        watch_rotation: WatchRotation::default(),
+        selected_channel_ids: HashSet::new(),
+        dispatch_order: Vec::new(),
+        last_loop_at: now,
+        metadata_refresh: Some(MetadataRefreshHandle::new(tokio::spawn(
+            std::future::pending(),
+        ))),
+        watch_failures: HashMap::new(),
+        watchdog: WatchdogState::default(),
+        yield_tiers: YieldTiers::default(),
+    };
+
+    let selected = select_watch_logins(&context, &mut state, now)
+        .await
+        .expect("selection should succeed");
+    assert_eq!(selected, vec![(1, String::from("charlie"))]);
+    let dispatched = order_watch_requests(selected, &mut state.dispatch_order);
+    assert_eq!(dispatched, vec![(1, String::from("charlie"))]);
+
+    let output = tempfile::tempdir().expect("create status tempdir");
+    crate::status::StatusReporter::ready(
+        output.path(),
+        context.health.clone(),
+        Arc::new(tm_runtime::RuntimeMetrics::default()),
+    )
+    .expect("write status file");
+    let status: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(output.path().join(crate::status::STATUS_FILE_NAME))
+            .expect("read status file"),
+    )
+    .expect("parse status JSON");
+    let slots = status["watch_slots"].as_array().expect("watch_slots array");
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["slot"], 0);
+    assert_eq!(slots[0]["selected"], false);
+    assert_eq!(slots[1]["slot"], 1);
+    assert_eq!(slots[1]["selected"], true);
+    assert_eq!(slots[1]["channel_index"], 1);
+    assert_eq!(slots[1]["selection_reason"], "manual-pin");
+
+    stop_metadata_refresh(&mut state).await;
+}
+
+#[tokio::test]
+async fn select_watch_logins_honors_manual_pin_when_single_watcher_during_drops_is_active() {
+    let now = timestamp(10_000);
+    let mut cfg = ConfigFile {
+        watch_one_stream_when_drops_active: true,
+        ..ConfigFile::default()
+    };
+    cfg.streamers = vec![
+        String::from("alice"),
+        String::from("bob"),
+        String::from("charlie"),
+    ];
+    let mut runtime_state = tm_runtime::RuntimeState::from_config(&cfg, now);
+    for (index, streamer) in runtime_state.streamers.iter_mut().enumerate() {
+        streamer.channel_id = format!("channel-{}", streamer.username);
+        streamer.is_online = true;
+        streamer.presence_known = true;
+        streamer.channel_points_enabled = Some(true);
+        streamer.settings.single_watcher_during_drops = true;
+        streamer.stream = Some(Stream {
+            broadcast_id: format!("broadcast-{index}"),
+            last_update: Some(now),
+            watch_streak_missing: false,
+            drop_campaign_eligible: Some(streamer.username == "alice"),
+            ..Stream::default()
+        });
+    }
+
+    let runtime = tm_runtime::spawn_runtime_state(runtime_state);
+    runtime
+        .set_manual_slot_pins([None, Some(String::from("charlie"))])
+        .await
+        .expect("set manual slot pin");
+
+    let context = MinuteWatcherContext {
+        runtime,
+        twitch: Arc::new(TwitchClient::with_client_and_endpoints(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("build test HTTP client"),
+            "token",
+            "test-agent",
+            TwitchEndpoints::default(),
+        )),
+        user_id: String::from("viewer"),
+        observability: AppObservability::new(
+            None,
+            DiscordClient::new(Duration::from_secs(1)).expect("test Discord client"),
+            AppObservabilitySettings::default(),
+        ),
+        health: HealthTracker::default(),
+        claim_coordinator: crate::drops::DropClaimCoordinator::default(),
+        reward_targets: None,
+        spade_urls: tokio::sync::Mutex::new(HashMap::new()),
+    };
+    let mut state = MinuteWatcherState {
+        watch_rotation: WatchRotation::default(),
+        selected_channel_ids: HashSet::new(),
+        dispatch_order: Vec::new(),
+        last_loop_at: now,
+        metadata_refresh: Some(MetadataRefreshHandle::new(tokio::spawn(
+            std::future::pending(),
+        ))),
+        watch_failures: HashMap::new(),
+        watchdog: WatchdogState::default(),
+        yield_tiers: YieldTiers::default(),
+    };
+
+    let selected = select_watch_logins(&context, &mut state, now)
+        .await
+        .expect("selection should succeed");
+    assert_eq!(
+        selected,
+        vec![(0, String::from("alice")), (1, String::from("charlie"))]
+    );
+    assert_eq!(
+        state.watch_rotation.selection_reason("alice"),
+        "campaign-priority"
+    );
+    assert_eq!(
+        state.watch_rotation.selection_reason("charlie"),
+        "manual-pin"
+    );
 
     stop_metadata_refresh(&mut state).await;
 }
