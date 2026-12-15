@@ -385,6 +385,17 @@ def compare(report: dict, previous: dict | None) -> dict:
     return report
 
 
+def docker_cmd(*args: str) -> list[str]:
+    if os.environ.get("SOAK_DOCKER_SUDO") in ("1", "true", "yes"):
+        return ["sudo", "-n", "docker", *args]
+    if os.environ.get("SOAK_DOCKER_SUDO") in ("0", "false", "no"):
+        return ["docker", *args]
+    if (hasattr(os, "geteuid") and os.geteuid() != 0
+            and not os.access("/var/run/docker.sock", os.R_OK | os.W_OK)):
+        return ["sudo", "-n", "docker", *args]
+    return ["docker", *args]
+
+
 def command_json(command: list[str], source: str | None = None) -> dict:
     result = subprocess.run(command, input=source, text=True, encoding="utf-8", capture_output=True, timeout=180)
     if result.returncode:
@@ -407,7 +418,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.host:
         # The checker reads these on the evidence host; SSH does not carry them.
-        forwarded = [f"{name}={os.environ[name]}" for name in ("SOAK_CONTAINER", "SOAK_EXPECTED_DNS")
+        forwarded = [f"{name}={os.environ[name]}"
+                     for name in ("SOAK_CONTAINER", "SOAK_EXPECTED_DNS", "SOAK_DOCKER_SUDO")
                      if name in os.environ]
         remote = ["env", *forwarded, "python3", "-", "--anchor", args.anchor, "--history", args.history]
         for key in ("checkpoint", "checker", "container", "now"):
@@ -423,7 +435,7 @@ def main() -> None:
             return command_json([sys.executable, args.checker, anchor["observation_anchor_utc"]])
         report = analyze(anchor, read_records(args.history), checkpoint, timestamp(args.now) if args.now else None)
         if args.container:
-            stats = command_json(["docker", "stats", "--no-stream", "--format", "json", args.container])
+            stats = command_json(docker_cmd("stats", "--no-stream", "--format", "json", args.container))
             report["resources"] = {k: stats.get(k) for k in ("CPUPerc", "MemUsage", "PIDs")}
     previous = None
     if args.output_dir:
