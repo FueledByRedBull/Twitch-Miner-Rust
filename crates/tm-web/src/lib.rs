@@ -57,6 +57,7 @@ const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.htm
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
 const INTER_FONT_WOFF2: &[u8] = include_bytes!("../assets/inter-latin-var.woff2");
+const FAVICON_SVG: &[u8] = include_bytes!("../assets/favicon.svg");
 
 struct StaticAsset {
     content_type: &'static str,
@@ -141,6 +142,9 @@ static INTER_FONT_ASSET: RawStaticAsset = RawStaticAsset::new(
     INTER_FONT_WOFF2,
     "private, max-age=31536000, immutable",
 );
+
+static FAVICON_ASSET: RawStaticAsset =
+    RawStaticAsset::new("image/svg+xml", FAVICON_SVG, "private, max-age=86400");
 
 const CSP_HEADER: &str =
     "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -815,6 +819,7 @@ fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, St
         (&Method::GET, "/fonts/inter-latin-var.woff2") => {
             Ok(Endpoint::StaticRaw(&INTER_FONT_ASSET))
         }
+        (&Method::GET, "/favicon.svg") => Ok(Endpoint::StaticRaw(&FAVICON_ASSET)),
         (&Method::POST, "/api/login") => Ok(Endpoint::Login),
         (&Method::POST, "/api/logout") => Ok(Endpoint::Logout),
         (&Method::GET, "/api/status") => Ok(Endpoint::Status),
@@ -840,6 +845,7 @@ fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, St
             | "/app.css"
             | "/app.js"
             | "/fonts/inter-latin-var.woff2"
+            | "/favicon.svg"
             | "/api/login"
             | "/api/logout"
             | "/api/status"
