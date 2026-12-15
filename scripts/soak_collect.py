@@ -26,7 +26,7 @@ def continuity(anchor, checkpoint):
 
 
 def main():
-    os.umask(0o077)
+    os.umask(0o027 if hasattr(os, 'geteuid') and os.geteuid() == 0 else 0o077)
     path = Path(sys.argv[1])
     anchor = json.loads(path.read_text())
     helper = sys.argv[2]

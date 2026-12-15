@@ -19,6 +19,12 @@ CONTAINER = os.environ.get('SOAK_CONTAINER', 'twitch-miner')
 EXPECTED_DNS = [server for server in os.environ.get('SOAK_EXPECTED_DNS', '1.1.1.1,8.8.8.8').split(',') if server]
 
 
+def docker_cmd(*args):
+    if hasattr(os, 'geteuid') and os.geteuid() != 0 and not os.access('/var/run/docker.sock', os.R_OK | os.W_OK):
+        return ['sudo', '-n', 'docker', *args]
+    return ['docker', *args]
+
+
 def run(*args):
     p = subprocess.run(args, capture_output=True, text=True, timeout=60)
     if p.returncode:
@@ -55,12 +61,12 @@ def resource_use(container):
 
 
 def main():
-    c = json.loads(run('docker', 'inspect', CONTAINER))[0]
-    s = json.loads(run('docker', 'exec', CONTAINER, '/twitch-miner', '--status'))
-    application_health = subprocess.run(['docker', 'exec', CONTAINER, '/twitch-miner', '--health'], capture_output=True, text=True, timeout=10).returncode
+    c = json.loads(run(*docker_cmd('inspect', CONTAINER)))[0]
+    s = json.loads(run(*docker_cmd('exec', CONTAINER, '/twitch-miner', '--status')))
+    application_health = subprocess.run(docker_cmd('exec', CONTAINER, '/twitch-miner', '--health'), capture_output=True, text=True, timeout=10).returncode
     started = c['State']['StartedAt']
     started_epoch = int(dt.datetime.fromisoformat(started.replace('Z', '+00:00')).timestamp())
-    p = subprocess.run(['docker', 'logs', '--timestamps', '--since', started, CONTAINER], capture_output=True, text=True, timeout=60)
+    p = subprocess.run(docker_cmd('logs', '--timestamps', '--since', started, CONTAINER), capture_output=True, text=True, timeout=60)
     if p.returncode:
         raise RuntimeError('current-session log retrieval failed')
     logs = re.sub(r'\x1b\[[0-9;]*m', '', p.stdout + p.stderr)

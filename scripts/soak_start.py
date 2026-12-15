@@ -25,6 +25,13 @@ COLLECTOR = HERE / 'soak_collect.py'
 WATCH_SLOTS = 2
 
 
+def validate_collector_unit(unit):
+    """Validate SOAK_COLLECTOR_UNIT template prefix to prevent flag injection and path traversal."""
+    if not isinstance(unit, str) or '..' in unit or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._-]*', unit):
+        raise ValueError('invalid SOAK_COLLECTOR_UNIT')
+    return unit
+
+
 def earning(cp, slot_count=WATCH_SLOTS):
     """Whether a checkpoint shows a healthy runtime earning on every watch slot."""
     slots = [s for s in cp['watch_slots'] if s.get('selected')]
@@ -47,7 +54,9 @@ def main():
     assert re.fullmatch(r'[0-9a-f]{40}', revision), 'revision must be a full commit SHA'
     assert re.fullmatch(r'[a-z0-9./_-]+@sha256:[0-9a-f]{64}', image), 'image must be digest-pinned'
     assert evidence.is_dir() and revision[:7] in evidence.name, 'evidence directory must name the short revision'
-    os.umask(0o077)
+    unit = os.environ.get('SOAK_COLLECTOR_UNIT')
+    unit = validate_collector_unit(unit) if unit else None
+    os.umask(0o027 if hasattr(os, 'geteuid') and os.geteuid() == 0 else 0o077)
     assert not (evidence / 'soak-anchor.json').exists(), 'anchor already exists'
     for attempt in range(48):
         result = subprocess.run([sys.executable, str(CHECKER)], capture_output=True, text=True, timeout=55)
@@ -76,10 +85,15 @@ def main():
         json.dump(anchor, handle, indent=2)
         handle.flush()
         os.fsync(handle.fileno())
-    unit = os.environ.get('SOAK_COLLECTOR_UNIT')
     if unit:
         collector = f'{unit}@{evidence.name}.service'
-        subprocess.run(['systemctl', '--user', 'enable', '--now', collector], check=True)
+        if Path(f'/etc/systemd/system/{unit}@.service').is_file():
+            cmd = ['systemctl', 'enable', '--now', collector]
+            if hasattr(os, 'geteuid') and os.geteuid() != 0:
+                cmd = ['sudo', '-n', *cmd]
+        else:
+            cmd = ['systemctl', '--user', 'enable', '--now', collector]
+        subprocess.run(cmd, check=True)
     else:
         with (evidence / 'collector-output.log').open('x') as output:
             collector = subprocess.Popen([sys.executable, str(COLLECTOR), str(evidence / 'soak-anchor.json'), str(CHECKER)],
