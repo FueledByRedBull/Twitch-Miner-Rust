@@ -2469,6 +2469,77 @@ async fn inter_font_woff2_is_served_with_immutable_cache_etag_304_and_security_h
 }
 
 #[tokio::test]
+async fn favicon_svg_is_served_with_etag_304_and_security_headers() {
+    assert!(
+        INDEX_HTML.contains(r#"<link rel="icon" type="image/svg+xml" href="/favicon.svg">"#),
+        "index.html must reference /favicon.svg"
+    );
+
+    let (addr, _backend, stop_tx, handle) = start_test_server().await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://{addr}");
+
+    let resp = client
+        .get(format!("{origin}/favicon.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/svg+xml");
+    assert!(resp.headers().contains_key(CONTENT_SECURITY_POLICY));
+    assert_eq!(
+        resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(resp.headers().get(REFERRER_POLICY).unwrap(), "no-referrer");
+    assert_eq!(
+        resp.headers().get(CACHE_CONTROL).unwrap(),
+        "private, max-age=86400"
+    );
+    let etag = resp
+        .headers()
+        .get(ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!etag.is_empty());
+
+    let body = resp.bytes().await.unwrap();
+    assert!(body.starts_with(b"<svg"));
+    assert_eq!(body.as_ref(), FAVICON_SVG);
+
+    let not_mod = client
+        .get(format!("{origin}/favicon.svg"))
+        .header(IF_NONE_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert_eq!(not_mod.headers().get(ETAG).unwrap(), etag.as_str());
+    assert!(not_mod.bytes().await.unwrap().is_empty());
+
+    let post_resp = client
+        .post(format!("{origin}/favicon.svg"))
+        .header(ORIGIN, &origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+    let rebind = client
+        .get(format!("{origin}/favicon.svg"))
+        .header(HOST, "evil.example:8787")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebind.status(), reqwest::StatusCode::MISDIRECTED_REQUEST);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
 async fn sse_closes_without_delivering_events_after_logout() {
     let (addr, backend, stop_tx, handle) = start_test_server().await;
     let client = reqwest::Client::new();
