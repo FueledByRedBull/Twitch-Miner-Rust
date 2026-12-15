@@ -20,15 +20,29 @@ use tm_domain::IrcMode;
 use tm_domain::{parse_watch_priority, FollowersOrder, MAX_PREDICTION_POINTS};
 use tm_net::NetworkPolicy;
 
+mod accounts_fs;
 mod reload;
 mod settings;
+mod web_edit;
 
 use settings::{
     parse_chat_presence_value, parse_condition, parse_delay_mode, parse_outcome_key, parse_strategy,
 };
 
-pub use reload::{diff_configs, merge_live_settings, ReloadClass, SettingChange};
+pub use accounts_fs::{
+    promote_single_to_multi_account, remove_account_data_dir, scaffold_new_account_config,
+    PromoteOutcome,
+};
+
+pub use reload::{
+    diff_configs, merge_live_settings, restart_required_keys, ReloadClass, SettingChange,
+};
 pub use settings::{build_base_streamer_settings, build_override_settings, parse_chat_presence};
+pub use web_edit::{
+    apply_redacted_config_update, parse_twitch_login, redacted_config_view, save_config_file,
+    validate_web_proxy_url, validate_web_webhook_url, ConfigSaveOutcome, RedactedConfigView,
+    SecretFlags,
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -283,6 +297,18 @@ impl fmt::Debug for WebhookConfig {
 pub struct ProxySetting(String);
 
 impl ProxySetting {
+    /// Wraps a raw proxy setting string without validating it yet.
+    #[must_use]
+    pub fn from_setting(setting: impl Into<String>) -> Self {
+        Self(setting.into())
+    }
+
+    /// Returns the raw proxy setting string.
+    #[must_use]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// The network policy this setting selects.
     pub fn network_policy(&self) -> Result<NetworkPolicy, ConfigError> {
         NetworkPolicy::from_setting(&self.0).map_err(|error| {
@@ -520,17 +546,7 @@ fn load_config(path: &Path, write_back: bool) -> Result<ConfigPreview, ConfigErr
 
     migrate_removed_options(&mut value, &mut changed)?;
     migrate_drop_farming_options(&mut value, &mut changed);
-    validate_schema_version(&value)?;
-
-    validate_object_section(&value, "privacy")?;
-    validate_object_section(&value, "discord")?;
-    validate_object_section(&value, "bet")?;
-    validate_object_section(&value, "streamer_overrides")?;
-    validate_nested_object(&value, "bet", "filter_condition")?;
-    validate_streamer_override_shapes(&value)?;
-    validate_known_keys(&value)?;
-    validate_enum_values(&value)?;
-    validate_points_limits(&value)?;
+    validate_raw_config_value(&value)?;
 
     let mut top_level_defaults = default_config_value();
     if existed {
@@ -571,15 +587,7 @@ fn load_config(path: &Path, write_back: bool) -> Result<ConfigPreview, ConfigErr
         set_private_config_permissions(path)?;
     }
     if changed && write_back {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if existed {
-            let backup = config_backup_path(path);
-            fs::copy(path, &backup)?;
-            set_private_config_permissions(&backup)?;
-        }
-        atomic_write(path, &serde_json::to_vec_pretty(&value)?)?;
+        write_config_with_backup(path, &serde_json::to_vec_pretty(&value)?)?;
     }
 
     Ok(ConfigPreview {
@@ -616,18 +624,24 @@ fn validate_notification_urls(config: &ConfigFile) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Returns `true` when `username` is blank or the built-in placeholder.
+#[must_use]
+pub fn is_placeholder_username(username: &str) -> bool {
+    let trimmed = username.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("your-twitch-username")
+}
+
 pub fn validate_config(config: &ConfigFile) -> Result<(), ConfigError> {
     validate_notification_urls(config)?;
     config.proxy.network_policy()?;
-    let username = config.username.trim().to_lowercase();
     if config.accounts.is_empty() {
-        if username.is_empty() || username == "your-twitch-username" {
+        if is_placeholder_username(&config.username) && !config.web_ui.enabled {
             return Err(ConfigError::Validation(String::from(
                 "config.username must be set to a Twitch username",
             )));
         }
     } else {
-        if !username.is_empty() && username != "your-twitch-username" {
+        if !is_placeholder_username(&config.username) {
             return Err(ConfigError::Validation(String::from(
                 "config.username must be left as the placeholder when config.accounts is set; put per-account usernames in accounts/<id>/config.json",
             )));
@@ -1425,6 +1439,34 @@ fn validate_keys(
     Ok(())
 }
 
+pub(crate) fn validate_raw_config_value(value: &Value) -> Result<(), ConfigError> {
+    validate_schema_version(value)?;
+    validate_object_section(value, "privacy")?;
+    validate_object_section(value, "discord")?;
+    validate_object_section(value, "bet")?;
+    validate_object_section(value, "streamer_overrides")?;
+    validate_nested_object(value, "bet", "filter_condition")?;
+    validate_streamer_override_shapes(value)?;
+    validate_known_keys(value)?;
+    validate_enum_values(value)?;
+    validate_points_limits(value)?;
+    Ok(())
+}
+
+pub(crate) fn write_config_with_backup(path: &Path, payload: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if path.is_file() {
+        let backup = config_backup_path(path);
+        tm_fs::write_private_atomic(&backup, &fs::read(path)?, tm_fs::Durability::File)?;
+    }
+    atomic_write(path, payload)
+}
+
 fn config_backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
 }
@@ -1580,7 +1622,7 @@ fn validate_nested_object(value: &Value, parent: &str, key: &str) -> Result<(), 
     };
     if parent_value
         .get(key)
-        .is_some_and(|nested_value| !nested_value.is_object())
+        .is_some_and(|nested_value| !nested_value.is_object() && !nested_value.is_null())
     {
         return Err(ConfigError::Validation(format!(
             "config.{parent}.{key} must be a JSON object"
@@ -1616,7 +1658,7 @@ fn validate_streamer_override_shapes(value: &Value) -> Result<(), ConfigError> {
         if let Some(bet) = override_object.get("bet").and_then(Value::as_object) {
             if bet
                 .get("filter_condition")
-                .is_some_and(|filter| !filter.is_object())
+                .is_some_and(|filter| !filter.is_object() && !filter.is_null())
             {
                 return Err(ConfigError::Validation(format!(
                     "config.streamer_overrides.{login}.bet.filter_condition must be a JSON object"

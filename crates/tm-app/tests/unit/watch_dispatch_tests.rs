@@ -27,7 +27,11 @@ fn watch_dispatch_prioritizes_arrivals_and_preserves_order_and_slots() {
         (vec!["eve", "dana"], vec![(0, "eve"), (1, "dana")]),
     ] {
         let requests = order_watch_requests(
-            selected.into_iter().map(String::from).collect(),
+            selected
+                .into_iter()
+                .enumerate()
+                .map(|(slot, login)| (slot, String::from(login)))
+                .collect(),
             &mut previous,
         );
         assert_eq!(

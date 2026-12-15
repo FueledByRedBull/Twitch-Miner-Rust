@@ -114,7 +114,9 @@ where
 
 pub(crate) fn validate_app_config(config: &ConfigFile) -> Result<(), ConfigError> {
     validate_config(config)?;
-    if config.accounts.is_empty() {
+    if config.accounts.is_empty()
+        && !(config.web_ui.enabled && tm_config::is_placeholder_username(&config.username))
+    {
         normalize_username(&config.username).map_err(|_| {
             ConfigError::Validation(String::from(
                 "config.username must be a valid Twitch username",
@@ -341,16 +343,31 @@ pub(crate) async fn load_or_login_session_with_auth_client(
     .await
 }
 
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn load_or_login_session_with_auth_client_and_retry(
+pub(crate) async fn try_load_valid_or_refreshed_session(
+    config: &ConfigFile,
+    base_dir: &Path,
+    auth_client: &TwitchAuthClient,
+    session_key: Option<&SessionKey>,
+) -> Result<Option<AuthSession>> {
+    try_load_valid_or_refreshed_session_with_retry(
+        config,
+        base_dir,
+        auth_client,
+        SAVED_SESSION_RETRY_BASE,
+        SAVED_SESSION_RETRY_MAX,
+        session_key,
+    )
+    .await
+}
+
+pub(crate) async fn try_load_valid_or_refreshed_session_with_retry(
     config: &ConfigFile,
     base_dir: &Path,
     auth_client: &TwitchAuthClient,
     retry_base: Duration,
     retry_max: Duration,
     session_key: Option<&SessionKey>,
-    observability: &AppObservability,
-) -> Result<AuthSession> {
+) -> Result<Option<AuthSession>> {
     let username = normalized_username(&config.username)?;
     let device_id = generate_device_id();
 
@@ -376,7 +393,7 @@ pub(crate) async fn load_or_login_session_with_auth_client_and_retry(
                             session.save_to_dir(base_dir, session_key)?;
                         }
                         tracing::debug!(username = %username, "loaded cookies from disk");
-                        return Ok(session);
+                        return Ok(Some(session));
                     }
                     SavedSessionValidation::Reauthorize => {
                         if refresh_saved_session(&mut session, auth_client, &device_id, &username)
@@ -384,18 +401,18 @@ pub(crate) async fn load_or_login_session_with_auth_client_and_retry(
                         {
                             session.save_to_dir(base_dir, session_key)?;
                             tracing::info!(username = %username, "refreshed saved session");
-                            return Ok(session);
+                            return Ok(Some(session));
                         }
                         tracing::warn!(
                             username = %username,
-                            "saved cookies are invalid; starting device login"
+                            "saved cookies are invalid; reauthorization required"
                         );
                     }
                 }
             } else {
                 tracing::warn!(
                     username = %username,
-                    "saved cookies missing auth-token; starting device login"
+                    "saved cookies missing auth-token; reauthorization required"
                 );
             }
         }
@@ -404,11 +421,40 @@ pub(crate) async fn load_or_login_session_with_auth_client_and_retry(
             tracing::warn!(
                 username = %username,
                 %error,
-                "unable to read saved cookies; starting device login"
+                "unable to read saved cookies; reauthorization required"
             );
         }
         Err(error) => return Err(error).context("load saved Twitch session"),
     }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn load_or_login_session_with_auth_client_and_retry(
+    config: &ConfigFile,
+    base_dir: &Path,
+    auth_client: &TwitchAuthClient,
+    retry_base: Duration,
+    retry_max: Duration,
+    session_key: Option<&SessionKey>,
+    observability: &AppObservability,
+) -> Result<AuthSession> {
+    if let Some(session) = try_load_valid_or_refreshed_session_with_retry(
+        config,
+        base_dir,
+        auth_client,
+        retry_base,
+        retry_max,
+        session_key,
+    )
+    .await?
+    {
+        return Ok(session);
+    }
+
+    let username = normalized_username(&config.username)?;
+    let device_id = generate_device_id();
 
     let scopes = tm_auth::device_flow_scope_for_eventsub(config.betting_make_predictions);
     let prompt = auth_client

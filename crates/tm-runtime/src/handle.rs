@@ -10,7 +10,7 @@ use crate::effect::RuntimeEffect;
 use crate::error::{Result, RuntimeError};
 use crate::types::{
     ConfigReload, ConfigReloadOutcome, ContextUpdate, EventApplication, RuntimeState,
-    RuntimeSummary, SessionSummary, StreamUpdate,
+    RuntimeSummary, SessionSummary, StreamUpdate, WebDashboardSnapshot, WebStreamerView,
 };
 
 /// Cloneable handle for the sole mutable [`RuntimeState`] owner.
@@ -204,6 +204,37 @@ impl RuntimeHandle {
         let state = self.lock_open("StateSnapshot").await?;
         self.metrics.record_command_wait(started.elapsed());
         Ok(state.clone())
+    }
+
+    pub async fn web_dashboard_snapshot(&self) -> Result<WebDashboardSnapshot> {
+        let started = Instant::now();
+        let state = self.lock_open("WebDashboardSnapshot").await?;
+        self.metrics.record_command_wait(started.elapsed());
+        let streamers = state
+            .streamers
+            .iter()
+            .map(|streamer| {
+                let stream = streamer.stream.as_ref();
+                WebStreamerView {
+                    username: streamer.username.clone(),
+                    channel_id: streamer.channel_id.clone(),
+                    channel_points: streamer.channel_points,
+                    is_online: streamer.is_online,
+                    discovered: streamer.discovered,
+                    game_name: stream.map(tm_domain::Stream::game_name).unwrap_or_default(),
+                    has_active_drop_campaign: stream
+                        .is_some_and(tm_domain::Stream::has_active_drop_campaign),
+                    drop_watch_target: stream.and_then(|s| s.drop_watch_target),
+                    watch_streak_missing: stream.is_some_and(|s| s.watch_streak_missing),
+                    last_server_confirmed_points_at: streamer.last_server_confirmed_points_at,
+                    last_context_observed_at: streamer.last_context_observed_at,
+                }
+            })
+            .collect();
+        Ok(WebDashboardSnapshot {
+            manual_slot_pins: state.manual_slot_pins.clone(),
+            streamers,
+        })
     }
 
     /// Applies a validated configuration reload as one serialized command.
@@ -580,5 +611,24 @@ impl RuntimeHandle {
         state.release_prediction(&event_id.into());
         self.notify_state_change();
         Ok(())
+    }
+
+    pub async fn set_manual_slot_pins(
+        &self,
+        pins: [Option<String>; 2],
+    ) -> Result<[Option<String>; 2]> {
+        let started = Instant::now();
+        let mut state = self.lock_open("SetManualSlotPins").await?;
+        self.metrics.record_command_wait(started.elapsed());
+        let normalized = state.set_manual_slot_pins(pins);
+        self.notify_state_change();
+        Ok(normalized)
+    }
+
+    pub async fn manual_slot_pins(&self) -> Result<[Option<String>; 2]> {
+        let started = Instant::now();
+        let state = self.lock_open("ManualSlotPins").await?;
+        self.metrics.record_command_wait(started.elapsed());
+        Ok(state.manual_slot_pins.clone())
     }
 }

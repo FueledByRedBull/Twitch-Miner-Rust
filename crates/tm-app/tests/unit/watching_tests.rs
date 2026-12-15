@@ -907,3 +907,232 @@ fn reward_quest_steering_pins_when_no_drop_campaign_is_active_and_yields_to_drop
     assert_eq!(selected[0], "bravo");
     assert_eq!(rotation.selection_reason("bravo"), "campaign-priority");
 }
+
+#[test]
+fn manual_pins_both_slots_override_auto_selection_and_track_streaks() {
+    let eligible = logins(&["alpha", "bravo", "charlie", "delta"]);
+    let campaigns = logins(&["alpha"]);
+    let streaks = [streak("charlie", "b-c"), streak("delta", "b-d")];
+    let pins = [Some(String::from("delta")), Some(String::from("charlie"))];
+    let mut rotation = WatchRotation::default();
+
+    for seconds in [0, 900, 1_800] {
+        let selected = rotation.select_with_manual_pins(
+            &eligible,
+            &campaigns,
+            &[],
+            &streaks,
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            ts(seconds),
+        );
+        assert_eq!(selected, logins(&["delta", "charlie"]));
+        assert_eq!(rotation.selection_reason("delta"), "manual-pin");
+        assert_eq!(rotation.selection_reason("charlie"), "manual-pin");
+    }
+    assert_eq!(
+        rotation.promoted_streak_broadcasts.get("charlie"),
+        Some(&String::from("b-c"))
+    );
+    assert_eq!(
+        rotation.promoted_streak_broadcasts.get("delta"),
+        Some(&String::from("b-d"))
+    );
+}
+
+#[test]
+fn manual_pin_slot_0_preserves_drops_priority_and_fair_rotation_on_free_slot() {
+    let eligible = logins(&["alpha", "bravo", "charlie", "delta"]);
+    let pins = [Some(String::from("delta")), None];
+    let mut rotation = WatchRotation::default();
+
+    // Drops > reward > points on the remaining free slot (slot 1).
+    let selected = rotation.select_with_manual_pins(
+        &eligible,
+        &logins(&["bravo"]),
+        &logins(&["charlie"]),
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &pins,
+        ts(0),
+    );
+    assert_eq!(selected, logins(&["delta", "bravo"]));
+    assert_eq!(rotation.selection_reason("delta"), "manual-pin");
+    assert_eq!(rotation.selection_reason("bravo"), "campaign-priority");
+
+    // Once Drops ends, reward-quest takes the free slot.
+    let selected = rotation.select_with_manual_pins(
+        &eligible,
+        &[],
+        &logins(&["charlie"]),
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &pins,
+        ts(60),
+    );
+    assert_eq!(selected, logins(&["delta", "charlie"]));
+    assert_eq!(rotation.selection_reason("delta"), "manual-pin");
+    assert_eq!(rotation.selection_reason("charlie"), "reward-quest");
+
+    // Without Drops or rewards, the single free slot rotates fairly over time.
+    let first_auto = rotation.select_with_manual_pins(
+        &eligible,
+        &[],
+        &[],
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &pins,
+        ts(120),
+    );
+    assert_eq!(first_auto, logins(&["delta", "alpha"]));
+    assert_eq!(rotation.selection_reason("alpha"), "watch-order");
+
+    let rotated_auto = rotation.select_with_manual_pins(
+        &eligible,
+        &[],
+        &[],
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &pins,
+        ts(120 + 900),
+    );
+    assert_eq!(rotated_auto, logins(&["delta", "bravo"]));
+    assert_eq!(rotation.selection_reason("delta"), "manual-pin");
+    assert_eq!(rotation.selection_reason("bravo"), "fair-rotation");
+}
+
+#[test]
+fn manual_pin_slot_1_places_pin_at_index_1_and_handles_single_eligible_channel() {
+    let eligible = logins(&["alpha", "bravo", "charlie"]);
+    let pins = [None, Some(String::from("charlie"))];
+    let mut rotation = WatchRotation::default();
+
+    let selected = rotation.select_with_manual_pins(
+        &eligible,
+        &logins(&["bravo"]),
+        &[],
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &pins,
+        ts(0),
+    );
+    assert_eq!(selected, logins(&["bravo", "charlie"]));
+    assert_eq!(rotation.selection_reason("bravo"), "campaign-priority");
+    assert_eq!(rotation.selection_reason("charlie"), "manual-pin");
+
+    let only_pinned = rotation.select_with_manual_pins(
+        &logins(&["charlie"]),
+        &[],
+        &[],
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &pins,
+        ts(60),
+    );
+    assert_eq!(only_pinned, logins(&["charlie"]));
+    assert_eq!(
+        rotation.slot_assignments(&only_pinned),
+        vec![(1, String::from("charlie"))]
+    );
+    assert_eq!(rotation.selection_reason("charlie"), "manual-pin");
+}
+
+#[test]
+fn manual_pin_offline_falls_back_to_auto_and_reclaims_slot_when_back_online() {
+    let all_online = logins(&["alpha", "bravo", "charlie", "delta"]);
+    let delta_offline = logins(&["alpha", "bravo", "charlie"]);
+    let pins = [None, Some(String::from("delta"))];
+    let mut rotation = WatchRotation::default();
+
+    assert_eq!(
+        rotation.select_with_manual_pins(
+            &all_online,
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            ts(0),
+        ),
+        logins(&["alpha", "delta"])
+    );
+    assert_eq!(rotation.selection_reason("delta"), "manual-pin");
+
+    // While delta is offline, neither watch slot is wasted.
+    assert_eq!(
+        rotation.select_with_manual_pins(
+            &delta_offline,
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            ts(60),
+        ),
+        logins(&["alpha", "bravo"])
+    );
+    assert_eq!(rotation.selection_reason("alpha"), "watch-order");
+    assert_eq!(rotation.selection_reason("bravo"), "watch-order");
+
+    // When delta returns, it reclaims slot 2 cleanly.
+    assert_eq!(
+        rotation.select_with_manual_pins(
+            &all_online,
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &pins,
+            ts(120),
+        ),
+        logins(&["alpha", "delta"])
+    );
+    assert_eq!(rotation.selection_reason("delta"), "manual-pin");
+}
+
+#[test]
+fn manual_pins_never_duplicate_and_watchdog_only_rotates_unpinned_slot() {
+    let eligible = logins(&["alpha", "bravo", "charlie"]);
+    let dup_pins = [Some(String::from("alpha")), Some(String::from("alpha"))];
+    let mut rotation = WatchRotation::default();
+
+    let selected = rotation.select_with_manual_pins(
+        &eligible,
+        &[],
+        &[],
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &dup_pins,
+        ts(0),
+    );
+    assert_eq!(selected, logins(&["alpha", "bravo"]));
+    assert_eq!(selected.len(), 2);
+
+    assert!(!rotation.defer_stalled("alpha"));
+    assert!(rotation.defer_stalled("bravo"));
+
+    let rotated = rotation.select_with_manual_pins(
+        &eligible,
+        &[],
+        &[],
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &dup_pins,
+        ts(60),
+    );
+    assert_eq!(rotated, logins(&["alpha", "charlie"]));
+    assert_eq!(rotation.selection_reason("alpha"), "manual-pin");
+    assert_eq!(rotation.selection_reason("charlie"), "watchdog-switch");
+}

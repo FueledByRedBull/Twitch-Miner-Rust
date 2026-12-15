@@ -83,3 +83,20 @@ fn session_store_enforces_expiry_capacity_csrf_and_revocation() {
     store.revoke(&tokens[16]);
     assert!(store.validate(&tokens[16], after_idle).is_none());
 }
+
+#[test]
+fn validate_with_csrf_does_not_refresh_idle_ttl_on_invalid_csrf() {
+    let mut store = SessionStore::new().unwrap();
+    let t0 = Instant::now();
+    let (cookie, csrf) = store.issue(t0).unwrap();
+
+    // Almost at idle expiry: an invalid CSRF check must NOT extend last_seen.
+    let near_expiry = t0 + SESSION_IDLE_TTL.saturating_sub(Duration::from_secs(10));
+    assert!(!store.validate_with_csrf(&cookie, "wrong-csrf", near_expiry));
+    assert!(!store.validate_with_csrf(&cookie, "!!!not-base64!!!", near_expiry));
+
+    // Past the original idle TTL from t0, the session must have expired.
+    let past_original_expiry = t0 + SESSION_IDLE_TTL + Duration::from_secs(1);
+    assert!(store.validate(&cookie, past_original_expiry).is_none());
+    assert!(!store.validate_with_csrf(&cookie, &csrf, past_original_expiry));
+}

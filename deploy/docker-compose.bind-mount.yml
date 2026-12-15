@@ -10,6 +10,15 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     read_only: true
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 1.0
+    pids_limit: 64
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "/twitch-miner", "--health"]
       interval: 60s

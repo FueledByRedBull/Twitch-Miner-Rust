@@ -119,6 +119,17 @@ const SECTIONS: &[&str] = &[
 /// Fields that hold a secret even inside a section whose other fields are shown.
 const SECRET_FIELDS: &[&str] = &["discord.webhook_api", "webhook.url", "web_ui.password_hash"];
 
+/// Returns every top-level configuration key whose change requires a restart,
+/// in schema order.
+#[must_use]
+pub fn restart_required_keys() -> Vec<String> {
+    SETTING_RULES
+        .iter()
+        .filter(|rule| rule.class == ReloadClass::NeedsRestart)
+        .map(|rule| rule.key.to_string())
+        .collect()
+}
+
 /// Lists every setting that differs between the running configuration and a
 /// newly read one, in schema order.
 pub fn diff_configs(old: &ConfigFile, new: &ConfigFile) -> Result<Vec<SettingChange>, ConfigError> {

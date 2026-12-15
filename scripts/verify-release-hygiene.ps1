@@ -28,6 +28,29 @@ foreach ($compose in @('docker-compose.yml', 'deploy/docker-compose.bind-mount.y
     if ($content -notmatch '(?ms)healthcheck:\s*\r?\n\s+test:\s*\[\s*"CMD"\s*,\s*"/twitch-miner"\s*,\s*"--health"\s*\]') {
         throw "Explicit Twitch miner health check missing from $compose"
     }
+    if ($content -notmatch '(?m)^\s+read_only:\s*true\s*$') {
+        throw "read_only: true missing from $compose"
+    }
+    if ($content -notmatch '(?ms)^\s+cap_drop:\s*\r?\n\s+-\s+ALL\s*$') {
+        throw "cap_drop: [ALL] missing from $compose"
+    }
+    if ($content -notmatch '(?m)^\s+-\s+no-new-privileges:true\s*$') {
+        throw "no-new-privileges:true missing from $compose"
+    }
+    if ($content -notmatch '(?m)^\s+mem_limit:\s*\S+' -or $content -notmatch '(?m)^\s+pids_limit:\s*\d+') {
+        throw "Resource limits (mem_limit and pids_limit) missing from $compose"
+    }
+    if ($content -match '(?m)^\s+ports:' -or $content -match '(?m)^\s+network_mode:\s*host\b') {
+        throw "Shipped Compose file $compose must not publish host ports or use host networking by default."
+    }
+}
+
+$dockerignore = Get-Content -Raw .dockerignore
+if ($dockerignore -notmatch '(?m)^\*\r?$' -or
+    $dockerignore -notmatch '(?m)^!Cargo\.toml\r?$' -or
+    $dockerignore -notmatch '(?m)^!Cargo\.lock\r?$' -or
+    $dockerignore -notmatch '(?m)^!crates/\*\*\r?$') {
+    throw '.dockerignore must use a strict allowlist starting with * for Cargo.toml, Cargo.lock, and crates/**.'
 }
 
 $dockerfile = Get-Content -Raw Dockerfile

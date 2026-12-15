@@ -22,7 +22,7 @@ fn ready_child_status(
         state: String::from("ready"),
         started_at_unix: now - 100,
         heartbeat_at_unix: now,
-        version: String::from("0.4.0"),
+        version: String::from("0.5.0"),
         revision: String::from("abc1234"),
         target: String::from("test"),
         tasks: vec![TaskStatus {

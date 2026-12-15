@@ -28,6 +28,7 @@ pub fn base_runtime_state() -> RuntimeState {
         watch_priorities: vec![WatchPriority::Order],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: String::from("alpha"),
             channel_id: String::from("123"),

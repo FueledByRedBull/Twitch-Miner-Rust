@@ -30,9 +30,13 @@ self-supervising service on a Raspberry Pi, a server, or your desktop.
   Twitch badges and quests (`track_rewards`, `steer_rewards`).
 - **Predictions** (off by default): configurable strategies,
   filters, delays, and stake limits.
-- **Extras**: raid following, moments, community goals, chat presence,
-  Discord/webhook notifications, opt-in multi-account supervision (`accounts`),
-  and an opt-in authenticated local Web UI (`web_ui`).
+- **Web UI and multi-account supervision** (opt-in): authenticated local admin
+  console (`web_ui`) with manual watch-slot pinning, URL-aware channel and
+  redacted config editing, `1h`/`24h`/`7d`/`30d` earnings telemetry, browser
+  Twitch Device Login and OAuth token import, and single-to-multi account
+  management for up to 8 isolated accounts (`accounts`).
+- **Extras**: raid following, moments, community goals, chat presence, and
+  Discord/webhook notifications.
 - **Safe defaults**: device-code login (no password), default-on AES-256-GCM
   session encryption, always-verified TLS, and a privacy mode for logs.
 - **Unattended operation**: built-in health check, sanitized status output,
@@ -64,7 +68,10 @@ You need Docker with Compose and a Twitch account.
 
 4. On first start the log shows a device code. Open
    <https://www.twitch.tv/activate>, enter the code, and the miner saves your
-   session to `data/cookies/<username>.json`. Later starts reuse it.
+   session to `data/cookies/<username>.json`. Later starts reuse it. If you
+   enable `web_ui` first, you can leave `username` blank and finish Twitch
+   sign-in, channel setup, and multi-account management directly in the
+   browser; see [Local Web UI](docs/operations.md#local-web-ui).
 
 <details>
 <summary>Windows (PowerShell)</summary>

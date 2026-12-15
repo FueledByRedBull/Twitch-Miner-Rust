@@ -312,6 +312,7 @@ fn playback_presence_drives_watch_and_chat_targets() {
         watch_priorities: vec![WatchPriority::Order],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "tester".into(),
             channel_id: "123".into(),
@@ -364,6 +365,7 @@ fn viewcount_playback_does_not_promote_presence() {
         watch_priorities: vec![WatchPriority::Order],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "tester".into(),
             channel_id: "123".into(),
@@ -404,6 +406,7 @@ fn stream_rollover_resets_watch_progress_and_marks_streak_missing() {
         watch_priorities: vec![WatchPriority::Order],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "tester".into(),
             channel_id: "123".into(),
@@ -469,6 +472,7 @@ fn short_restart_chains_preserve_resolved_streak_state() {
         watch_priorities: vec![WatchPriority::Streak],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "tester".into(),
             channel_id: "123".into(),
@@ -548,6 +552,7 @@ fn runtime_login_refresh_preserves_initial_balance_and_releases_suspension() {
         watch_priorities: vec![WatchPriority::Order],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "old-login".into(),
             channel_id: "123".into(),
@@ -582,6 +587,7 @@ fn stream_metadata_invalidates_campaign_only_when_identity_changes() {
         watch_priorities: vec![WatchPriority::Drops],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "tester".into(),
             channel_id: "123".into(),
@@ -665,6 +671,7 @@ fn context_update_emits_goal_contribution_effect_for_active_goals() {
         watch_priorities: vec![WatchPriority::Order],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "tester".into(),
             channel_id: "123".into(),
@@ -721,6 +728,7 @@ fn raid_moment_goal_and_prediction_events_emit_effects() {
         watch_priorities: vec![WatchPriority::Order],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "tester".into(),
             channel_id: "123".into(),
@@ -960,6 +968,7 @@ fn runtime_session_summary_uses_captured_initial_points() {
         watch_priorities: vec![WatchPriority::Order],
         game_priority: Vec::new(),
         game_exclusions: Vec::new(),
+        manual_slot_pins: [None, None],
         streamers: vec![Streamer {
             username: "tester".into(),
             channel_points: 1_000,
@@ -2912,4 +2921,117 @@ async fn reload_command_notifies_state_subscribers() {
     assert_eq!(outcome.removed, vec![String::from("101")]);
     assert!(changes.has_changed().unwrap());
     assert_eq!(handle.state_snapshot().await.unwrap().streamers.len(), 1);
+}
+
+#[tokio::test]
+async fn manual_slot_pins_normalize_deduplicate_swap_and_clear_via_handle() {
+    let handle = spawn_runtime_state(reload_state(&["alpha", "bravo", "charlie"]));
+    let mut changes = handle.subscribe_state_changes();
+    changes.mark_unchanged();
+
+    assert_eq!(handle.manual_slot_pins().await.unwrap(), [None, None]);
+
+    let normalized = handle
+        .set_manual_slot_pins([Some(String::from("  ALICE  ")), Some(String::from("   "))])
+        .await
+        .unwrap();
+    assert_eq!(normalized, [Some(String::from("alice")), None]);
+    assert_eq!(handle.manual_slot_pins().await.unwrap(), normalized);
+    assert!(changes.has_changed().unwrap());
+
+    changes.mark_unchanged();
+    let deduped = handle
+        .set_manual_slot_pins([Some(String::from(" Bravo ")), Some(String::from("bravo"))])
+        .await
+        .unwrap();
+    assert_eq!(deduped, [Some(String::from("bravo")), None]);
+    assert_eq!(handle.manual_slot_pins().await.unwrap(), deduped);
+    assert!(changes.has_changed().unwrap());
+
+    let swapped = handle
+        .set_manual_slot_pins([Some(String::from("charlie")), Some(String::from("bravo"))])
+        .await
+        .unwrap();
+    assert_eq!(
+        swapped,
+        [Some(String::from("charlie")), Some(String::from("bravo"))]
+    );
+    assert_eq!(handle.manual_slot_pins().await.unwrap(), swapped);
+
+    let cleared = handle.set_manual_slot_pins([None, None]).await.unwrap();
+    assert_eq!(cleared, [None, None]);
+    assert_eq!(handle.manual_slot_pins().await.unwrap(), [None, None]);
+}
+
+#[test]
+fn config_reload_clears_stale_manual_slot_pins_for_removed_channels_only() {
+    let mut state = reload_state(&["alpha", "bravo", "charlie"]);
+    let mut placed = unplaced_prediction(&state, 2, "event-charlie");
+    placed.bet_placed = true;
+    placed.bet_confirmed = true;
+    state.predictions.insert(placed.event_id.clone(), placed);
+
+    assert_eq!(
+        state.set_manual_slot_pins([Some(String::from("bravo")), Some(String::from("charlie"))]),
+        [Some(String::from("bravo")), Some(String::from("charlie"))]
+    );
+
+    let mut reload = unchanged_reload(&state);
+    // "bravo" (101) is removed; "charlie" (102) is deferred due to unsettled prediction.
+    reload.remove = vec![String::from("101"), String::from("102")];
+    let outcome = state.apply_config_reload(reload);
+
+    assert_eq!(outcome.removed, vec![String::from("101")]);
+    assert_eq!(outcome.deferred, vec![String::from("102")]);
+    assert_eq!(
+        state.manual_slot_pins,
+        [None, Some(String::from("charlie"))]
+    );
+}
+
+#[tokio::test]
+async fn web_dashboard_snapshot_projects_active_streamers_and_pins_without_retired() {
+    let mut state = reload_state(&["alpha", "bravo"]);
+    let now = ts(1_000);
+    state.streamers[0].channel_points = 12_345;
+    state.streamers[0].is_online = true;
+    state.streamers[0].last_server_confirmed_points_at = Some(ts(950));
+    state.streamers[0].last_context_observed_at = Some(ts(980));
+    let target = tm_domain::DropWatchTarget::new(ts(5_000), 25, now);
+    state.streamers[0].stream = Some(tm_domain::Stream {
+        game: Some(tm_domain::Game::from_name("Chess")),
+        drop_campaign_eligible: Some(true),
+        drop_watch_target: Some(target),
+        watch_streak_missing: false,
+        payload: vec![serde_json::json!({"heavy": true})],
+        ..tm_domain::Stream::default()
+    });
+    state.retired_streamers.push(tm_domain::Streamer {
+        username: String::from("retired_user"),
+        channel_id: String::from("999"),
+        ..tm_domain::Streamer::default()
+    });
+    state.set_manual_slot_pins([None, Some(String::from("bravo"))]);
+
+    let handle = spawn_runtime_state(state);
+    let snap = handle.web_dashboard_snapshot().await.unwrap();
+    assert_eq!(snap.manual_slot_pins, [None, Some(String::from("bravo"))]);
+    assert_eq!(snap.streamers.len(), 2);
+    assert_eq!(snap.streamers[0].username, "alpha");
+    assert_eq!(snap.streamers[0].channel_id, "100");
+    assert_eq!(snap.streamers[0].channel_points, 12_345);
+    assert!(snap.streamers[0].is_online);
+    assert!(!snap.streamers[0].discovered);
+    assert_eq!(snap.streamers[0].game_name, "Chess");
+    assert!(snap.streamers[0].has_active_drop_campaign);
+    assert_eq!(snap.streamers[0].drop_watch_target, Some(target));
+    assert!(!snap.streamers[0].watch_streak_missing);
+    assert_eq!(
+        snap.streamers[0].last_server_confirmed_points_at,
+        Some(ts(950))
+    );
+    assert_eq!(snap.streamers[0].last_context_observed_at, Some(ts(980)));
+    assert_eq!(snap.streamers[1].username, "bravo");
+    assert_eq!(snap.streamers[1].game_name, "");
+    assert!(!snap.streamers[1].has_active_drop_campaign);
 }

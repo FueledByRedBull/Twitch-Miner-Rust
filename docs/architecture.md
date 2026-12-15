@@ -3,11 +3,13 @@
 The project runs as a Cargo workspace with crate boundaries split by
 responsibility:
 
-- `tm-app` owns process bootstrap, task wiring, opt-in multi-account supervision,
-  the local earnings ledger, the config reload task, and the immediate
-  `--auth-status`, `--decrypt-session`, and `--hash-web-password` commands.
-- `tm-config` owns config/path resolution and write-back; typed streamer-setting
-  composition is isolated from persistence and migration.
+- `tm-app` owns process bootstrap, task wiring, opt-in multi-account supervision
+  and web-first `WebControlHub` lifecycle management, the local earnings ledger,
+  the config reload task, and the immediate `--auth-status`,
+  `--decrypt-session`, and `--hash-web-password` commands.
+- `tm-config` owns config/path resolution, atomic write-back, redacted Web UI
+  config patching, and single-to-multi account workspace promotion; typed
+  streamer-setting composition is isolated from persistence and migration.
 - `tm-auth` owns cookie persistence, including default-on AES-256-GCM encryption
   of the session file and Web UI PBKDF2/HMAC session crypto (the only direct use
   of `ring`), plus device auth helpers.
@@ -89,8 +91,10 @@ The largest crates are decomposed behind stable crate facades:
   selection, the watchdog, and the scheduler loop; `metadata.rs` owns the
   background metadata refresh and `watch.rs` owns watch request execution.
 - `tm-config` keeps the stable flat schema and atomic persistence in `lib.rs`;
-  `settings.rs` owns typed base/override composition and `reload.rs` owns the
-  live-or-restart classification of changed settings.
+  `settings.rs` owns typed base/override composition, `reload.rs` owns the
+  live-or-restart classification of changed settings, `web_edit.rs` owns
+  redacted config updates, and `accounts_fs.rs` owns crash-safe single-to-multi
+  workspace promotion and account scaffolding.
 - `tm-twitch` exposes the same public API from `lib.rs`; `client.rs` owns HTTP
   execution and bounded retry policy, while `responses.rs` owns strict typed
   response validation and normalization.

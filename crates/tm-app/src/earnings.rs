@@ -11,7 +11,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tm_observability::Timezone;
 
-use crate::ledger::{read_range, LedgerRecord};
+use crate::ledger::{read_range, read_range_borrowed, LedgerRecord};
 
 /// Rewards kept in memory for the silent-loss alarm.
 const RECENT_RETENTION_SECONDS: u64 = 3 * 60 * 60;
@@ -176,7 +176,7 @@ pub(crate) fn today_total(
         return Ok(DayTotal::default());
     };
     let mut points = 0_i64;
-    read_range(work_dir, start, end, |record| {
+    read_range_borrowed(work_dir, start, end, |record| {
         points = points.saturating_add(record.points);
     })?;
     Ok(DayTotal { start, end, points })
@@ -394,6 +394,206 @@ pub(crate) fn print_earnings(
         earnings_output(work_dir, now, days, by, json)?.trim_end()
     );
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EarningsBucket {
+    pub(crate) ts_unix: u64,
+    pub(crate) label: String,
+    pub(crate) watch: i64,
+    pub(crate) claim: i64,
+    pub(crate) streak: i64,
+    pub(crate) raid: i64,
+    pub(crate) other: i64,
+    pub(crate) total: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct EarningsSeries {
+    pub(crate) range: String,
+    pub(crate) from_unix: u64,
+    pub(crate) to_unix: u64,
+    pub(crate) total_points: i64,
+    pub(crate) points_per_hour: f64,
+    pub(crate) peak_bucket: i64,
+    pub(crate) skipped_lines: u64,
+    pub(crate) buckets: Vec<EarningsBucket>,
+}
+
+#[derive(Clone, Copy)]
+enum SeriesRange {
+    OneHour,
+    TwentyFourHours,
+    SevenDays,
+    ThirtyDays,
+}
+
+impl SeriesRange {
+    fn parse(range: &str) -> Result<Self> {
+        match range {
+            "1h" => Ok(Self::OneHour),
+            "24h" => Ok(Self::TwentyFourHours),
+            "7d" => Ok(Self::SevenDays),
+            "30d" => Ok(Self::ThirtyDays),
+            _ => anyhow::bail!("unsupported earnings range"),
+        }
+    }
+
+    const fn bucket_spec(self) -> (u64, u64) {
+        match self {
+            Self::OneHour => (6, 600),
+            Self::TwentyFourHours => (12, 7_200),
+            Self::SevenDays => (7, 86_400),
+            Self::ThirtyDays => (15, 172_800),
+        }
+    }
+
+    fn format_label(self, ts: u64) -> String {
+        let Some(time) = i64::try_from(ts)
+            .ok()
+            .and_then(|unix| tm_runtime::RuntimeTime::from_unix_timestamp(unix).ok())
+        else {
+            return String::from("unknown");
+        };
+        match self {
+            Self::OneHour => format!("{:02}:{:02}", time.hour(), time.minute()),
+            Self::TwentyFourHours => format!("{:02}:00", time.hour()),
+            Self::SevenDays => match time.weekday().number_days_from_monday() {
+                0 => String::from("Mon"),
+                1 => String::from("Tue"),
+                2 => String::from("Wed"),
+                3 => String::from("Thu"),
+                4 => String::from("Fri"),
+                5 => String::from("Sat"),
+                _ => String::from("Sun"),
+            },
+            Self::ThirtyDays => format!("{:02}-{:02}", u8::from(time.month()), time.day()),
+        }
+    }
+}
+
+pub(crate) fn earnings_series_window(range: &str, now_unix: u64) -> Result<(u64, u64)> {
+    let spec = SeriesRange::parse(range)?;
+    let (bucket_count, bucket_secs) = spec.bucket_spec();
+    let last_bucket_start = (now_unix / bucket_secs) * bucket_secs;
+    let from_unix = last_bucket_start.saturating_sub((bucket_count - 1) * bucket_secs);
+    let to_unix = now_unix.saturating_add(1);
+    Ok((from_unix, to_unix))
+}
+
+pub(crate) fn earnings_series(
+    work_dir: &Path,
+    range: &str,
+    now_unix: u64,
+) -> Result<EarningsSeries> {
+    let spec = SeriesRange::parse(range)?;
+    let (bucket_count, bucket_secs) = spec.bucket_spec();
+    let (from_unix, to_unix) = earnings_series_window(range, now_unix)?;
+
+    let mut buckets = (0..bucket_count)
+        .map(|index| {
+            let bucket_ts = from_unix.saturating_add(index * bucket_secs);
+            EarningsBucket {
+                ts_unix: bucket_ts,
+                label: spec.format_label(bucket_ts),
+                watch: 0,
+                claim: 0,
+                streak: 0,
+                raid: 0,
+                other: 0,
+                total: 0,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut total_points = 0_i64;
+    let read = read_range_borrowed(work_dir, from_unix, to_unix, |record| {
+        let offset = record.ts.saturating_sub(from_unix);
+        let idx = usize::try_from(offset / bucket_secs).unwrap_or(usize::MAX);
+        let Some(bucket) = buckets.get_mut(idx) else {
+            return;
+        };
+        let reason = record.reason.trim();
+        if reason.eq_ignore_ascii_case("WATCH") {
+            bucket.watch = bucket.watch.saturating_add(record.points);
+        } else if reason.eq_ignore_ascii_case("CLAIM")
+            || reason.eq_ignore_ascii_case("MOMENT")
+            || reason.eq_ignore_ascii_case("COMMUNITY_GOAL")
+        {
+            bucket.claim = bucket.claim.saturating_add(record.points);
+        } else if reason.eq_ignore_ascii_case("WATCH_STREAK")
+            || reason.eq_ignore_ascii_case("STREAK")
+        {
+            bucket.streak = bucket.streak.saturating_add(record.points);
+        } else if reason.eq_ignore_ascii_case("RAID") {
+            bucket.raid = bucket.raid.saturating_add(record.points);
+        } else {
+            bucket.other = bucket.other.saturating_add(record.points);
+        }
+        bucket.total = bucket.total.saturating_add(record.points);
+        total_points = total_points.saturating_add(record.points);
+    })?;
+
+    let peak_bucket = buckets
+        .iter()
+        .map(|bucket| bucket.total)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let window_seconds = to_unix.saturating_sub(from_unix).max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let points_per_hour = (total_points as f64) * 3_600.0 / (window_seconds as f64);
+
+    Ok(EarningsSeries {
+        range: range.to_string(),
+        from_unix,
+        to_unix,
+        total_points,
+        points_per_hour,
+        peak_bucket,
+        skipped_lines: read.skipped_lines,
+        buckets,
+    })
+}
+
+pub(crate) fn channel_points_24h(work_dir: &Path, now_unix: u64) -> Result<BTreeMap<String, i64>> {
+    let since = now_unix.saturating_sub(SECONDS_PER_DAY);
+    let until = now_unix.saturating_add(1);
+    let mut totals = BTreeMap::<String, i64>::new();
+    read_range_borrowed(work_dir, since, until, |record| {
+        let trimmed = record.login.trim();
+        if trimmed.is_empty() {
+            let id = record.channel_id.as_ref();
+            if let Some(entry) = totals.get_mut(id) {
+                *entry = entry.saturating_add(record.points);
+            } else {
+                totals.insert(id.to_string(), record.points);
+            }
+        } else if !trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            if let Some(entry) = totals.get_mut(trimmed) {
+                *entry = entry.saturating_add(record.points);
+            } else {
+                totals.insert(trimmed.to_string(), record.points);
+            }
+        } else if trimmed.len() <= 64 {
+            let mut buf = [0_u8; 64];
+            for (dst, src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&buf[..trimmed.len()]) {
+                if let Some(entry) = totals.get_mut(lower) {
+                    *entry = entry.saturating_add(record.points);
+                } else {
+                    totals.insert(lower.to_string(), record.points);
+                }
+            }
+        } else {
+            let lower = trimmed.to_ascii_lowercase();
+            let entry = totals.entry(lower).or_insert(0_i64);
+            *entry = entry.saturating_add(record.points);
+        }
+    })?;
+    Ok(totals)
 }
 
 #[cfg(test)]

@@ -68,6 +68,7 @@ impl RuntimeState {
             watch_priorities: parse_watch_priorities(&config.watch_priority),
             game_priority: normalize_game_list(&config.game_priority),
             game_exclusions: normalize_game_list(&config.game_exclude),
+            manual_slot_pins: [None, None],
             streamers,
             initial_points: HashMap::new(),
             predictions: HashMap::new(),
@@ -153,7 +154,33 @@ impl RuntimeState {
             self.retire_streamer(retired);
             outcome.removed.push(channel_id);
         }
+        for pin in &mut self.manual_slot_pins {
+            if pin.as_ref().is_some_and(|login| {
+                !self
+                    .streamers
+                    .iter()
+                    .any(|streamer| streamer.username == *login)
+            }) {
+                *pin = None;
+            }
+        }
         outcome
+    }
+
+    /// Normalizes and stores manual watch slot pins (slot 01 and slot 02).
+    ///
+    /// Trims and lowercases logins, turns empty strings into `None`, and
+    /// deduplicates slot 1 if it names the same login as slot 0.
+    pub fn set_manual_slot_pins(&mut self, pins: [Option<String>; 2]) -> [Option<String>; 2] {
+        let mut normalized = pins.map(|pin| {
+            pin.map(|login| login.trim().to_ascii_lowercase())
+                .filter(|login| !login.is_empty())
+        });
+        if normalized[0].is_some() && normalized[0] == normalized[1] {
+            normalized[1] = None;
+        }
+        self.manual_slot_pins.clone_from(&normalized);
+        normalized
     }
 
     /// Keeps a removed channel for the session summary. Streak discovery can
@@ -693,6 +720,11 @@ impl RuntimeState {
             return self.streamers[index].watch_suspended_until.take().is_some();
         }
         let old_login = std::mem::replace(&mut self.streamers[index].username, login.clone());
+        for pin in &mut self.manual_slot_pins {
+            if pin.as_deref() == Some(old_login.as_str()) {
+                *pin = Some(login.clone());
+            }
+        }
         self.streamers[index].watch_suspended_until = None;
         // A response fetched under the previous login must not apply after a
         // channel rename. Invalidate both request families before exposing the

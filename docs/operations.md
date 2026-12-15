@@ -520,7 +520,7 @@ docker compose run --rm -T twitch-miner --decrypt-session --data-dir /data
 
 `--decrypt-session` uses `TCPM_COOKIE_KEY_FILE` or `<data-dir>/session.key`,
 rewrites both files atomically as plaintext (`0600`), and refuses if the file is
-already plaintext or fails decryption. If you stay on 0.4.0 afterwards, set
+already plaintext or fails decryption. If you stay on 0.4.0 or later afterwards, set
 `TCPM_ALLOW_PLAINTEXT_SESSION=1` or the next start encrypts the files again.
 
 ## Diagnostics
@@ -868,18 +868,48 @@ ledger, and 30 s to 30 m restart backoff, while the root writes an aggregate
 The built-in Web UI is off by default. To enable it:
 
 1. Generate a password hash from standard input (never put a plaintext password
-   in `config.json`):
+   in `config.json` or command-line arguments):
 
    ```sh
-   printf '%s\n' 'your-strong-password' | docker compose run --rm -T twitch-miner --hash-web-password
+   read -r -s pw; printf '%s\n' "$pw" | docker compose run --rm -T --no-deps --entrypoint /twitch-miner twitch-miner --hash-web-password; unset pw
    ```
 
 2. Add `"web_ui": { "enabled": true, "bind": "127.0.0.1:8787", "password_hash": "pbkdf2-sha256$..." }`
    to `config.json` and restart.
-3. Inside Docker, bind `"0.0.0.0:8787"` in `config.json` and map only loopback
-   on the host (`ports: ["127.0.0.1:8787:8787"]`). For remote access, put a TLS
-   reverse proxy (Caddy, nginx, or Tailscale) in front of `127.0.0.1:8787` and
-   add the proxy hostname to `web_ui.allowed_hosts`.
+3. Inside Docker, bind `"0.0.0.0:8787"` in `config.json` and avoid exposing port
+   `8787` on the LAN. Prefer either:
+   - An isolated `internal: true` Docker bridge shared only with a TLS reverse
+     proxy sidecar (such as Tailscale Serve on a dedicated non-Funnelable port
+     like `:8787`) and zero host-published ports on `twitch-miner`, or
+   - A loopback-only host mapping (`ports: ["127.0.0.1:8787:8787"]`) behind a
+     local TLS reverse proxy (Caddy or nginx).
+
+   Add the proxy `host:port` to `web_ui.allowed_hosts`. When clients connect
+   over `https://` through an allowlisted proxy hostname, `tm-web` marks
+   session cookies `HttpOnly; Secure; SameSite=Strict` and emits
+   `X-Accel-Buffering: no` on `/api/events`.
+
+### Onboarding and accounts in the Web UI
+
+When the miner starts without a linked Twitch account (`username` left as the
+placeholder), the Web UI opens on a setup card in Overview. Select **Connect
+Twitch Account** to run a Twitch Device Login and authorize the code at
+`https://www.twitch.tv/activate`, or switch to **Paste OAuth Token** to import
+an existing `auth-token`. Once validated, the miner saves the session
+encrypted with `AES-256-GCM` and starts watching right away.
+
+The sidebar account switcher (or the header switcher pill on narrow screens)
+switches between up to 8 accounts, opens **Manage Accounts...**, or adds an
+account through **+ Add Twitch Account**. Adding a second account to a
+single-account setup moves the existing `config.json`, cookies, ledger, and
+caches into `accounts/<id>/` with a backup and keeps mining without a manual
+restart.
+
+Watch Slots, Channels, Drops, Config, and Activity apply to whichever account
+is selected in the switcher. From **Manage Accounts...**, you can pause or
+resume an account, reconnect an expired session in place, or remove an account
+while choosing whether to keep or delete its saved cookies, config, and
+earnings history.
 
 ## Building images yourself
 

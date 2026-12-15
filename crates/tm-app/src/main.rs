@@ -77,6 +77,7 @@ mod tasks;
 mod utilities;
 mod watching;
 mod web;
+mod web_supervisor;
 
 use bootstrap::{
     build_http_client, has_override, import_session_token_with_auto_key, load_config_with_fallback,
@@ -197,6 +198,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
         return result;
     }
     let loaded_config = load_active_config(&cli, &requested_paths, has_override)?;
+    if loaded_config.config.web_ui.enabled && !cli.canary && !cli.import_token {
+        return web_supervisor::run_web_managed_miner(loaded_config, requested_paths).await;
+    }
     if !loaded_config.config.accounts.is_empty() {
         if cli.canary {
             return Err(anyhow!(
@@ -461,32 +465,32 @@ pub(crate) struct PreparedMiner {
     auth_token: String,
     user_id: Option<String>,
     prediction_eventsub_authorized: bool,
+    session_store_encrypted: bool,
     twitch: Arc<TwitchClient>,
     streak_cache: StreakCache,
     state: tm_runtime::RuntimeState,
 }
 
-#[allow(clippy::too_many_lines)] // Keep the ordered startup and state-loading steps together.
-pub(crate) async fn prepare_miner_for_account(
-    loaded_config: LoadedConfig,
-    session_key: Option<&SessionKey>,
-    key_source: SessionKeySource,
+pub(crate) fn build_account_observability(
+    config: &ConfigFile,
     network: &NetworkPolicy,
     account_id: Option<&str>,
-) -> Result<PreparedMiner> {
-    let LoadedConfig {
-        config,
-        active_paths,
-    } = loaded_config;
-    let observability = {
-        let base = build_observability(&config, network)?;
-        if let Some(id) = account_id {
-            base.with_account_label(id)
-        } else {
-            base
-        }
-    };
-    if let Some(warning) = device_login_delivery_warning(&config, &observability) {
+) -> Result<observability::AppObservability> {
+    let base = build_observability(config, network)?;
+    Ok(if let Some(id) = account_id {
+        base.with_account_label(id)
+    } else {
+        base
+    })
+}
+
+pub(crate) fn log_account_startup_banner(
+    config: &ConfigFile,
+    observability: &observability::AppObservability,
+    network: &NetworkPolicy,
+    session_id: &str,
+) {
+    if let Some(warning) = device_login_delivery_warning(config, observability) {
         tracing::warn!(operation = "auth", "{warning}");
     }
     let ignored = network
@@ -505,23 +509,65 @@ pub(crate) async fn prepare_miner_for_account(
         build_info::version_banner()
     );
     tracing::info!(operation = "run", "{}", build_info::REPOSITORY_URL);
-
-    let session_id = new_session_id();
     tracing::info!(
         operation = "run",
         "{}",
-        observability.start_session_message(&session_id)
+        observability.start_session_message(session_id)
     );
-    let started_at = time_now();
+}
+
+#[allow(clippy::too_many_lines)] // Keep the ordered startup and state-loading steps together.
+pub(crate) async fn prepare_miner_for_account(
+    loaded_config: LoadedConfig,
+    session_key: Option<&SessionKey>,
+    key_source: SessionKeySource,
+    network: &NetworkPolicy,
+    account_id: Option<&str>,
+) -> Result<PreparedMiner> {
+    let observability = build_account_observability(&loaded_config.config, network, account_id)?;
+    let session_id = new_session_id();
+    log_account_startup_banner(&loaded_config.config, &observability, network, &session_id);
     let http_client = build_http_client(network)?;
     let session = load_or_login_session(
-        &config,
-        &active_paths.work_dir,
+        &loaded_config.config,
+        &loaded_config.active_paths.work_dir,
         http_client.clone(),
         session_key,
         &observability,
     )
     .await?;
+    prepare_miner_from_session_with_endpoints(
+        loaded_config,
+        observability,
+        session_id,
+        http_client,
+        session,
+        session_key,
+        key_source,
+        network,
+        TwitchEndpoints::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn prepare_miner_from_session_with_endpoints(
+    loaded_config: LoadedConfig,
+    observability: observability::AppObservability,
+    session_id: String,
+    http_client: reqwest::Client,
+    session: tm_auth::AuthSession,
+    session_key: Option<&SessionKey>,
+    key_source: SessionKeySource,
+    network: &NetworkPolicy,
+    twitch_endpoints: TwitchEndpoints,
+) -> Result<PreparedMiner> {
+    let LoadedConfig {
+        config,
+        active_paths,
+    } = loaded_config;
+    let started_at = time_now();
+    let mut session_store_encrypted = session_key.is_some();
     if key_source == SessionKeySource::None {
         let (auto_key, _) = load_session_key_for(
             &active_paths.work_dir,
@@ -531,6 +577,7 @@ pub(crate) async fn prepare_miner_for_account(
         )?;
         if let Some(auto_key) = auto_key.as_ref() {
             session.save_to_dir(&active_paths.work_dir, Some(auto_key))?;
+            session_store_encrypted = true;
         }
     }
     let auth_token = session
@@ -546,7 +593,7 @@ pub(crate) async fn prepare_miner_for_account(
         &auth_token,
         DEFAULT_USER_AGENT,
         twitch_cookie_header,
-        TwitchEndpoints::default(),
+        twitch_endpoints,
         network,
     ));
     let mut streak_cache = if let Ok(cache) = StreakCache::load(&active_paths.work_dir, started_at)
@@ -614,6 +661,7 @@ pub(crate) async fn prepare_miner_for_account(
         auth_token,
         user_id,
         prediction_eventsub_authorized,
+        session_store_encrypted,
         twitch,
         streak_cache,
         state,
@@ -625,12 +673,71 @@ async fn run_prepared_miner(prepared: PreparedMiner, requested_paths: AppPaths) 
         .await
 }
 
-#[allow(clippy::too_many_lines)]
+#[derive(Clone)]
+pub(crate) struct LiveAccountContext {
+    pub(crate) runtime: tm_runtime::RuntimeHandle,
+    pub(crate) status: status::StatusReporter,
+    pub(crate) reload_wake: Arc<tokio::sync::Notify>,
+    pub(crate) drops_wake: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) running_config: Arc<ConfigFile>,
+    pub(crate) session_store_encrypted: bool,
+}
+
+pub(crate) struct AccountRuntimeHooks {
+    pub(crate) web_events_tx: Option<tokio::sync::broadcast::Sender<tm_web::WebEvent>>,
+    pub(crate) enable_web_wakes: bool,
+    pub(crate) start_web_ui: bool,
+    pub(crate) on_ready: Option<Box<dyn FnOnce(LiveAccountContext) + Send>>,
+    pub(crate) on_shutdown: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct ShutdownHookGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl ShutdownHookGuard {
+    fn run_now(&mut self) {
+        if let Some(cb) = self.0.take() {
+            cb();
+        }
+    }
+}
+
+impl Drop for ShutdownHookGuard {
+    fn drop(&mut self) {
+        self.run_now();
+    }
+}
+
 pub(crate) async fn run_prepared_miner_with_shutdown<F>(
     prepared: PreparedMiner,
     requested_paths: AppPaths,
     shutdown_signal: F,
     start_web_ui: bool,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let enable_web_wakes = start_web_ui && prepared.config.web_ui.enabled;
+    run_account_runtime_with_hooks(
+        prepared,
+        requested_paths,
+        shutdown_signal,
+        AccountRuntimeHooks {
+            web_events_tx: None,
+            enable_web_wakes,
+            start_web_ui,
+            on_ready: None,
+            on_shutdown: None,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn run_account_runtime_with_hooks<F>(
+    prepared: PreparedMiner,
+    requested_paths: AppPaths,
+    shutdown_signal: F,
+    hooks: AccountRuntimeHooks,
 ) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
@@ -643,6 +750,7 @@ where
         auth_token,
         user_id,
         prediction_eventsub_authorized,
+        session_store_encrypted,
         twitch,
         streak_cache,
         state,
@@ -659,13 +767,16 @@ where
         health.earnings(),
     );
     observability.track_task(ledger_task);
-    let web_enabled = start_web_ui && config.web_ui.enabled;
-    let web_events_tx = web_enabled.then(|| {
-        let (tx, _) = tokio::sync::broadcast::channel::<tm_web::WebEvent>(64);
-        tx
+    let web_ui_enabled = hooks.start_web_ui && config.web_ui.enabled;
+    let web_events_tx = hooks.web_events_tx.or_else(|| {
+        web_ui_enabled.then(|| {
+            let (tx, _) = tokio::sync::broadcast::channel::<tm_web::WebEvent>(64);
+            tx
+        })
     });
-    let reload_wake = web_enabled.then(|| Arc::new(tokio::sync::Notify::new()));
-    let drops_wake = web_enabled.then(|| Arc::new(tokio::sync::Notify::new()));
+    let wakes_enabled = hooks.enable_web_wakes || web_ui_enabled;
+    let reload_wake = wakes_enabled.then(|| Arc::new(tokio::sync::Notify::new()));
+    let drops_wake = wakes_enabled.then(|| Arc::new(tokio::sync::Notify::new()));
     let observability = {
         let with_ledger = observability.with_ledger(ledger);
         if let Some(tx) = &web_events_tx {
@@ -696,22 +807,44 @@ where
         health.clone(),
         runtime.metrics_handle(),
     )?;
-    if let Some(events_tx) = web_events_tx {
-        let status_reader = status.clone();
-        let drops_active = tasks.drop.is_some();
-        let backend: Arc<dyn tm_web::WebBackend> = Arc::new(web::AppWebBackend::new(
-            Arc::new(move || {
-                status_reader
-                    .build_status(status::unix_now_infallible())
-                    .ok()
-                    .and_then(|snapshot| serde_json::to_value(snapshot).ok())
-                    .unwrap_or_else(|| serde_json::json!({}))
-            }),
-            events_tx,
+    let drops_active = tasks.drop.is_some();
+    let effective_drops_wake = if drops_active { drops_wake } else { None };
+    if web_ui_enabled {
+        if let Some(events_tx) = web_events_tx {
+            let status_reader = status.clone();
+            let backend: Arc<dyn tm_web::WebBackend> = Arc::new(
+                web::AppWebBackend::single_account(web::AppWebBackendParams {
+                    status_provider: Arc::new(move || {
+                        status_reader
+                            .build_status(status::unix_now_infallible())
+                            .ok()
+                            .and_then(|snapshot| serde_json::to_value(snapshot).ok())
+                            .unwrap_or_else(|| serde_json::json!({}))
+                    }),
+                    runtime: runtime.clone(),
+                    tokio_handle: tokio::runtime::Handle::current(),
+                    work_dir: active_paths.work_dir.clone(),
+                    config_path: active_paths.config_path.clone(),
+                    running_config: Arc::new(config.clone()),
+                    session_store_encrypted,
+                    events_tx,
+                    reload_wake: reload_wake.clone(),
+                    drops_wake: effective_drops_wake.clone(),
+                }),
+            );
+            tasks.web_ui = web::spawn_web_ui_task(&config.web_ui, backend, Some(health), stop_rx)?;
+        }
+    }
+    let mut shutdown_guard = ShutdownHookGuard(hooks.on_shutdown);
+    if let (Some(on_ready), Some(reload_wake)) = (hooks.on_ready, reload_wake) {
+        on_ready(LiveAccountContext {
+            runtime: runtime.clone(),
+            status: status.clone(),
             reload_wake,
-            if drops_active { drops_wake } else { None },
-        ));
-        tasks.web_ui = web::spawn_web_ui_task(&config.web_ui, backend, Some(health), stop_rx)?;
+            drops_wake: effective_drops_wake,
+            running_config: Arc::new(config.clone()),
+            session_store_encrypted,
+        });
     }
     let summary = runtime.runtime_summary().await?;
 
@@ -727,6 +860,7 @@ where
     let runtime_failure = wait_for_shutdown_or_task_failure(&tasks, &status, shutdown_signal)
         .await
         .err();
+    shutdown_guard.run_now();
     if let Some(error) = runtime_failure.as_ref() {
         tracing::error!(operation = "run", %error, session_id = %session_id, "runtime supervision requested shutdown");
     } else {

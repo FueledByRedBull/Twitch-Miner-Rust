@@ -5,18 +5,20 @@
 //! with failure throttling, bounded connections/headers/bodies, strict CSP,
 //! and live Server-Sent Events (`GET /api/events`).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY,
-    RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    COOKIE, ETAG, HOST, IF_NONE_MATCH, ORIGIN, REFERRER_POLICY, RETRY_AFTER, SET_COOKIE,
+    STRICT_TRANSPORT_SECURITY, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -28,15 +30,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tm_auth::{PasswordHash, SessionStore, WebAuthError};
 use tm_net::{bind_listener, ListenError};
-use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 const SESSION_COOKIE_NAME: &str = "tm_session";
 const CSRF_HEADER_NAME: &str = "x-tm-csrf";
+const MAX_SESSION_COOKIES_PER_REQUEST: usize = 16;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_SSE_STREAMS: usize = 4;
 const MAX_HEADER_BUF_BYTES: usize = 8 * 1024;
-const MAX_BODY_BYTES: usize = 4 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024;
 const MAX_LOGIN_BODY_BYTES: usize = 1024;
+const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
+const MAX_CONFIG_BODY_BYTES: usize = 128 * 1024;
+const MAX_ACCOUNT_CACHE_ENTRIES: usize = 16;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -45,10 +51,96 @@ const LOGIN_MAX_FAILURES: usize = 5;
 const CLAIM_DROPS_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const SSE_STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const SSE_PING_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_SNAPSHOT_COALESCE_WINDOW: Duration = Duration::from_secs(2);
 
-const INDEX_HTML: &str = include_str!("../assets/index.html");
-const APP_CSS: &str = include_str!("../assets/app.css");
-const APP_JS: &str = include_str!("../assets/app.js");
+const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
+const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
+const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
+const INTER_FONT_WOFF2: &[u8] = include_bytes!("../assets/inter-latin-var.woff2");
+
+struct StaticAsset {
+    content_type: &'static str,
+    gz: &'static [u8],
+    plain: OnceLock<Bytes>,
+    etag: OnceLock<HeaderValue>,
+}
+
+impl StaticAsset {
+    const fn new(content_type: &'static str, gz: &'static [u8]) -> Self {
+        Self {
+            content_type,
+            gz,
+            plain: OnceLock::new(),
+            etag: OnceLock::new(),
+        }
+    }
+
+    fn etag(&self) -> HeaderValue {
+        self.etag
+            .get_or_init(|| {
+                let tag = format!("\"{:032x}-{:x}\"", fnv1a_128(self.gz), self.gz.len());
+                HeaderValue::from_str(&tag)
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"asset\""))
+            })
+            .clone()
+    }
+
+    fn plain_bytes(&self) -> Bytes {
+        self.plain
+            .get_or_init(|| {
+                let mut decoder = flate2::read::GzDecoder::new(self.gz);
+                let mut out = Vec::with_capacity(self.gz.len().saturating_mul(3));
+                if decoder.read_to_end(&mut out).is_ok() {
+                    Bytes::from(out)
+                } else {
+                    Bytes::new()
+                }
+            })
+            .clone()
+    }
+}
+
+static INDEX_ASSET: StaticAsset = StaticAsset::new("text/html; charset=utf-8", INDEX_HTML_GZ);
+static CSS_ASSET: StaticAsset = StaticAsset::new("text/css; charset=utf-8", APP_CSS_GZ);
+static JS_ASSET: StaticAsset = StaticAsset::new("application/javascript; charset=utf-8", APP_JS_GZ);
+
+struct RawStaticAsset {
+    content_type: &'static str,
+    bytes: &'static [u8],
+    cache_control: &'static str,
+    etag: OnceLock<HeaderValue>,
+}
+
+impl RawStaticAsset {
+    const fn new(
+        content_type: &'static str,
+        bytes: &'static [u8],
+        cache_control: &'static str,
+    ) -> Self {
+        Self {
+            content_type,
+            bytes,
+            cache_control,
+            etag: OnceLock::new(),
+        }
+    }
+
+    fn etag(&self) -> HeaderValue {
+        self.etag
+            .get_or_init(|| {
+                let tag = format!("\"{:032x}-{:x}\"", fnv1a_128(self.bytes), self.bytes.len());
+                HeaderValue::from_str(&tag)
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"asset\""))
+            })
+            .clone()
+    }
+}
+
+static INTER_FONT_ASSET: RawStaticAsset = RawStaticAsset::new(
+    "font/woff2",
+    INTER_FONT_WOFF2,
+    "private, max-age=31536000, immutable",
+);
 
 const CSP_HEADER: &str =
     "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -69,6 +161,23 @@ pub enum WebActionError {
     Unavailable(String),
 }
 
+/// Errors returned by v0.5.0 Web UI API backend handlers.
+#[derive(Debug, Error)]
+pub enum WebApiError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("rate-limited; retry after {retry_after_seconds}s")]
+    RateLimited { retry_after_seconds: u64 },
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
 /// Sanitized live notification pushed over SSE (`event: notify`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebEvent {
@@ -85,6 +194,214 @@ pub trait WebBackend: Send + Sync + 'static {
     fn subscribe(&self) -> broadcast::Receiver<WebEvent>;
     /// Requests a safe control action (`reload-config` or `claim-drops`).
     fn request(&self, action: WebAction) -> Result<(), WebActionError>;
+
+    /// Returns the combined v0.5.0 dashboard snapshot.
+    fn dashboard_json(&self) -> serde_json::Value {
+        serde_json::json!({ "status": self.status_json() })
+    }
+
+    /// Returns bucketed earnings telemetry for the requested range (`1h`, `24h`, `7d`, `30d`).
+    fn earnings_json(&self, _range: &str) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "earnings telemetry unavailable",
+        )))
+    }
+
+    /// Updates watch slot pins or priority actions (`swap`, `auto`, or `slots`).
+    fn set_watch_slots(&self, _body: serde_json::Value) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "watch slot controls unavailable",
+        )))
+    }
+
+    /// Returns sanitized configuration JSON and write-only secret indicators.
+    fn get_config_json(&self) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "config editor unavailable",
+        )))
+    }
+
+    /// Validates and persists updated configuration JSON.
+    fn update_config_json(
+        &self,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "config editor unavailable",
+        )))
+    }
+
+    /// Adds a monitored channel to the configuration.
+    fn add_channel(&self, _body: serde_json::Value) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "channel management unavailable",
+        )))
+    }
+
+    /// Removes a monitored channel from the configuration.
+    fn remove_channel(&self, _login: &str) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "channel management unavailable",
+        )))
+    }
+
+    /// Updates per-streamer overrides for `login`.
+    fn update_channel_override(
+        &self,
+        _login: &str,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "channel overrides unavailable",
+        )))
+    }
+
+    /// Account-scoped status JSON; defaults to [`WebBackend::status_json`].
+    fn status_json_for(&self, _account: Option<&str>) -> serde_json::Value {
+        self.status_json()
+    }
+
+    /// Account-scoped dashboard snapshot; defaults to [`WebBackend::dashboard_json`].
+    fn dashboard_json_for(&self, _account: Option<&str>) -> serde_json::Value {
+        self.dashboard_json()
+    }
+
+    /// Account-scoped earnings telemetry; defaults to [`WebBackend::earnings_json`].
+    fn earnings_json_for(
+        &self,
+        range: &str,
+        _account: Option<&str>,
+    ) -> Result<serde_json::Value, WebApiError> {
+        self.earnings_json(range)
+    }
+
+    /// Account-scoped control action; defaults to [`WebBackend::request`].
+    fn request_for(&self, action: WebAction, _account: Option<&str>) -> Result<(), WebActionError> {
+        self.request(action)
+    }
+
+    /// Account-scoped watch slot control; defaults to [`WebBackend::set_watch_slots`].
+    fn set_watch_slots_for(
+        &self,
+        body: serde_json::Value,
+        _account: Option<&str>,
+    ) -> Result<serde_json::Value, WebApiError> {
+        self.set_watch_slots(body)
+    }
+
+    /// Account-scoped configuration read; defaults to [`WebBackend::get_config_json`].
+    fn get_config_json_for(
+        &self,
+        _account: Option<&str>,
+    ) -> Result<serde_json::Value, WebApiError> {
+        self.get_config_json()
+    }
+
+    /// Account-scoped configuration update; defaults to [`WebBackend::update_config_json`].
+    fn update_config_json_for(
+        &self,
+        body: serde_json::Value,
+        _account: Option<&str>,
+    ) -> Result<serde_json::Value, WebApiError> {
+        self.update_config_json(body)
+    }
+
+    /// Account-scoped channel addition; defaults to [`WebBackend::add_channel`].
+    fn add_channel_for(
+        &self,
+        body: serde_json::Value,
+        _account: Option<&str>,
+    ) -> Result<serde_json::Value, WebApiError> {
+        self.add_channel(body)
+    }
+
+    /// Account-scoped channel removal; defaults to [`WebBackend::remove_channel`].
+    fn remove_channel_for(
+        &self,
+        login: &str,
+        _account: Option<&str>,
+    ) -> Result<serde_json::Value, WebApiError> {
+        self.remove_channel(login)
+    }
+
+    /// Account-scoped channel override update; defaults to [`WebBackend::update_channel_override`].
+    fn update_channel_override_for(
+        &self,
+        login: &str,
+        body: serde_json::Value,
+        _account: Option<&str>,
+    ) -> Result<serde_json::Value, WebApiError> {
+        self.update_channel_override(login, body)
+    }
+
+    /// Lists configured accounts and their live status.
+    fn list_accounts(&self) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "account management unavailable",
+        )))
+    }
+
+    /// Starts mining for `account_id`.
+    fn start_account(&self, _account_id: &str) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "account management unavailable",
+        )))
+    }
+
+    /// Stops mining for `account_id`.
+    fn stop_account(&self, _account_id: &str) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "account management unavailable",
+        )))
+    }
+
+    /// Removes `account_id`, optionally deleting its persisted data.
+    fn remove_account(
+        &self,
+        _account_id: &str,
+        _delete_data: bool,
+    ) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "account management unavailable",
+        )))
+    }
+
+    /// Starts a Twitch OAuth device-code authorization flow.
+    fn start_device_auth(
+        &self,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "device auth unavailable",
+        )))
+    }
+
+    /// Polls the status of a Twitch OAuth device-code authorization flow.
+    fn device_auth_status(&self, _target: Option<&str>) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "device auth unavailable",
+        )))
+    }
+
+    /// Cancels an active Twitch OAuth device-code authorization flow.
+    fn cancel_device_auth(
+        &self,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "device auth unavailable",
+        )))
+    }
+
+    /// Imports a Twitch OAuth token for an existing or new account.
+    fn import_auth_token(
+        &self,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, WebApiError> {
+        Err(WebApiError::Unavailable(String::from(
+            "token import unavailable",
+        )))
+    }
 }
 
 /// Configuration for [`serve`].
@@ -104,6 +421,19 @@ pub enum WebServerError {
     Auth(#[from] WebAuthError),
 }
 
+#[derive(Clone)]
+struct CachedSseSnapshot {
+    built_at: Instant,
+    initial_frame: Bytes,
+    periodic_frame: Bytes,
+}
+
+#[derive(Default)]
+struct SseSnapshotCache {
+    generation: u64,
+    entries: BTreeMap<Option<String>, CachedSseSnapshot>,
+}
+
 /// Shared state for request handling (also exposed for fuzzing and unit tests).
 pub struct WebServerState {
     password_hash: PasswordHash,
@@ -111,8 +441,10 @@ pub struct WebServerState {
     sessions: Mutex<SessionStore>,
     login_throttle: Mutex<LoginThrottle>,
     login_gate: Arc<Semaphore>,
-    last_claim_drops: Mutex<Option<Instant>>,
+    last_claim_drops: Mutex<BTreeMap<Option<String>, Instant>>,
     sse_slots: Arc<Semaphore>,
+    sse_cache: Mutex<SseSnapshotCache>,
+    sse_build_lock: AsyncMutex<()>,
     backend: Arc<dyn WebBackend>,
     stop_rx: watch::Receiver<bool>,
 }
@@ -147,8 +479,10 @@ impl WebServerState {
             sessions: Mutex::new(SessionStore::new()?),
             login_throttle: Mutex::new(LoginThrottle::default()),
             login_gate: Arc::new(Semaphore::new(1)),
-            last_claim_drops: Mutex::new(None),
+            last_claim_drops: Mutex::new(BTreeMap::new()),
             sse_slots: Arc::new(Semaphore::new(MAX_SSE_STREAMS)),
+            sse_cache: Mutex::new(SseSnapshotCache::default()),
+            sse_build_lock: AsyncMutex::new(()),
             backend,
             stop_rx,
         })
@@ -321,15 +655,24 @@ async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+fn body_limit_for_path(path: &str) -> usize {
+    if path == "/api/login" {
+        MAX_LOGIN_BODY_BYTES
+    } else if path == "/api/config" {
+        MAX_CONFIG_BODY_BYTES
+    } else if path.starts_with("/api/auth/") {
+        MAX_AUTH_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
 async fn handle_incoming(state: Arc<WebServerState>, req: Request<Incoming>) -> Response<WebBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
     let headers = req.headers().clone();
-    let limit = if path == "/api/login" {
-        MAX_LOGIN_BODY_BYTES
-    } else {
-        MAX_BODY_BYTES
-    };
+    let limit = body_limit_for_path(&path);
     let body_bytes = match tokio::time::timeout(
         BODY_READ_TIMEOUT,
         Limited::new(req.into_body(), limit).collect(),
@@ -344,16 +687,25 @@ async fn handle_incoming(state: Arc<WebServerState>, req: Request<Incoming>) -> 
             return json_error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
         }
     };
-    dispatch_request(&state, &method, &path, &headers, &body_bytes).await
+    dispatch_request(
+        &state,
+        &method,
+        &path,
+        query.as_deref(),
+        &headers,
+        &body_bytes,
+    )
+    .await
 }
 
 /// Fuzz-friendly entry point exercising Host/Origin/Cookie/CSRF/JSON/routing
 /// checks on raw HTTP-like input without opening a socket.
 pub async fn handle_fuzz_bytes(state: &Arc<WebServerState>, input: &[u8]) -> u16 {
-    let text = String::from_utf8_lossy(input);
-    let mut sections = text.splitn(2, "\r\n\r\n");
-    let head = sections.next().unwrap_or("");
-    let body = sections.next().unwrap_or("").as_bytes();
+    let (head_bytes, body) = match input.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(idx) => (&input[..idx], &input[idx + 4..]),
+        None => (input, b"".as_slice()),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
@@ -361,7 +713,9 @@ pub async fn handle_fuzz_bytes(state: &Arc<WebServerState>, input: &[u8]) -> u16
         return StatusCode::BAD_REQUEST.as_u16();
     };
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
+    let (path, query) = raw_path
+        .split_once('?')
+        .map_or((raw_path, None), |(p, q)| (p, Some(q)));
     let mut headers = HeaderMap::new();
     for line in lines.take(32) {
         if let Some((name, value)) = line.split_once(':') {
@@ -373,19 +727,171 @@ pub async fn handle_fuzz_bytes(state: &Arc<WebServerState>, input: &[u8]) -> u16
             }
         }
     }
-    let body_slice = &body[..body.len().min(MAX_BODY_BYTES + 1)];
-    if body_slice.len() > MAX_BODY_BYTES {
+    let limit = body_limit_for_path(path);
+    if body.len() > limit {
         return StatusCode::PAYLOAD_TOO_LARGE.as_u16();
     }
-    let response = dispatch_request(state, &method, path, &headers, body_slice).await;
+    let response = dispatch_request(state, &method, path, query, &headers, body).await;
     response.status().as_u16()
 }
 
-#[allow(clippy::too_many_lines)]
+enum Endpoint<'a> {
+    Static(&'static StaticAsset),
+    StaticRaw(&'static RawStaticAsset),
+    Login,
+    Logout,
+    Status,
+    Dashboard,
+    Earnings,
+    Events,
+    Action(WebAction),
+    SetWatchSlots,
+    GetConfig,
+    UpdateConfig,
+    AddChannel,
+    RemoveChannel(&'a str),
+    UpdateChannelOverride(&'a str),
+    ListAccounts,
+    StartAccount(&'a str),
+    StopAccount(&'a str),
+    RemoveAccount(&'a str),
+    StartDeviceAuth,
+    DeviceAuthStatus,
+    CancelDeviceAuth,
+    ImportAuthToken,
+}
+
+fn match_channel_endpoint<'a>(method: &Method, rest: &'a str) -> Result<Endpoint<'a>, StatusCode> {
+    if let Some(login) = rest.strip_suffix("/override") {
+        if !login.contains('/') {
+            return if *method == Method::PUT {
+                Ok(Endpoint::UpdateChannelOverride(login))
+            } else {
+                Err(StatusCode::METHOD_NOT_ALLOWED)
+            };
+        }
+    } else if !rest.is_empty() && !rest.contains('/') {
+        return if *method == Method::DELETE {
+            Ok(Endpoint::RemoveChannel(rest))
+        } else {
+            Err(StatusCode::METHOD_NOT_ALLOWED)
+        };
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
+fn match_account_endpoint<'a>(method: &Method, rest: &'a str) -> Result<Endpoint<'a>, StatusCode> {
+    if let Some(id) = rest.strip_suffix("/start") {
+        if !id.is_empty() && !id.contains('/') {
+            return if *method == Method::POST {
+                Ok(Endpoint::StartAccount(id))
+            } else {
+                Err(StatusCode::METHOD_NOT_ALLOWED)
+            };
+        }
+    } else if let Some(id) = rest.strip_suffix("/stop") {
+        if !id.is_empty() && !id.contains('/') {
+            return if *method == Method::POST {
+                Ok(Endpoint::StopAccount(id))
+            } else {
+                Err(StatusCode::METHOD_NOT_ALLOWED)
+            };
+        }
+    } else if !rest.is_empty() && !rest.contains('/') {
+        return if *method == Method::DELETE {
+            Ok(Endpoint::RemoveAccount(rest))
+        } else {
+            Err(StatusCode::METHOD_NOT_ALLOWED)
+        };
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
+fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, StatusCode> {
+    match (method, path) {
+        (&Method::GET, "/") => Ok(Endpoint::Static(&INDEX_ASSET)),
+        (&Method::GET, "/app.css") => Ok(Endpoint::Static(&CSS_ASSET)),
+        (&Method::GET, "/app.js") => Ok(Endpoint::Static(&JS_ASSET)),
+        (&Method::GET, "/fonts/inter-latin-var.woff2") => {
+            Ok(Endpoint::StaticRaw(&INTER_FONT_ASSET))
+        }
+        (&Method::POST, "/api/login") => Ok(Endpoint::Login),
+        (&Method::POST, "/api/logout") => Ok(Endpoint::Logout),
+        (&Method::GET, "/api/status") => Ok(Endpoint::Status),
+        (&Method::GET, "/api/dashboard") => Ok(Endpoint::Dashboard),
+        (&Method::GET, "/api/earnings") => Ok(Endpoint::Earnings),
+        (&Method::GET, "/api/events") => Ok(Endpoint::Events),
+        (&Method::POST, "/api/actions/reload-config") => {
+            Ok(Endpoint::Action(WebAction::ReloadConfig))
+        }
+        (&Method::POST, "/api/actions/claim-drops") => Ok(Endpoint::Action(WebAction::ClaimDrops)),
+        (&Method::POST, "/api/slots") => Ok(Endpoint::SetWatchSlots),
+        (&Method::GET, "/api/config") => Ok(Endpoint::GetConfig),
+        (&Method::PUT, "/api/config") => Ok(Endpoint::UpdateConfig),
+        (&Method::POST, "/api/channels") => Ok(Endpoint::AddChannel),
+        (&Method::GET, "/api/accounts") => Ok(Endpoint::ListAccounts),
+        (&Method::POST, "/api/auth/device/start") => Ok(Endpoint::StartDeviceAuth),
+        (&Method::GET, "/api/auth/device/status") => Ok(Endpoint::DeviceAuthStatus),
+        (&Method::POST, "/api/auth/device/cancel") => Ok(Endpoint::CancelDeviceAuth),
+        (&Method::POST, "/api/auth/import-token") => Ok(Endpoint::ImportAuthToken),
+        (
+            _,
+            "/"
+            | "/app.css"
+            | "/app.js"
+            | "/fonts/inter-latin-var.woff2"
+            | "/api/login"
+            | "/api/logout"
+            | "/api/status"
+            | "/api/dashboard"
+            | "/api/earnings"
+            | "/api/events"
+            | "/api/actions/reload-config"
+            | "/api/actions/claim-drops"
+            | "/api/slots"
+            | "/api/config"
+            | "/api/channels"
+            | "/api/accounts"
+            | "/api/auth/device/start"
+            | "/api/auth/device/status"
+            | "/api/auth/device/cancel"
+            | "/api/auth/import-token",
+        ) => Err(StatusCode::METHOD_NOT_ALLOWED),
+        _ => {
+            if let Some(rest) = path.strip_prefix("/api/channels/") {
+                match_channel_endpoint(method, rest)
+            } else if let Some(rest) = path.strip_prefix("/api/accounts/") {
+                match_account_endpoint(method, rest)
+            } else {
+                Err(StatusCode::NOT_FOUND)
+            }
+        }
+    }
+}
+
 async fn dispatch_request(
     state: &Arc<WebServerState>,
     method: &Method,
     path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<WebBody> {
+    let mut response = dispatch_request_inner(state, method, path, query, headers, body).await;
+    if request_is_https(headers) {
+        response.headers_mut().insert(
+            STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    response
+}
+
+async fn dispatch_request_inner(
+    state: &Arc<WebServerState>,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Response<WebBody> {
@@ -396,39 +902,50 @@ async fn dispatch_request(
         return json_error(StatusCode::MISDIRECTED_REQUEST, "disallowed Host header");
     }
 
-    if *method == Method::POST && !origin_matches_host(headers, host) {
+    let endpoint = match match_endpoint(method, path) {
+        Ok(endpoint) => endpoint,
+        Err(StatusCode::METHOD_NOT_ALLOWED) => {
+            return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        Err(_) => return json_error(StatusCode::NOT_FOUND, "not found"),
+    };
+
+    if matches!(
+        *method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    ) && !origin_matches_host(headers, host)
+    {
         return json_error(StatusCode::FORBIDDEN, "Origin header mismatch");
     }
 
-    match (method, path) {
-        (&Method::GET, "/") => static_response("text/html; charset=utf-8", INDEX_HTML),
-        (&Method::GET, "/app.css") => static_response("text/css; charset=utf-8", APP_CSS),
-        (&Method::GET, "/app.js") => {
-            static_response("application/javascript; charset=utf-8", APP_JS)
+    match endpoint {
+        Endpoint::Static(asset) => static_response(asset, headers),
+        Endpoint::StaticRaw(asset) => raw_static_response(asset, headers),
+        Endpoint::Login => handle_login(state, headers, body).await,
+        Endpoint::Logout => handle_logout(state, headers),
+        Endpoint::Status => handle_status(state, headers, query).await,
+        Endpoint::Dashboard => handle_dashboard(state, headers, query).await,
+        Endpoint::Earnings => handle_earnings(state, headers, query).await,
+        Endpoint::Events => handle_events(state, headers, query),
+        Endpoint::Action(action) => handle_action(state, headers, query, action),
+        Endpoint::SetWatchSlots => handle_set_watch_slots(state, headers, query, body).await,
+        Endpoint::GetConfig => handle_get_config(state, headers, query).await,
+        Endpoint::UpdateConfig => handle_update_config(state, headers, query, body).await,
+        Endpoint::AddChannel => handle_add_channel(state, headers, query, body).await,
+        Endpoint::RemoveChannel(login) => handle_remove_channel(state, headers, query, login).await,
+        Endpoint::UpdateChannelOverride(login) => {
+            handle_update_channel_override(state, headers, query, login, body).await
         }
-        (&Method::POST, "/api/login") => handle_login(state, body).await,
-        (&Method::POST, "/api/logout") => handle_logout(state, headers),
-        (&Method::GET, "/api/status") => handle_status(state, headers),
-        (&Method::GET, "/api/events") => handle_events(state, headers),
-        (&Method::POST, "/api/actions/reload-config") => {
-            handle_action(state, headers, WebAction::ReloadConfig)
+        Endpoint::ListAccounts => handle_list_accounts(state, headers).await,
+        Endpoint::StartAccount(id) => handle_account_lifecycle(state, headers, id, true).await,
+        Endpoint::StopAccount(id) => handle_account_lifecycle(state, headers, id, false).await,
+        Endpoint::RemoveAccount(id) => handle_remove_account(state, headers, query, id).await,
+        Endpoint::StartDeviceAuth => handle_device_auth_mutation(state, headers, body, true).await,
+        Endpoint::DeviceAuthStatus => handle_device_auth_status(state, headers, query).await,
+        Endpoint::CancelDeviceAuth => {
+            handle_device_auth_mutation(state, headers, body, false).await
         }
-        (&Method::POST, "/api/actions/claim-drops") => {
-            handle_action(state, headers, WebAction::ClaimDrops)
-        }
-        (
-            _,
-            "/"
-            | "/app.css"
-            | "/app.js"
-            | "/api/login"
-            | "/api/logout"
-            | "/api/status"
-            | "/api/events"
-            | "/api/actions/reload-config"
-            | "/api/actions/claim-drops",
-        ) => json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
-        _ => json_error(StatusCode::NOT_FOUND, "not found"),
+        Endpoint::ImportAuthToken => handle_import_auth_token(state, headers, body).await,
     }
 }
 
@@ -437,7 +954,11 @@ struct LoginRequest {
     password: String,
 }
 
-async fn handle_login(state: &Arc<WebServerState>, body: &[u8]) -> Response<WebBody> {
+async fn handle_login(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<WebBody> {
     let Ok(_login_permit) = Arc::clone(&state.login_gate).acquire_owned().await else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "login unavailable");
     };
@@ -467,8 +988,7 @@ async fn handle_login(state: &Arc<WebServerState>, body: &[u8]) -> Response<WebB
         "application/json; charset=utf-8",
         WebBody::Full(Full::new(Bytes::from(body_json))),
     );
-    let cookie_value =
-        format!("{SESSION_COOKIE_NAME}={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200");
+    let cookie_value = session_cookie_header(&cookie, 43_200, request_is_https(headers));
     if let Ok(value) = HeaderValue::from_str(&cookie_value) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
@@ -476,60 +996,636 @@ async fn handle_login(state: &Arc<WebServerState>, body: &[u8]) -> Response<WebB
 }
 
 fn handle_logout(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
-    let Some(cookie) = extract_session_cookie(headers) else {
+    let cookies = extract_session_cookies(headers);
+    if cookies.is_empty() {
         return json_error(StatusCode::UNAUTHORIZED, "authentication required");
-    };
+    }
     let Some(csrf) = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok()) else {
         return json_error(StatusCode::FORBIDDEN, "missing CSRF token");
     };
     let mut sessions = lock_mutex(&state.sessions);
-    if !sessions.validate_with_csrf(&cookie, csrf, Instant::now()) {
+    let Some(matched_cookie) =
+        find_valid_session_with_csrf(&mut sessions, &cookies, csrf, Instant::now())
+    else {
         return json_error(StatusCode::FORBIDDEN, "invalid session or CSRF token");
-    }
-    sessions.revoke(&cookie);
+    };
+    sessions.revoke(&matched_cookie);
     drop(sessions);
     let mut response = build_response(
         StatusCode::NO_CONTENT,
         "application/json; charset=utf-8",
         WebBody::Full(Full::new(Bytes::new())),
     );
-    let clear = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    let clear = session_cookie_header("", 0, request_is_https(headers));
     if let Ok(value) = HeaderValue::from_str(&clear) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
     response
 }
 
-fn handle_status(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
-    let Some(cookie) = extract_session_cookie(headers) else {
-        return json_error(StatusCode::UNAUTHORIZED, "authentication required");
-    };
-    let Some(csrf) = lock_mutex(&state.sessions).validate(&cookie, Instant::now()) else {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid or expired session");
-    };
-    let status = state.backend.status_json();
-    let payload = serde_json::json!({
-        "csrf": csrf,
-        "status": status,
-    })
-    .to_string();
-    build_response(
-        StatusCode::OK,
-        "application/json; charset=utf-8",
-        WebBody::Full(Full::new(Bytes::from(payload))),
-    )
+fn require_session(
+    state: &WebServerState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, &'static str)> {
+    let cookies = extract_session_cookies(headers);
+    if cookies.is_empty() {
+        return Err((StatusCode::UNAUTHORIZED, "authentication required"));
+    }
+    validate_any_session(&state.sessions, &cookies, Instant::now())
+        .map(|(_cookie, csrf)| csrf)
+        .ok_or((StatusCode::UNAUTHORIZED, "invalid or expired session"))
 }
 
-fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<WebBody> {
-    let Some(cookie) = extract_session_cookie(headers) else {
-        return json_error(StatusCode::UNAUTHORIZED, "authentication required");
-    };
-    if lock_mutex(&state.sessions)
-        .validate(&cookie, Instant::now())
-        .is_none()
-    {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid or expired session");
+fn require_session_and_csrf(
+    state: &WebServerState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, &'static str)> {
+    let cookies = extract_session_cookies(headers);
+    if cookies.is_empty() {
+        return Err((StatusCode::UNAUTHORIZED, "authentication required"));
     }
+    let Some(csrf) = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok()) else {
+        return Err((StatusCode::FORBIDDEN, "missing CSRF token"));
+    };
+    let mut sessions = lock_mutex(&state.sessions);
+    find_valid_session_with_csrf(&mut sessions, &cookies, csrf, Instant::now())
+        .ok_or((StatusCode::FORBIDDEN, "invalid session or CSRF token"))
+}
+
+fn extract_raw_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|pair| {
+        if let Some((k, v)) = pair.split_once('=') {
+            (k == key).then_some(v)
+        } else {
+            (pair == key).then_some("")
+        }
+    })
+}
+
+fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    extract_raw_query_param(query, key).filter(|v| !v.is_empty())
+}
+
+fn parse_account_query(query: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(val) = extract_raw_query_param(query, "account") else {
+        return Ok(None);
+    };
+    if is_valid_twitch_login(val) {
+        Ok(Some(val.to_string()))
+    } else {
+        Err("invalid account id")
+    }
+}
+
+fn parse_delete_data_query(query: Option<&str>) -> Result<bool, &'static str> {
+    match extract_raw_query_param(query, "delete_data") {
+        Some("true") => Ok(true),
+        None | Some("false") => Ok(false),
+        Some(_) => Err("invalid delete_data flag"),
+    }
+}
+
+fn parse_auth_target_query(query: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(val) = extract_raw_query_param(query, "target") else {
+        return Ok(None);
+    };
+    if val == "__new__" || is_valid_twitch_login(val) {
+        Ok(Some(val.to_string()))
+    } else {
+        Err("invalid auth target")
+    }
+}
+
+fn parse_json_body(body: &[u8]) -> Result<serde_json::Value, &'static str> {
+    serde_json::from_slice::<serde_json::Value>(body).map_err(|_| "invalid JSON payload")
+}
+
+fn parse_optional_json_body(body: &[u8]) -> Result<serde_json::Value, &'static str> {
+    if body.is_empty() {
+        Ok(serde_json::json!({}))
+    } else {
+        parse_json_body(body)
+    }
+}
+
+fn insert_bounded_by_time<V>(
+    map: &mut BTreeMap<Option<String>, V>,
+    key: Option<String>,
+    value: V,
+    timestamp_of: impl Fn(&V) -> Instant,
+) {
+    if !map.contains_key(&key) && map.len() >= MAX_ACCOUNT_CACHE_ENTRIES {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, existing)| timestamp_of(existing))
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(key, value);
+}
+
+fn is_valid_twitch_login(login: &str) -> bool {
+    let len = login.len();
+    (1..=25).contains(&len)
+        && login
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+async fn run_backend_blocking<F>(
+    backend: &Arc<dyn WebBackend>,
+    op: F,
+) -> Result<serde_json::Value, WebApiError>
+where
+    F: FnOnce(&dyn WebBackend) -> Result<serde_json::Value, WebApiError> + Send + 'static,
+{
+    let backend = Arc::clone(backend);
+    tokio::task::spawn_blocking(move || op(backend.as_ref()))
+        .await
+        .map_err(|_| WebApiError::Internal(String::from("backend task failed")))?
+}
+
+fn api_result_response(
+    status: StatusCode,
+    result: Result<serde_json::Value, WebApiError>,
+) -> Response<WebBody> {
+    match result {
+        Ok(value) => json_value_response(status, &value),
+        Err(WebApiError::BadRequest(msg)) => json_error(StatusCode::BAD_REQUEST, &msg),
+        Err(WebApiError::NotFound(msg)) => json_error(StatusCode::NOT_FOUND, &msg),
+        Err(WebApiError::Conflict(msg)) => json_error(StatusCode::CONFLICT, &msg),
+        Err(WebApiError::RateLimited {
+            retry_after_seconds,
+        }) => rate_limited_response(
+            retry_after_seconds,
+            &format!("rate-limited; retry after {retry_after_seconds}s"),
+        ),
+        Err(WebApiError::Unavailable(msg)) => json_error(StatusCode::SERVICE_UNAVAILABLE, &msg),
+        Err(WebApiError::Internal(msg)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+    }
+}
+
+async fn handle_status(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response<WebBody> {
+    let csrf = match require_session(state, headers) {
+        Ok(csrf) => csrf,
+        Err((code, msg)) => return json_error(code, msg),
+    };
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| {
+        Ok(b.status_json_for(account.as_deref()))
+    })
+    .await;
+    match result {
+        Ok(status) => {
+            let payload = serde_json::json!({
+                "csrf": csrf,
+                "status": status,
+            });
+            json_value_response(StatusCode::OK, &payload)
+        }
+        Err(err) => api_result_response(StatusCode::OK, Err(err)),
+    }
+}
+
+async fn handle_dashboard(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response<WebBody> {
+    let csrf = match require_session(state, headers) {
+        Ok(csrf) => csrf,
+        Err((code, msg)) => return json_error(code, msg),
+    };
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| {
+        Ok(b.dashboard_json_for(account.as_deref()))
+    })
+    .await;
+    match result {
+        Ok(dashboard) => {
+            let payload = serde_json::json!({
+                "csrf": csrf,
+                "dashboard": dashboard,
+            });
+            json_value_response(StatusCode::OK, &payload)
+        }
+        Err(err) => api_result_response(StatusCode::OK, Err(err)),
+    }
+}
+
+async fn handle_earnings(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session(state, headers) {
+        return json_error(code, msg);
+    }
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let range = extract_query_param(query, "range")
+        .unwrap_or("24h")
+        .to_string();
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.earnings_json_for(&range, account.as_deref())
+    })
+    .await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_set_watch_slots(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let payload = match parse_json_body(body) {
+        Ok(payload) => payload,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.set_watch_slots_for(payload, account.as_deref())
+    })
+    .await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_get_config(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session(state, headers) {
+        return json_error(code, msg);
+    }
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.get_config_json_for(account.as_deref())
+    })
+    .await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_update_config(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let payload = match parse_json_body(body) {
+        Ok(payload) => payload,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.update_config_json_for(payload, account.as_deref())
+    })
+    .await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_add_channel(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let payload = match parse_json_body(body) {
+        Ok(payload) => payload,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.add_channel_for(payload, account.as_deref())
+    })
+    .await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::CREATED, result)
+}
+
+async fn handle_remove_channel(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    login: &str,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    if !is_valid_twitch_login(login) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid channel login");
+    }
+    let login = login.to_string();
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.remove_channel_for(&login, account.as_deref())
+    })
+    .await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_update_channel_override(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    login: &str,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    if !is_valid_twitch_login(login) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid channel login");
+    }
+    let payload = match parse_json_body(body) {
+        Ok(payload) => payload,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let login = login.to_string();
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.update_channel_override_for(&login, payload, account.as_deref())
+    })
+    .await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_list_accounts(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session(state, headers) {
+        return json_error(code, msg);
+    }
+    let result = run_backend_blocking(&state.backend, WebBackend::list_accounts).await;
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_account_lifecycle(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    id: &str,
+    start: bool,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    if !is_valid_twitch_login(id) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid account id");
+    }
+    let id = id.to_string();
+    let result = run_backend_blocking(&state.backend, move |b| {
+        if start {
+            b.start_account(&id)
+        } else {
+            b.stop_account(&id)
+        }
+    })
+    .await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_remove_account(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    id: &str,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    if !is_valid_twitch_login(id) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid account id");
+    }
+    let delete_data = match parse_delete_data_query(query) {
+        Ok(flag) => flag,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let id = id.to_string();
+    let result =
+        run_backend_blocking(&state.backend, move |b| b.remove_account(&id, delete_data)).await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_device_auth_mutation(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    body: &[u8],
+    start: bool,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let payload = match parse_optional_json_body(body) {
+        Ok(payload) => payload,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| {
+        if start {
+            b.start_device_auth(payload)
+        } else {
+            b.cancel_device_auth(payload)
+        }
+    })
+    .await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_device_auth_status(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session(state, headers) {
+        return json_error(code, msg);
+    }
+    let target = match parse_auth_target_query(query) {
+        Ok(target) => target,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| {
+        b.device_auth_status(target.as_deref())
+    })
+    .await;
+    if let Ok(value) = &result {
+        let is_pending = value
+            .get("flow")
+            .and_then(|flow| flow.get("status"))
+            .and_then(serde_json::Value::as_str)
+            == Some("pending");
+        if !is_pending {
+            invalidate_sse_cache(state);
+        }
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+async fn handle_import_auth_token(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response<WebBody> {
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
+    }
+    let payload = match parse_json_body(body) {
+        Ok(payload) => payload,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let result = run_backend_blocking(&state.backend, move |b| b.import_auth_token(payload)).await;
+    if result.is_ok() {
+        invalidate_sse_cache(state);
+    }
+    api_result_response(StatusCode::OK, result)
+}
+
+fn invalidate_sse_cache(state: &WebServerState) {
+    let mut guard = lock_mutex(&state.sse_cache);
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.entries.clear();
+}
+
+async fn get_or_build_sse_snapshot(
+    state: &Arc<WebServerState>,
+    account: Option<&str>,
+) -> Option<CachedSseSnapshot> {
+    let cache_key = account.map(str::to_string);
+    let now = Instant::now();
+    if let Some(cached) = lock_mutex(&state.sse_cache).entries.get(&cache_key) {
+        if now.saturating_duration_since(cached.built_at) < SSE_SNAPSHOT_COALESCE_WINDOW {
+            return Some(cached.clone());
+        }
+    }
+
+    let _build_guard = state.sse_build_lock.lock().await;
+    let observed_gen = {
+        let guard = lock_mutex(&state.sse_cache);
+        if let Some(cached) = guard.entries.get(&cache_key) {
+            if cached.built_at.elapsed() < SSE_SNAPSHOT_COALESCE_WINDOW {
+                return Some(cached.clone());
+            }
+        }
+        guard.generation
+    };
+
+    let backend = Arc::clone(&state.backend);
+    let account_owned = cache_key.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let acct = account_owned.as_deref();
+        let dashboard = backend.dashboard_json_for(acct);
+        let status_data = dashboard
+            .get("status")
+            .map_or_else(
+                || backend.status_json_for(acct).to_string(),
+                ToString::to_string,
+            )
+            .replace(['\r', '\n'], " ");
+        let dashboard_data = dashboard.to_string().replace(['\r', '\n'], " ");
+        let periodic_frame = Bytes::from(format!("event: dashboard\ndata: {dashboard_data}\n\n"));
+        let initial_frame = Bytes::from(format!(
+            "event: status\ndata: {status_data}\n\nevent: dashboard\ndata: {dashboard_data}\n\n"
+        ));
+        CachedSseSnapshot {
+            built_at: Instant::now(),
+            initial_frame,
+            periodic_frame,
+        }
+    })
+    .await
+    .ok()?;
+
+    let mut guard = lock_mutex(&state.sse_cache);
+    if guard.generation == observed_gen {
+        insert_bounded_by_time(&mut guard.entries, cache_key, snapshot.clone(), |entry| {
+            entry.built_at
+        });
+    }
+    Some(snapshot)
+}
+
+fn handle_events(
+    state: &Arc<WebServerState>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response<WebBody> {
+    let cookies = extract_session_cookies(headers);
+    if cookies.is_empty() {
+        return json_error(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let Some((session_cookie, _csrf)) =
+        validate_any_session(&state.sessions, &cookies, Instant::now())
+    else {
+        return json_error(StatusCode::UNAUTHORIZED, "invalid or expired session");
+    };
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     let Ok(permit) = Arc::clone(&state.sse_slots).try_acquire_owned() else {
         return rate_limited_response(5, "too many concurrent event streams");
     };
@@ -537,14 +1633,14 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
     let (tx, rx) = mpsc::channel::<Bytes>(16);
     let backend = Arc::clone(&state.backend);
     let sse_state = Arc::clone(state);
-    let session_cookie = cookie;
     let mut events_rx = backend.subscribe();
     let mut stop_rx = state.stop_rx.clone();
 
     tokio::spawn(async move {
-        let initial = format_sse_event("status", &backend.status_json().to_string());
-        if tx.send(initial).await.is_err() {
-            return;
+        if let Some(initial) = get_or_build_sse_snapshot(&sse_state, account.as_deref()).await {
+            if tx.send(initial.initial_frame).await.is_err() {
+                return;
+            }
         }
         let mut status_tick = tokio::time::interval(SSE_STATUS_INTERVAL);
         status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -563,9 +1659,10 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
                     {
                         break;
                     }
-                    let frame = format_sse_event("status", &backend.status_json().to_string());
-                    if tx.send(frame).await.is_err() {
-                        break;
+                    if let Some(snapshot) = get_or_build_sse_snapshot(&sse_state, account.as_deref()).await {
+                        if tx.send(snapshot.periodic_frame).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 _ = ping_tick.tick() => {
@@ -576,6 +1673,18 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
                 received = events_rx.recv() => {
                     match received {
                         Ok(event) => {
+                            if lock_mutex(&sse_state.sessions)
+                                .validate(&session_cookie, Instant::now())
+                                .is_none()
+                            {
+                                break;
+                            }
+                            if matches!(
+                                event.event.as_str(),
+                                "auth_completed" | "auth_required" | "account_removed"
+                            ) {
+                                invalidate_sse_cache(&sse_state);
+                            }
                             if let Ok(json) = serde_json::to_string(&event) {
                                 let frame = format_sse_event("notify", &json);
                                 if tx.send(frame).await.is_err() {
@@ -591,34 +1700,38 @@ fn handle_events(state: &Arc<WebServerState>, headers: &HeaderMap) -> Response<W
         }
     });
 
-    build_response(
+    let mut response = build_response(
         StatusCode::OK,
         "text/event-stream; charset=utf-8",
         WebBody::Stream(SseBody {
             rx,
             _permit: permit,
         }),
-    )
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    response
 }
 
 fn handle_action(
     state: &Arc<WebServerState>,
     headers: &HeaderMap,
+    query: Option<&str>,
     action: WebAction,
 ) -> Response<WebBody> {
-    let Some(cookie) = extract_session_cookie(headers) else {
-        return json_error(StatusCode::UNAUTHORIZED, "authentication required");
-    };
-    let Some(csrf) = headers.get(CSRF_HEADER_NAME).and_then(|v| v.to_str().ok()) else {
-        return json_error(StatusCode::FORBIDDEN, "missing CSRF token");
-    };
-    if !lock_mutex(&state.sessions).validate_with_csrf(&cookie, csrf, Instant::now()) {
-        return json_error(StatusCode::FORBIDDEN, "invalid session or CSRF token");
+    if let Err((code, msg)) = require_session_and_csrf(state, headers) {
+        return json_error(code, msg);
     }
+    let account = match parse_account_query(query) {
+        Ok(account) => account,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
     if action == WebAction::ClaimDrops {
         let now = Instant::now();
         let mut guard = lock_mutex(&state.last_claim_drops);
-        if let Some(prev) = *guard {
+        if let Some(&prev) = guard.get(&account) {
             let elapsed = now.saturating_duration_since(prev);
             if elapsed < CLAIM_DROPS_MIN_INTERVAL {
                 let remaining = CLAIM_DROPS_MIN_INTERVAL
@@ -628,14 +1741,17 @@ fn handle_action(
                 return rate_limited_response(remaining, "drop claim already requested recently");
             }
         }
-        *guard = Some(now);
+        insert_bounded_by_time(&mut guard, account.clone(), now, |ts| *ts);
     }
-    match state.backend.request(action) {
-        Ok(()) => build_response(
-            StatusCode::ACCEPTED,
-            "application/json; charset=utf-8",
-            WebBody::Full(Full::new(Bytes::from_static(br#"{"ok":true}"#))),
-        ),
+    match state.backend.request_for(action, account.as_deref()) {
+        Ok(()) => {
+            invalidate_sse_cache(state);
+            build_response(
+                StatusCode::ACCEPTED,
+                "application/json; charset=utf-8",
+                WebBody::Full(Full::new(Bytes::from_static(br#"{"ok":true}"#))),
+            )
+        }
         Err(WebActionError::RateLimited {
             retry_after_seconds,
         }) => rate_limited_response(retry_after_seconds, "action rate-limited"),
@@ -660,29 +1776,227 @@ fn origin_matches_host(headers: &HeaderMap, host: &str) -> bool {
         || origin_lower == format!("https://{host_lower}")
 }
 
-fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+fn origin_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|origin| {
+            let trimmed = origin.trim();
+            trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")
+        })
+}
+
+fn request_is_https(headers: &HeaderMap) -> bool {
+    origin_is_https(headers)
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|proto| {
+                proto
+                    .split(',')
+                    .next()
+                    .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+            })
+}
+
+fn session_cookie_header(token: &str, max_age: u32, secure: bool) -> String {
+    if secure {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={max_age}"
+        )
+    } else {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+        )
+    }
+}
+
+fn extract_session_cookies(headers: &HeaderMap) -> Vec<String> {
+    let mut cookies = Vec::new();
     for value in headers.get_all(COOKIE) {
         let Ok(raw) = value.to_str() else {
             continue;
         };
         for part in raw.split(';') {
             let trimmed = part.trim();
-            if let Some(token) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+            if let Some(token) = trimmed
+                .strip_prefix(SESSION_COOKIE_NAME)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
                 let token = token.trim();
                 if !token.is_empty() {
-                    return Some(token.to_string());
+                    cookies.push(token.to_string());
+                    if cookies.len() >= MAX_SESSION_COOKIES_PER_REQUEST {
+                        return cookies;
+                    }
                 }
             }
+        }
+    }
+    cookies
+}
+
+fn validate_any_session(
+    sessions: &Mutex<SessionStore>,
+    cookies: &[String],
+    now: Instant,
+) -> Option<(String, String)> {
+    let mut guard = lock_mutex(sessions);
+    for cookie in cookies {
+        if let Some(csrf) = guard.validate(cookie, now) {
+            return Some((cookie.clone(), csrf));
         }
     }
     None
 }
 
-fn static_response(content_type: &'static str, body: &'static str) -> Response<WebBody> {
-    build_response(
+fn find_valid_session_with_csrf(
+    sessions: &mut SessionStore,
+    cookies: &[String],
+    csrf: &str,
+    now: Instant,
+) -> Option<String> {
+    cookies
+        .iter()
+        .find(|cookie| sessions.validate_with_csrf(cookie, csrf, now))
+        .cloned()
+}
+
+fn fnv1a_128(data: &[u8]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &byte in data {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    for value in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let mut segments = part.split(';');
+            let encoding = segments.next().map_or("", str::trim);
+            if encoding.eq_ignore_ascii_case("gzip") {
+                let rejected = segments.any(|param| {
+                    let Some((k, v)) = param.trim().split_once('=') else {
+                        return false;
+                    };
+                    k.trim().eq_ignore_ascii_case("q")
+                        && v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+                });
+                if !rejected {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    let Ok(target) = etag.to_str() else {
+        return false;
+    };
+    let target_unweak = target.strip_prefix("W/").unwrap_or(target);
+    for value in headers.get_all(IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for candidate in raw.split(',') {
+            let token = candidate.trim();
+            if token == "*" {
+                return true;
+            }
+            let unweak = token.strip_prefix("W/").unwrap_or(token);
+            if unweak == target_unweak {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn static_response(asset: &StaticAsset, headers: &HeaderMap) -> Response<WebBody> {
+    let etag = asset.etag();
+    if if_none_match_matches(headers, &etag) {
+        let mut response = build_response(
+            StatusCode::NOT_MODIFIED,
+            asset.content_type,
+            WebBody::Full(Full::new(Bytes::new())),
+        );
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        response.headers_mut().insert(ETAG, etag);
+        return response;
+    }
+
+    if accepts_gzip(headers) {
+        let mut response = build_response(
+            StatusCode::OK,
+            asset.content_type,
+            WebBody::Full(Full::new(Bytes::from_static(asset.gz))),
+        );
+        response
+            .headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        response
+            .headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        response.headers_mut().insert(ETAG, etag);
+        return response;
+    }
+
+    let mut response = build_response(
         StatusCode::OK,
-        content_type,
-        WebBody::Full(Full::new(Bytes::from_static(body.as_bytes()))),
+        asset.content_type,
+        WebBody::Full(Full::new(asset.plain_bytes())),
+    );
+    response
+        .headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    response.headers_mut().insert(ETAG, etag);
+    response
+}
+
+fn raw_static_response(asset: &RawStaticAsset, headers: &HeaderMap) -> Response<WebBody> {
+    let etag = asset.etag();
+    if if_none_match_matches(headers, &etag) {
+        let mut response = build_response(
+            StatusCode::NOT_MODIFIED,
+            asset.content_type,
+            WebBody::Full(Full::new(Bytes::new())),
+        );
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static(asset.cache_control));
+        response.headers_mut().insert(ETAG, etag);
+        return response;
+    }
+
+    let mut response = build_response(
+        StatusCode::OK,
+        asset.content_type,
+        WebBody::Full(Full::new(Bytes::from_static(asset.bytes))),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(asset.cache_control));
+    response.headers_mut().insert(ETAG, etag);
+    response
+}
+
+fn json_value_response(status: StatusCode, value: &serde_json::Value) -> Response<WebBody> {
+    let payload = value.to_string();
+    build_response(
+        status,
+        "application/json; charset=utf-8",
+        WebBody::Full(Full::new(Bytes::from(payload))),
     )
 }
 
