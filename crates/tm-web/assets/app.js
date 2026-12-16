@@ -70,6 +70,7 @@
       if (
         parsed &&
         typeof parsed === "object" &&
+        typeof parsed.key === "string" &&
         Object.prototype.hasOwnProperty.call(CH_SORT_DEFAULTS, parsed.key) &&
         (parsed.dir === "asc" || parsed.dir === "desc")
       ) {
@@ -81,7 +82,11 @@
 
   function saveChannelSort(sort) {
     try {
-      window.localStorage.setItem(CH_SORT_STORAGE_KEY, JSON.stringify({ key: sort.key, dir: sort.dir }));
+      if (sort && sort.key && sort.dir) {
+        window.localStorage.setItem(CH_SORT_STORAGE_KEY, JSON.stringify({ key: sort.key, dir: sort.dir }));
+      } else {
+        window.localStorage.removeItem(CH_SORT_STORAGE_KEY);
+      }
     } catch (_) {}
   }
 
@@ -1924,7 +1929,9 @@
       const raid = Number(item.raid || 0);
       const other = Number(item.other || 0);
       const sum = watch + claim + streak + raid + other;
-      const total = typeof item.total === "number" ? Math.max(item.total, sum) : sum;
+      const total = typeof item.total === "number" && Number.isFinite(item.total)
+        ? Math.max(item.total, sum)
+        : sum;
       const tsUnix = extractBucketTs(item);
       const validTs = Number.isFinite(tsUnix);
       const label = formatBucketLabel(tsUnix, range, bucketSecs, item.label);
@@ -2273,7 +2280,7 @@
           const xl = svgEl("text", {
             x: cx.toFixed(1),
             y: H - 4,
-            "text-anchor": i === 0 ? "start" : i === series.length - 1 ? "end" : "middle",
+            "text-anchor": series.length === 1 ? "middle" : i === 0 ? "start" : i === series.length - 1 ? "end" : "middle",
             class: "chart-axis"
           });
           xl.textContent = pt.label;
@@ -2385,6 +2392,11 @@
         crosshair.classList.remove("is-on");
         setReadout(-1);
       });
+      if (state.activeIdx >= 0 && state.activeIdx < series.length) {
+        const activeCx = padL + state.activeIdx * step + step / 2;
+        crosshair.style.transform = `translate3d(${activeCx.toFixed(1)}px, 0, 0)`;
+        crosshair.classList.add("is-on");
+      }
     }
 
     well.appendChild(svg);
@@ -2795,8 +2807,8 @@
   }
 
   function cycleChannelSort(key) {
+    if (typeof key !== "string" || !Object.prototype.hasOwnProperty.call(CH_SORT_DEFAULTS, key)) return;
     const defaultDir = CH_SORT_DEFAULTS[key];
-    if (!defaultDir) return;
     if (state.chSort.key !== key) {
       state.chSort = { key, dir: defaultDir };
     } else if (state.chSort.dir === defaultDir) {
@@ -3920,6 +3932,7 @@
     state.selectedAccount = nextId;
     saveStoredAccount(nextId);
     state.expandedChannel = null;
+    state.activeIdx = -1;
     state.pendingRemovedLogins.clear();
     state.events = [];
     state.receivedDashboardEvent = false;
@@ -4400,6 +4413,7 @@
     }
     state.setupRequired = false;
     state.expandedChannel = null;
+    state.activeIdx = -1;
     state.pendingRemovedLogins.clear();
     state.events = [];
     state.receivedDashboardEvent = false;

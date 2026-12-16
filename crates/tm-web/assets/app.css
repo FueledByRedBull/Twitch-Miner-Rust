@@ -912,7 +912,6 @@ button, [role="tab"], [role="switch"] {
 .ch-toolbar { background: var(--surface); }
 .ch-search-wrap { flex: 1; min-width: 160px; max-width: 290px; }
 .save-banner-msg { font-size: 12.5px; font-weight: 600; }
-.chart-readout-head { flex-shrink: 0; font-weight: 600; }
 
 .info-banner {
   padding: 10px 14px;
@@ -1878,6 +1877,9 @@ button, [role="tab"], [role="switch"] {
 }
 
 .chart-readout-head {
+  flex-shrink: 0;
+  font-weight: 600;
+  min-width: 0;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;

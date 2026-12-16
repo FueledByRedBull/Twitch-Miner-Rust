@@ -350,7 +350,7 @@ fn earnings_series_exposes_bucket_seconds_and_partial_tail_boundary() {
             .windows(2)
             .all(|pair| pair[1].ts_unix - pair[0].ts_unix == series.bucket_seconds));
         let last = series.buckets.last().unwrap();
-        assert!(last.ts_unix <= series.to_unix - 1);
+        assert!(last.ts_unix < series.to_unix);
         assert!(series.to_unix - 1 < last.ts_unix + series.bucket_seconds);
 
         let json_str = serde_json::to_string(&series).unwrap();
