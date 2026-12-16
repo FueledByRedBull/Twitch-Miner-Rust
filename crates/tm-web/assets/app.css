@@ -1870,7 +1870,15 @@ button, [role="tab"], [role="switch"] {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chart-readout-head {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -1937,6 +1945,11 @@ button, [role="tab"], [role="switch"] {
 }
 
 .chart-focus-dot.is-on { opacity: 1; }
+
+.chart-live-dot,
+.chart-bar-partial {
+  pointer-events: none;
+}
 
 .chart-pt-col {
   cursor: pointer;

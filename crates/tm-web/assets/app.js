@@ -1803,24 +1803,115 @@
     }
   }
 
+  const RANGE_BUCKET_SECS = {
+    "1h": 600,
+    "24h": 7200,
+    "7d": 86400,
+    "30d": 172800
+  };
+  const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const pad2 = (n) => String(n).padStart(2, "0");
+
+  function extractBucketTs(b) {
+    if (!b || typeof b !== "object") return NaN;
+    const raw = b.ts_unix ?? b.ts ?? b.timestamp_unix;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : NaN;
+  }
+
+  function inferBucketSecs(raw, list, range) {
+    if (typeof raw.bucket_seconds === "number" && Number.isFinite(raw.bucket_seconds) && raw.bucket_seconds > 0) {
+      return raw.bucket_seconds;
+    }
+    if (list.length >= 2) {
+      const t0 = extractBucketTs(list[0]);
+      const t1 = extractBucketTs(list[1]);
+      if (Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0) {
+        return t1 - t0;
+      }
+    }
+    return RANGE_BUCKET_SECS[range] || 0;
+  }
+
+  function formatBucketLabel(tsUnix, range, bucketSecs, fallbackLabel) {
+    if (!Number.isFinite(tsUnix)) {
+      return fallbackLabel ? String(fallbackLabel) : "";
+    }
+    if (range === "7d") {
+      const mid = tsUnix + Math.floor((bucketSecs > 0 ? bucketSecs : 86400) / 2);
+      return WEEKDAYS_SHORT[new Date(mid * 1000).getDay()];
+    }
+    if (range === "30d") {
+      const d = new Date((tsUnix + 43200) * 1000);
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    }
+    const d = new Date(tsUnix * 1000);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function fmtBucketSpan(secs, isElapsed) {
+    if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) return "";
+    if (secs < 60) {
+      return isElapsed ? "<1m" : `${Math.round(secs)}s`;
+    }
+    const totalMins = Math.floor(secs / 60);
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    if (h === 0) return `${m}m`;
+    if (m === 0) return `${h}h`;
+    return `${h}h ${m}m`;
+  }
+
+  function fmtBucketProgress(elapsedSecs, bucketSecs) {
+    if (
+      typeof bucketSecs !== "number" || !Number.isFinite(bucketSecs) || bucketSecs <= 0 ||
+      typeof elapsedSecs !== "number" || !Number.isFinite(elapsedSecs) || elapsedSecs < 0
+    ) {
+      return "";
+    }
+    return `${fmtBucketSpan(elapsedSecs, true)}/${fmtBucketSpan(bucketSecs, false)}`;
+  }
+
   function normalizeBuckets(raw) {
     if (!raw || typeof raw !== "object") return [];
     const list = Array.isArray(raw.buckets) ? raw.buckets
       : Array.isArray(raw.series) ? raw.series
       : Array.isArray(raw.points) ? raw.points
       : [];
-    return list.map((b) => {
-      const watch = Number(b.watch || 0);
-      const claim = Number(b.claim || 0);
-      const streak = Number(b.streak || 0);
-      const raid = Number(b.raid || 0);
-      const other = Number(b.other || 0);
+    const range = (typeof raw.range === "string" && raw.range) ? raw.range : state.range;
+    const bucketSecs = inferBucketSecs(raw, list, range);
+    const nowTs = typeof raw.to_unix === "number" && Number.isFinite(raw.to_unix) && raw.to_unix > 0
+      ? raw.to_unix - 1
+      : nowUnix();
+
+    return list.map((b, i) => {
+      const item = b && typeof b === "object" ? b : {};
+      const watch = Number(item.watch || 0);
+      const claim = Number(item.claim || 0);
+      const streak = Number(item.streak || 0);
+      const raid = Number(item.raid || 0);
+      const other = Number(item.other || 0);
       const sum = watch + claim + streak + raid + other;
-      const total = typeof b.total === "number" ? Math.max(b.total, sum) : sum;
-      const label = b.label
-        ? String(b.label)
-        : (typeof (b.ts ?? b.timestamp_unix) === "number" ? fmtClock(b.ts ?? b.timestamp_unix) : "");
-      return { label, watch, claim, streak, raid, other, total };
+      const total = typeof item.total === "number" ? Math.max(item.total, sum) : sum;
+      const tsUnix = extractBucketTs(item);
+      const validTs = Number.isFinite(tsUnix);
+      const label = formatBucketLabel(tsUnix, range, bucketSecs, item.label);
+      const inProgress = i === list.length - 1 && validTs && bucketSecs > 0 && nowTs >= tsUnix && nowTs < tsUnix + bucketSecs;
+      const elapsedSecs = inProgress
+        ? Math.max(0, Math.min(bucketSecs, nowTs - tsUnix))
+        : bucketSecs;
+      return {
+        label,
+        tsUnix: validTs ? tsUnix : null,
+        watch,
+        claim,
+        streak,
+        raid,
+        other,
+        total,
+        inProgress,
+        elapsedSecs,
+        bucketSecs
+      };
     });
   }
 
@@ -1954,7 +2045,9 @@
         return;
       }
       const p = series[idx];
-      out.appendChild(el("span", "chart-readout-head", `${p.label}  ${numFmt.format(p.total)} pts`));
+      const prog = p.inProgress ? fmtBucketProgress(p.elapsedSecs, p.bucketSecs) : "";
+      const headSuffix = p.inProgress ? (prog ? ` (in progress \u00b7 ${prog})` : " (in progress)") : "";
+      out.appendChild(el("span", "chart-readout-head", `${p.label}${headSuffix}  ${numFmt.format(p.total)} pts`));
       const parts = [`Watch ${numFmt.format(p.watch)}`, `Claims ${numFmt.format(p.claim)}`];
       if (p.streak) parts.push(`Streaks ${numFmt.format(p.streak)}`);
       if (p.raid) parts.push(`Raids ${numFmt.format(p.raid)}`);
@@ -2017,6 +2110,9 @@
       return (len - 1 - i) >= stride;
     };
 
+    const colAriaLabel = (pt) =>
+      `${pt.label}${pt.inProgress ? " (in progress)" : ""}: ${numFmt.format(pt.total)} points`;
+
     const dataLayer = svgEl("g");
 
     if (state.chartStyle === "area") {
@@ -2027,33 +2123,77 @@
       const watchPts = series.map((p, i) => ({ x: xAt(i), y: yAt(p.watch) }));
       const bonusPts = series.map((p, i) => ({ x: xAt(i), y: yAt(p.streak + p.raid) }));
 
-      const lineD = smoothPath(totalPts, padT, baseY);
-      const areaD = `${lineD} L ${totalPts[totalPts.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${totalPts[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`;
+      const hasPartialTail = series.length > 0 && series[series.length - 1].inProgress;
+      const completedCount = hasPartialTail ? series.length - 1 : series.length;
 
-      dataLayer.appendChild(svgEl("path", { d: areaD, fill: "url(#areaGradTotal)" }));
-      dataLayer.appendChild(svgEl("path", {
-        d: smoothPath(watchPts, padT, baseY),
-        fill: "none",
-        stroke: "var(--ch-claim)",
-        "stroke-width": "1.2",
-        "stroke-dasharray": "3 3",
-        opacity: "0.8"
-      }));
+      if (completedCount >= 2) {
+        const compSeries = series.slice(0, completedCount);
+        const compTotal = totalPts.slice(0, completedCount);
+        const compWatch = watchPts.slice(0, completedCount);
+        const compBonus = bonusPts.slice(0, completedCount);
 
-      if (series.some((p) => p.streak + p.raid > 0)) {
-        const bLine = smoothPath(bonusPts, padT, baseY);
+        const lineD = smoothPath(compTotal, padT, baseY);
+        const areaD = `${lineD} L ${compTotal[compTotal.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${compTotal[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`;
+
+        dataLayer.appendChild(svgEl("path", { d: areaD, fill: "url(#areaGradTotal)" }));
         dataLayer.appendChild(svgEl("path", {
-          d: `${bLine} L ${bonusPts[bonusPts.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${bonusPts[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`,
-          fill: "url(#areaGradStreak)"
+          d: smoothPath(compWatch, padT, baseY),
+          fill: "none",
+          stroke: "var(--ch-claim)",
+          "stroke-width": "1.2",
+          "stroke-dasharray": "3 3",
+          opacity: "0.8"
         }));
+
+        if (compSeries.some((p) => p.streak + p.raid > 0)) {
+          const bLine = smoothPath(compBonus, padT, baseY);
+          dataLayer.appendChild(svgEl("path", {
+            d: `${bLine} L ${compBonus[compBonus.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${compBonus[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`,
+            fill: "url(#areaGradStreak)"
+          }));
+          dataLayer.appendChild(svgEl("path", {
+            d: bLine, fill: "none", stroke: "var(--ch-streak)", "stroke-width": "1.35"
+          }));
+        }
+
         dataLayer.appendChild(svgEl("path", {
-          d: bLine, fill: "none", stroke: "var(--ch-streak)", "stroke-width": "1.35"
+          d: lineD, fill: "none", stroke: "var(--ch-total)", "stroke-width": "1.9", "stroke-linecap": "round"
+        }));
+      } else if (completedCount === 1) {
+        dataLayer.appendChild(svgEl("circle", {
+          cx: totalPts[0].x.toFixed(1),
+          cy: totalPts[0].y.toFixed(1),
+          r: "3",
+          fill: "var(--ch-total)"
         }));
       }
 
-      dataLayer.appendChild(svgEl("path", {
-        d: lineD, fill: "none", stroke: "var(--ch-total)", "stroke-width": "1.9", "stroke-linecap": "round"
-      }));
+      if (hasPartialTail) {
+        const tailPt = totalPts[series.length - 1];
+        if (completedCount >= 1) {
+          const anchorPt = totalPts[completedCount - 1];
+          dataLayer.appendChild(svgEl("path", {
+            d: `M ${anchorPt.x.toFixed(1)} ${anchorPt.y.toFixed(1)} L ${tailPt.x.toFixed(1)} ${tailPt.y.toFixed(1)}`,
+            fill: "none",
+            stroke: "var(--ch-total)",
+            "stroke-width": "1.6",
+            "stroke-dasharray": "4 4",
+            opacity: "0.55",
+            "stroke-linecap": "round"
+          }));
+        }
+        dataLayer.appendChild(svgEl("circle", {
+          cx: tailPt.x.toFixed(1),
+          cy: tailPt.y.toFixed(1),
+          r: "3.2",
+          fill: "var(--well)",
+          stroke: "var(--ch-total)",
+          "stroke-width": "1.6",
+          opacity: "0.85",
+          class: "chart-live-dot"
+        }));
+      }
+
       svg.appendChild(dataLayer);
       svg.appendChild(crosshair);
 
@@ -2086,7 +2226,7 @@
           class: "chart-pt-col",
           tabindex: "0",
           role: "button",
-          "aria-label": `${pt.label}: ${numFmt.format(pt.total)} points`
+          "aria-label": colAriaLabel(pt)
         });
         col.appendChild(svgEl("rect", {
           class: "chart-bar-hit",
@@ -2130,7 +2270,7 @@
           class: "chart-pt-col",
           tabindex: "0",
           role: "button",
-          "aria-label": `${pt.label}: ${numFmt.format(pt.total)} points`
+          "aria-label": colAriaLabel(pt)
         });
         col.appendChild(svgEl("rect", {
           class: "chart-bar-hit",
@@ -2155,16 +2295,34 @@
           const gap = idx > 0 ? 1 : 0;
           const drawH = Math.max(1.5, h - gap);
           const yTop = yCursor - h;
-          col.appendChild(svgEl("rect", {
+          const segAttrs = {
             x: bx.toFixed(1),
             y: yTop.toFixed(1),
             width: barW.toFixed(1),
             height: drawH.toFixed(1),
             rx: idx === segs.length - 1 ? "2" : "0",
             fill: seg.fill
-          }));
+          };
+          if (pt.inProgress) segAttrs.opacity = "0.65";
+          col.appendChild(svgEl("rect", segAttrs));
           yCursor = yTop;
         });
+
+        if (pt.inProgress) {
+          const outlineH = segs.length > 0 ? Math.max(6, baseY - yCursor) : 6;
+          col.appendChild(svgEl("rect", {
+            x: bx.toFixed(1),
+            y: (baseY - outlineH).toFixed(1),
+            width: barW.toFixed(1),
+            height: outlineH.toFixed(1),
+            rx: "2",
+            fill: "none",
+            stroke: "var(--border-strong)",
+            "stroke-width": "1.2",
+            "stroke-dasharray": "3 2",
+            class: "chart-bar-partial"
+          }));
+        }
 
         if (shouldShowLabel(i, series.length, stride)) {
           const xl = svgEl("text", {
