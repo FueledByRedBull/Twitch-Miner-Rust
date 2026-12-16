@@ -1957,6 +1957,10 @@ button, [role="tab"], [role="switch"] {
   cursor: pointer;
 }
 
+.chart-pt-col:focus {
+  outline: none;
+}
+
 .chart-pt-col:focus-visible .chart-bar-hit {
   stroke: var(--ink);
   stroke-width: 1.2;
@@ -2175,7 +2179,7 @@ button, [role="tab"], [role="switch"] {
   .cell-name { max-width: 118px; }
 }
 
-@media (max-width: 375px) {
+@media (max-width: 430px) {
   .data-table th, .data-table td { padding: 7px 6px; font-size: 11.5px; }
   .th-sort-btn { gap: 3px; }
   .data-table .meter-track { display: none; }

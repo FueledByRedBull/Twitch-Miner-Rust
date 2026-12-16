@@ -2268,11 +2268,13 @@
           role: "button",
           "aria-label": colAriaLabel(pt)
         });
+        const hitLeft = Math.max(padL, cx - stepW / 2);
+        const hitRight = Math.min(W - padR, cx + stepW / 2);
         col.appendChild(svgEl("rect", {
           class: "chart-bar-hit",
-          x: Math.max(padL, cx - stepW / 2).toFixed(1),
+          x: hitLeft.toFixed(1),
           y: padT,
-          width: stepW.toFixed(1),
+          width: Math.max(1, hitRight - hitLeft).toFixed(1),
           height: plotH,
           fill: "transparent"
         }));
