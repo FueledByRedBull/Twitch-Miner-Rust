@@ -244,9 +244,14 @@ fn earnings_series_buckets_one_hour_and_categorizes_reasons() {
 
     let series = earnings_series(dir.path(), "1h", now).unwrap();
     assert_eq!(series.range, "1h");
+    assert_eq!(series.bucket_seconds, 600);
     assert_eq!(series.from_unix, first_bucket);
     assert_eq!(series.to_unix, now + 1);
     assert_eq!(series.buckets.len(), 6);
+    assert!(series
+        .buckets
+        .windows(2)
+        .all(|pair| pair[1].ts_unix - pair[0].ts_unix == series.bucket_seconds));
     assert_eq!(
         series
             .buckets
@@ -285,7 +290,12 @@ fn earnings_series_supports_24h_7d_and_30d_ranges_and_skips_corrupt_lines() {
 
     // 24h ending at NOV_2 + 12h (2026-11-02T12:00:00Z): 12 x 2h buckets starting Nov 1 14:00Z.
     let s24 = earnings_series(dir.path(), "24h", NOW).unwrap();
+    assert_eq!(s24.bucket_seconds, 7_200);
     assert_eq!(s24.buckets.len(), 12);
+    assert!(s24
+        .buckets
+        .windows(2)
+        .all(|pair| pair[1].ts_unix - pair[0].ts_unix == s24.bucket_seconds));
     assert_eq!(s24.buckets[0].label, "14:00");
     assert_eq!(s24.buckets[11].label, "12:00");
     assert_eq!(s24.total_points, 320);
@@ -293,7 +303,12 @@ fn earnings_series_supports_24h_7d_and_30d_ranges_and_skips_corrupt_lines() {
 
     // 7d ending on Monday 2026-11-02: Tue..Mon across 2026-10 and 2026-11.
     let s7 = earnings_series(dir.path(), "7d", NOW).unwrap();
+    assert_eq!(s7.bucket_seconds, 86_400);
     assert_eq!(s7.buckets.len(), 7);
+    assert!(s7
+        .buckets
+        .windows(2)
+        .all(|pair| pair[1].ts_unix - pair[0].ts_unix == s7.bucket_seconds));
     assert_eq!(
         s7.buckets
             .iter()
@@ -308,9 +323,41 @@ fn earnings_series_supports_24h_7d_and_30d_ranges_and_skips_corrupt_lines() {
 
     // 30d: 15 x 2-day buckets labeled MM-DD.
     let s30 = earnings_series(dir.path(), "30d", NOW).unwrap();
+    assert_eq!(s30.bucket_seconds, 172_800);
     assert_eq!(s30.buckets.len(), 15);
+    assert!(s30
+        .buckets
+        .windows(2)
+        .all(|pair| pair[1].ts_unix - pair[0].ts_unix == s30.bucket_seconds));
     assert_eq!(s30.buckets[14].label.len(), 5);
     assert_eq!(s30.total_points, 390);
+}
+
+#[test]
+fn earnings_series_exposes_bucket_seconds_and_partial_tail_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let now_unix = NOW + 1_234;
+    for (range, expected_secs) in [
+        ("1h", 600_u64),
+        ("24h", 7_200_u64),
+        ("7d", 86_400_u64),
+        ("30d", 172_800_u64),
+    ] {
+        let series = earnings_series(dir.path(), range, now_unix).unwrap();
+        assert_eq!(series.bucket_seconds, expected_secs);
+        assert!(series
+            .buckets
+            .windows(2)
+            .all(|pair| pair[1].ts_unix - pair[0].ts_unix == series.bucket_seconds));
+        let last = series.buckets.last().unwrap();
+        assert!(last.ts_unix <= series.to_unix - 1);
+        assert!(series.to_unix - 1 < last.ts_unix + series.bucket_seconds);
+
+        let json_str = serde_json::to_string(&series).unwrap();
+        assert!(json_str.contains("\"bucket_seconds\""));
+        let json_val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(json_val["bucket_seconds"], expected_secs);
+    }
 }
 
 #[test]
