@@ -2066,6 +2066,72 @@ button, [role="tab"], [role="switch"] {
   white-space: nowrap;
 }
 
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+  text-align: left;
+  border-radius: 3px;
+  transition: color 140ms ease;
+}
+
+.data-table th.num-col .th-sort-btn {
+  justify-content: flex-end;
+  text-align: right;
+}
+
+.th-sort-btn:hover,
+.th-sort-btn:focus-visible {
+  color: var(--ink);
+}
+
+.th-sort-btn:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.sort-icon {
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.sort-icon .sort-up,
+.sort-icon .sort-down {
+  opacity: 0.28;
+  transition: opacity 140ms ease;
+}
+
+.data-table th[aria-sort="none"] .th-sort-btn:hover .sort-icon .sort-up,
+.data-table th[aria-sort="none"] .th-sort-btn:hover .sort-icon .sort-down,
+.data-table th[aria-sort="none"] .th-sort-btn:focus-visible .sort-icon .sort-up,
+.data-table th[aria-sort="none"] .th-sort-btn:focus-visible .sort-icon .sort-down {
+  opacity: 0.7;
+}
+
+.data-table th[aria-sort="ascending"] .th-sort-btn,
+.data-table th[aria-sort="descending"] .th-sort-btn {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.data-table th[aria-sort="ascending"] .sort-icon .sort-up,
+.data-table th[aria-sort="descending"] .sort-icon .sort-down {
+  opacity: 1;
+}
+
+.data-table th[aria-sort="ascending"] .sort-icon .sort-down,
+.data-table th[aria-sort="descending"] .sort-icon .sort-up {
+  opacity: 0.2;
+}
+
 .cell-name {
   font-weight: 600;
   max-width: 190px;
@@ -2109,6 +2175,7 @@ button, [role="tab"], [role="switch"] {
 
 @media (max-width: 375px) {
   .data-table th, .data-table td { padding: 7px 6px; font-size: 11.5px; }
+  .th-sort-btn { gap: 3px; }
   .data-table .meter-track { display: none; }
   .meter-wrap { min-width: auto; gap: 0; }
   .cell-name { max-width: 92px; }
@@ -2925,7 +2992,7 @@ button, [role="tab"], [role="switch"] {
 @media (prefers-reduced-motion: reduce) {
   .skel::after, .pulse-lead, .is-settling { animation: none; }
   .skel::after { transform: none; opacity: 0.4; }
-  .auth-sheet, .key3d, .slot-card, .switch3d-knob, .meter-fill, .toast, .save-banner, .alert-banner, .modal-backdrop, .modal-dialog, .auth-progress-fill, .acct-switch-btn, .account-pill-mobile, .seg-btn, .side-btn, .m-tab, .chart-crosshair, .chart-focus-dot, .k-select, .k-select-chev, .k-menu, .k-option {
+  .auth-sheet, .key3d, .slot-card, .switch3d-knob, .meter-fill, .toast, .save-banner, .alert-banner, .modal-backdrop, .modal-dialog, .auth-progress-fill, .acct-switch-btn, .account-pill-mobile, .seg-btn, .side-btn, .m-tab, .chart-crosshair, .chart-focus-dot, .k-select, .k-select-chev, .k-menu, .k-option, .th-sort-btn, .sort-icon .sort-up, .sort-icon .sort-down {
     transition-property: opacity, background-color, border-color, color;
     transition-duration: 150ms;
     transition-timing-function: ease;

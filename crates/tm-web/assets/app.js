@@ -52,6 +52,38 @@
   const nowUnix = () => Math.floor(Date.now() / 1000);
 
   const SELECTED_ACCOUNT_STORAGE_KEY = "tm-selected-account";
+  const CH_SORT_STORAGE_KEY = "tm-channels-sort";
+  const CH_SORT_DEFAULTS = {
+    login: "asc",
+    state: "asc",
+    game: "asc",
+    drop: "desc",
+    pts24h: "desc",
+    balance: "desc"
+  };
+
+  function loadChannelSort() {
+    try {
+      const raw = window.localStorage.getItem(CH_SORT_STORAGE_KEY);
+      if (!raw) return { key: null, dir: null };
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        Object.prototype.hasOwnProperty.call(CH_SORT_DEFAULTS, parsed.key) &&
+        (parsed.dir === "asc" || parsed.dir === "desc")
+      ) {
+        return { key: parsed.key, dir: parsed.dir };
+      }
+    } catch (_) {}
+    return { key: null, dir: null };
+  }
+
+  function saveChannelSort(sort) {
+    try {
+      window.localStorage.setItem(CH_SORT_STORAGE_KEY, JSON.stringify({ key: sort.key, dir: sort.dir }));
+    } catch (_) {}
+  }
 
   function loadStoredAccount() {
     try {
@@ -107,6 +139,7 @@
     activeIdx: -1,
     chFilter: "all",
     chSearch: "",
+    chSort: loadChannelSort(),
     expandedChannel: null,
     cfgSub: "drops",
     showConfigKeys: false,
@@ -2694,19 +2727,105 @@
     }
   }
 
+  function channelStateRank(c, slots) {
+    const idx = slots.findIndex((s) => s.active && s.login === c.login);
+    if (idx === 0) return 0;
+    if (idx === 1) return 1;
+    if (c.live) return 2;
+    return 3;
+  }
+
+  function compareChannels(a, b, key, dir, slots) {
+    const dirSign = dir === "asc" ? 1 : -1;
+    if (key === "login") {
+      return a.login.toLowerCase().localeCompare(b.login.toLowerCase()) * dirSign;
+    }
+    if (key === "state") {
+      return (channelStateRank(a, slots) - channelStateRank(b, slots)) * dirSign;
+    }
+    if (key === "game") {
+      const ga = (a.game || "").trim();
+      const gb = (b.game || "").trim();
+      if (!ga && !gb) return 0;
+      if (!ga) return 1;
+      if (!gb) return -1;
+      return ga.toLowerCase().localeCompare(gb.toLowerCase()) * dirSign;
+    }
+    if (key === "drop") {
+      const ha = Boolean(a.dropActive) && typeof a.dropPct === "number" && Number.isFinite(a.dropPct);
+      const hb = Boolean(b.dropActive) && typeof b.dropPct === "number" && Number.isFinite(b.dropPct);
+      if (!ha && !hb) return 0;
+      if (!ha) return 1;
+      if (!hb) return -1;
+      return (a.dropPct - b.dropPct) * dirSign;
+    }
+    if (key === "pts24h") {
+      const va = Number.isFinite(a.pts24h) ? a.pts24h : 0;
+      const vb = Number.isFinite(b.pts24h) ? b.pts24h : 0;
+      return (va - vb) * dirSign;
+    }
+    if (key === "balance") {
+      const va = Number.isFinite(a.balance) ? a.balance : 0;
+      const vb = Number.isFinite(b.balance) ? b.balance : 0;
+      return (va - vb) * dirSign;
+    }
+    return 0;
+  }
+
+  function sortChannels(list, slots) {
+    const { key, dir } = state.chSort;
+    if (!key || !dir) return list;
+    return list
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => compareChannels(a.item, b.item, key, dir, slots) || (a.idx - b.idx))
+      .map((entry) => entry.item);
+  }
+
+  function syncChannelSortHeaders() {
+    const { key, dir } = state.chSort;
+    document.querySelectorAll("[data-ch-sort]").forEach((btn) => {
+      const th = btn.closest("th");
+      if (!th) return;
+      if (key && btn.dataset.chSort === key) {
+        th.setAttribute("aria-sort", dir === "asc" ? "ascending" : "descending");
+      } else {
+        th.setAttribute("aria-sort", "none");
+      }
+    });
+  }
+
+  function cycleChannelSort(key) {
+    const defaultDir = CH_SORT_DEFAULTS[key];
+    if (!defaultDir) return;
+    if (state.chSort.key !== key) {
+      state.chSort = { key, dir: defaultDir };
+    } else if (state.chSort.dir === defaultDir) {
+      state.chSort = { key, dir: defaultDir === "asc" ? "desc" : "asc" };
+    } else {
+      state.chSort = { key: null, dir: null };
+    }
+    saveChannelSort(state.chSort);
+    syncChannelSortHeaders();
+    renderOverviewChannels();
+    renderChannelsTab();
+  }
+
   function renderOverviewChannels() {
-    const channels = getChannels();
+    const rawChannels = getChannels();
     if (state.dashboardLoading) {
       if (state.sig.overviewChannels === "loading") return;
       state.sig.overviewChannels = "loading";
       $("overview-ch-meta").textContent = "Syncing";
-      renderChannelRows($("overview-channels-body"), channels, false);
+      renderChannelRows($("overview-channels-body"), rawChannels, false);
       return;
     }
     const slots = resolveWatchSlots();
+    const channels = sortChannels(rawChannels, slots);
     const live = channels.filter((c) => c.live).length;
     const sig = JSON.stringify([
       live,
+      state.chSort.key,
+      state.chSort.dir,
       channels.map((c) => [c.login, c.live, c.game, c.dropActive, c.dropPct, c.pts24h, c.balance, c.status]),
       slots.map((s) => [s.active, s.login, s.stalled])
     ]);
@@ -2725,7 +2844,7 @@
 
     const channels = getChannels();
     const q = state.chSearch.trim().toLowerCase();
-    const list = channels.filter((c) => {
+    const filtered = channels.filter((c) => {
       if (state.chFilter === "live" && !c.live) return false;
       if (state.chFilter === "drops" && !c.dropActive) return false;
       if (state.chFilter === "offline" && c.live) return false;
@@ -2736,12 +2855,13 @@
     if (state.dashboardLoading) {
       if (state.sig.channels === "loading") return;
       state.sig.channels = "loading";
-      $("channels-summary").textContent = `${list.length} of ${plural(channels.length, "channel", "channels")}`;
-      renderChannelRows($("channels-table-body"), list, true);
+      $("channels-summary").textContent = `${filtered.length} of ${plural(channels.length, "channel", "channels")}`;
+      renderChannelRows($("channels-table-body"), filtered, true);
       return;
     }
 
     const slots = resolveWatchSlots();
+    const list = sortChannels(filtered, slots);
     const pins = getSlotPins();
     const cfg = state.config || {};
     const expandedOv = state.expandedChannel
@@ -2760,6 +2880,8 @@
       state.configUnavailable,
       state.chFilter,
       state.chSearch,
+      state.chSort.key,
+      state.chSort.dir,
       state.expandedChannel,
       pins,
       slots.map((s) => [s.active, s.login, s.stalled]),
@@ -5064,6 +5186,13 @@
       renderChannelsTab();
     });
   });
+
+  document.querySelectorAll("[data-ch-sort]").forEach((b) => {
+    b.addEventListener("click", () => {
+      cycleChannelSort(b.dataset.chSort);
+    });
+  });
+  syncChannelSortHeaders();
 
   $("channel-search").addEventListener("input", (e) => {
     state.chSearch = e.target.value;
