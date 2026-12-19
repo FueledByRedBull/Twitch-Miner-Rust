@@ -35,7 +35,7 @@ impl WebBackend for MockBackend {
         serde_json::json!({
             "schema_version": 6,
             "state": "ready",
-            "version": "0.5.0",
+            "version": "0.5.1",
             "tasks": []
         })
     }
@@ -413,7 +413,7 @@ impl WebBackend for RichMockBackend {
         serde_json::json!({
             "schema_version": 6,
             "state": "ready",
-            "version": "0.5.0",
+            "version": "0.5.1",
             "tasks": []
         })
     }
@@ -594,7 +594,7 @@ async fn v05_endpoints_origin_csrf_body_limits_and_validation() {
     assert_eq!(dash.status(), reqwest::StatusCode::OK);
     let dash_json: serde_json::Value = dash.json().await.unwrap();
     assert_eq!(dash_json["dashboard"]["host"]["hostname"], "pi-test");
-    assert_eq!(dash_json["dashboard"]["status"]["version"], "0.5.0");
+    assert_eq!(dash_json["dashboard"]["status"]["version"], "0.5.1");
 
     // GET /api/earnings?range=7d
     let earn = client

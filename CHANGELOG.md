@@ -1,6 +1,22 @@
 # Changelog
 
-## 0.5.0 - Unreleased
+## 0.5.1 - Unreleased
+
+- Web UI earnings chart timestamps now render in the browser's local time zone
+  using `ts_unix`, and `EarningsSeries` exposes `bucket_seconds` so the
+  in-progress trailing bucket is drawn separately (dashed connector and hollow
+  marker in Area mode, reduced-opacity dashed bar in Bars mode) with elapsed
+  duration shown on hover.
+- Both Overview and Channels tables now support sorting across all six columns
+  (`Channel`, `Slot / State`, `Game`, `Drop`, `24h Pts`, `Balance`) with smart
+  default directions, empty values pinned to the bottom, a third-click reset to
+  configured order, `aria-sort` accessibility attributes, cross-tab sync, and
+  `localStorage` persistence.
+- Dependency updates: `tokio` 1.54.2, `hyper-util` 0.1.22, `http` 1.6.0,
+  `tracing` 0.1.45, and `tracing-subscriber` 0.3.24 (plus matching `/fuzz`
+  updates and `taiki-e/install-action` 2.91.1).
+
+## 0.5.0 - 2026-12-19
 
 - The opt-in local Web UI (`web_ui`) now starts immediately on boot even before
   Twitch authentication. When `web_ui.enabled` is `true`, `username` can be left
