@@ -241,7 +241,7 @@ impl SingleHarness {
                 "state": "ready",
                 "started_at_unix": now_unix.saturating_sub(3600),
                 "heartbeat_at_unix": now_unix,
-                "version": "0.5.0",
+                "version": "0.5.1",
                 "tasks": [],
                 "counters": {
                     "claims": 2,

@@ -16,21 +16,21 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tm-auth = { path = "../tm-auth", version = "0.5.0" }
-tm-config = { path = "../tm-config", version = "0.5.0" }
-tm-domain = { path = "../tm-domain", version = "0.5.0" }
-tm-fs = { path = "../tm-fs", version = "0.5.0" }
-tm-irc = { path = "../tm-irc", version = "0.5.0" }
-tm-net = { path = "../tm-net", version = "0.5.0" }
-tm-observability = { path = "../tm-observability", version = "0.5.0" }
-tm-pubsub = { path = "../tm-pubsub", version = "0.5.0" }
-tm-runtime = { path = "../tm-runtime", version = "0.5.0" }
-tm-twitch = { path = "../tm-twitch", version = "0.5.0" }
-tm-web = { path = "../tm-web", version = "0.5.0" }
+tm-auth = { path = "../tm-auth", version = "0.5.1" }
+tm-config = { path = "../tm-config", version = "0.5.1" }
+tm-domain = { path = "../tm-domain", version = "0.5.1" }
+tm-fs = { path = "../tm-fs", version = "0.5.1" }
+tm-irc = { path = "../tm-irc", version = "0.5.1" }
+tm-net = { path = "../tm-net", version = "0.5.1" }
+tm-observability = { path = "../tm-observability", version = "0.5.1" }
+tm-pubsub = { path = "../tm-pubsub", version = "0.5.1" }
+tm-runtime = { path = "../tm-runtime", version = "0.5.1" }
+tm-twitch = { path = "../tm-twitch", version = "0.5.1" }
+tm-web = { path = "../tm-web", version = "0.5.1" }
 
 [dev-dependencies]
 tempfile = "3.23.0"
-tm-testkit = { path = "../tm-testkit", version = "0.5.0" }
+tm-testkit = { path = "../tm-testkit", version = "0.5.1" }
 
 [lints]
 workspace = true

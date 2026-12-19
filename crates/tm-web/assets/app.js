@@ -52,6 +52,43 @@
   const nowUnix = () => Math.floor(Date.now() / 1000);
 
   const SELECTED_ACCOUNT_STORAGE_KEY = "tm-selected-account";
+  const CH_SORT_STORAGE_KEY = "tm-channels-sort";
+  const CH_SORT_DEFAULTS = {
+    login: "asc",
+    state: "asc",
+    game: "asc",
+    drop: "desc",
+    pts24h: "desc",
+    balance: "desc"
+  };
+
+  function loadChannelSort() {
+    try {
+      const raw = window.localStorage.getItem(CH_SORT_STORAGE_KEY);
+      if (!raw) return { key: null, dir: null };
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.key === "string" &&
+        Object.prototype.hasOwnProperty.call(CH_SORT_DEFAULTS, parsed.key) &&
+        (parsed.dir === "asc" || parsed.dir === "desc")
+      ) {
+        return { key: parsed.key, dir: parsed.dir };
+      }
+    } catch (_) {}
+    return { key: null, dir: null };
+  }
+
+  function saveChannelSort(sort) {
+    try {
+      if (sort && sort.key && sort.dir) {
+        window.localStorage.setItem(CH_SORT_STORAGE_KEY, JSON.stringify({ key: sort.key, dir: sort.dir }));
+      } else {
+        window.localStorage.removeItem(CH_SORT_STORAGE_KEY);
+      }
+    } catch (_) {}
+  }
 
   function loadStoredAccount() {
     try {
@@ -107,6 +144,7 @@
     activeIdx: -1,
     chFilter: "all",
     chSearch: "",
+    chSort: loadChannelSort(),
     expandedChannel: null,
     cfgSub: "drops",
     showConfigKeys: false,
@@ -1803,24 +1841,117 @@
     }
   }
 
+  const RANGE_BUCKET_SECS = {
+    "1h": 600,
+    "24h": 7200,
+    "7d": 86400,
+    "30d": 172800
+  };
+  const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const pad2 = (n) => String(n).padStart(2, "0");
+
+  function extractBucketTs(b) {
+    if (!b || typeof b !== "object") return NaN;
+    const raw = b.ts_unix ?? b.ts ?? b.timestamp_unix;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : NaN;
+  }
+
+  function inferBucketSecs(raw, list, range) {
+    if (typeof raw.bucket_seconds === "number" && Number.isFinite(raw.bucket_seconds) && raw.bucket_seconds > 0) {
+      return raw.bucket_seconds;
+    }
+    if (list.length >= 2) {
+      const t0 = extractBucketTs(list[0]);
+      const t1 = extractBucketTs(list[1]);
+      if (Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0) {
+        return t1 - t0;
+      }
+    }
+    return RANGE_BUCKET_SECS[range] || 0;
+  }
+
+  function formatBucketLabel(tsUnix, range, bucketSecs, fallbackLabel) {
+    if (!Number.isFinite(tsUnix)) {
+      return fallbackLabel ? String(fallbackLabel) : "";
+    }
+    if (range === "7d") {
+      const mid = tsUnix + Math.floor((bucketSecs > 0 ? bucketSecs : 86400) / 2);
+      return WEEKDAYS_SHORT[new Date(mid * 1000).getDay()];
+    }
+    if (range === "30d") {
+      const d = new Date((tsUnix + 43200) * 1000);
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    }
+    const d = new Date(tsUnix * 1000);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function fmtBucketSpan(secs, isElapsed) {
+    if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) return "";
+    if (secs < 60) {
+      return isElapsed ? "<1m" : `${Math.round(secs)}s`;
+    }
+    const totalMins = Math.floor(secs / 60);
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    if (h === 0) return `${m}m`;
+    if (m === 0) return `${h}h`;
+    return `${h}h ${m}m`;
+  }
+
+  function fmtBucketProgress(elapsedSecs, bucketSecs) {
+    if (
+      typeof bucketSecs !== "number" || !Number.isFinite(bucketSecs) || bucketSecs <= 0 ||
+      typeof elapsedSecs !== "number" || !Number.isFinite(elapsedSecs) || elapsedSecs < 0
+    ) {
+      return "";
+    }
+    return `${fmtBucketSpan(elapsedSecs, true)}/${fmtBucketSpan(bucketSecs, false)}`;
+  }
+
   function normalizeBuckets(raw) {
     if (!raw || typeof raw !== "object") return [];
     const list = Array.isArray(raw.buckets) ? raw.buckets
       : Array.isArray(raw.series) ? raw.series
       : Array.isArray(raw.points) ? raw.points
       : [];
-    return list.map((b) => {
-      const watch = Number(b.watch || 0);
-      const claim = Number(b.claim || 0);
-      const streak = Number(b.streak || 0);
-      const raid = Number(b.raid || 0);
-      const other = Number(b.other || 0);
+    const range = (typeof raw.range === "string" && raw.range) ? raw.range : state.range;
+    const bucketSecs = inferBucketSecs(raw, list, range);
+    const nowTs = typeof raw.to_unix === "number" && Number.isFinite(raw.to_unix) && raw.to_unix > 0
+      ? raw.to_unix - 1
+      : nowUnix();
+
+    return list.map((b, i) => {
+      const item = b && typeof b === "object" ? b : {};
+      const watch = Number(item.watch || 0);
+      const claim = Number(item.claim || 0);
+      const streak = Number(item.streak || 0);
+      const raid = Number(item.raid || 0);
+      const other = Number(item.other || 0);
       const sum = watch + claim + streak + raid + other;
-      const total = typeof b.total === "number" ? Math.max(b.total, sum) : sum;
-      const label = b.label
-        ? String(b.label)
-        : (typeof (b.ts ?? b.timestamp_unix) === "number" ? fmtClock(b.ts ?? b.timestamp_unix) : "");
-      return { label, watch, claim, streak, raid, other, total };
+      const total = typeof item.total === "number" && Number.isFinite(item.total)
+        ? Math.max(item.total, sum)
+        : sum;
+      const tsUnix = extractBucketTs(item);
+      const validTs = Number.isFinite(tsUnix);
+      const label = formatBucketLabel(tsUnix, range, bucketSecs, item.label);
+      const inProgress = i === list.length - 1 && validTs && bucketSecs > 0 && nowTs >= tsUnix && nowTs < tsUnix + bucketSecs;
+      const elapsedSecs = inProgress
+        ? Math.max(0, Math.min(bucketSecs, nowTs - tsUnix))
+        : bucketSecs;
+      return {
+        label,
+        tsUnix: validTs ? tsUnix : null,
+        watch,
+        claim,
+        streak,
+        raid,
+        other,
+        total,
+        inProgress,
+        elapsedSecs,
+        bucketSecs
+      };
     });
   }
 
@@ -1954,7 +2085,9 @@
         return;
       }
       const p = series[idx];
-      out.appendChild(el("span", "chart-readout-head", `${p.label}  ${numFmt.format(p.total)} pts`));
+      const prog = p.inProgress ? fmtBucketProgress(p.elapsedSecs, p.bucketSecs) : "";
+      const headSuffix = p.inProgress ? (prog ? ` (in progress \u00b7 ${prog})` : " (in progress)") : "";
+      out.appendChild(el("span", "chart-readout-head", `${p.label}${headSuffix}  ${numFmt.format(p.total)} pts`));
       const parts = [`Watch ${numFmt.format(p.watch)}`, `Claims ${numFmt.format(p.claim)}`];
       if (p.streak) parts.push(`Streaks ${numFmt.format(p.streak)}`);
       if (p.raid) parts.push(`Raids ${numFmt.format(p.raid)}`);
@@ -2017,6 +2150,9 @@
       return (len - 1 - i) >= stride;
     };
 
+    const colAriaLabel = (pt) =>
+      `${pt.label}${pt.inProgress ? " (in progress)" : ""}: ${numFmt.format(pt.total)} points`;
+
     const dataLayer = svgEl("g");
 
     if (state.chartStyle === "area") {
@@ -2027,33 +2163,77 @@
       const watchPts = series.map((p, i) => ({ x: xAt(i), y: yAt(p.watch) }));
       const bonusPts = series.map((p, i) => ({ x: xAt(i), y: yAt(p.streak + p.raid) }));
 
-      const lineD = smoothPath(totalPts, padT, baseY);
-      const areaD = `${lineD} L ${totalPts[totalPts.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${totalPts[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`;
+      const hasPartialTail = series.length > 0 && series[series.length - 1].inProgress;
+      const completedCount = hasPartialTail ? series.length - 1 : series.length;
 
-      dataLayer.appendChild(svgEl("path", { d: areaD, fill: "url(#areaGradTotal)" }));
-      dataLayer.appendChild(svgEl("path", {
-        d: smoothPath(watchPts, padT, baseY),
-        fill: "none",
-        stroke: "var(--ch-claim)",
-        "stroke-width": "1.2",
-        "stroke-dasharray": "3 3",
-        opacity: "0.8"
-      }));
+      if (completedCount >= 2) {
+        const compSeries = series.slice(0, completedCount);
+        const compTotal = totalPts.slice(0, completedCount);
+        const compWatch = watchPts.slice(0, completedCount);
+        const compBonus = bonusPts.slice(0, completedCount);
 
-      if (series.some((p) => p.streak + p.raid > 0)) {
-        const bLine = smoothPath(bonusPts, padT, baseY);
+        const lineD = smoothPath(compTotal, padT, baseY);
+        const areaD = `${lineD} L ${compTotal[compTotal.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${compTotal[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`;
+
+        dataLayer.appendChild(svgEl("path", { d: areaD, fill: "url(#areaGradTotal)" }));
         dataLayer.appendChild(svgEl("path", {
-          d: `${bLine} L ${bonusPts[bonusPts.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${bonusPts[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`,
-          fill: "url(#areaGradStreak)"
+          d: smoothPath(compWatch, padT, baseY),
+          fill: "none",
+          stroke: "var(--ch-claim)",
+          "stroke-width": "1.2",
+          "stroke-dasharray": "3 3",
+          opacity: "0.8"
         }));
+
+        if (compSeries.some((p) => p.streak + p.raid > 0)) {
+          const bLine = smoothPath(compBonus, padT, baseY);
+          dataLayer.appendChild(svgEl("path", {
+            d: `${bLine} L ${compBonus[compBonus.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${compBonus[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`,
+            fill: "url(#areaGradStreak)"
+          }));
+          dataLayer.appendChild(svgEl("path", {
+            d: bLine, fill: "none", stroke: "var(--ch-streak)", "stroke-width": "1.35"
+          }));
+        }
+
         dataLayer.appendChild(svgEl("path", {
-          d: bLine, fill: "none", stroke: "var(--ch-streak)", "stroke-width": "1.35"
+          d: lineD, fill: "none", stroke: "var(--ch-total)", "stroke-width": "1.9", "stroke-linecap": "round"
+        }));
+      } else if (completedCount === 1) {
+        dataLayer.appendChild(svgEl("circle", {
+          cx: totalPts[0].x.toFixed(1),
+          cy: totalPts[0].y.toFixed(1),
+          r: "3",
+          fill: "var(--ch-total)"
         }));
       }
 
-      dataLayer.appendChild(svgEl("path", {
-        d: lineD, fill: "none", stroke: "var(--ch-total)", "stroke-width": "1.9", "stroke-linecap": "round"
-      }));
+      if (hasPartialTail) {
+        const tailPt = totalPts[series.length - 1];
+        if (completedCount >= 1) {
+          const anchorPt = totalPts[completedCount - 1];
+          dataLayer.appendChild(svgEl("path", {
+            d: `M ${anchorPt.x.toFixed(1)} ${anchorPt.y.toFixed(1)} L ${tailPt.x.toFixed(1)} ${tailPt.y.toFixed(1)}`,
+            fill: "none",
+            stroke: "var(--ch-total)",
+            "stroke-width": "1.6",
+            "stroke-dasharray": "4 4",
+            opacity: "0.55",
+            "stroke-linecap": "round"
+          }));
+        }
+        dataLayer.appendChild(svgEl("circle", {
+          cx: tailPt.x.toFixed(1),
+          cy: tailPt.y.toFixed(1),
+          r: "3.2",
+          fill: "var(--well)",
+          stroke: "var(--ch-total)",
+          "stroke-width": "1.6",
+          opacity: "0.85",
+          class: "chart-live-dot"
+        }));
+      }
+
       svg.appendChild(dataLayer);
       svg.appendChild(crosshair);
 
@@ -2086,13 +2266,15 @@
           class: "chart-pt-col",
           tabindex: "0",
           role: "button",
-          "aria-label": `${pt.label}: ${numFmt.format(pt.total)} points`
+          "aria-label": colAriaLabel(pt)
         });
+        const hitLeft = Math.max(padL, cx - stepW / 2);
+        const hitRight = Math.min(W - padR, cx + stepW / 2);
         col.appendChild(svgEl("rect", {
           class: "chart-bar-hit",
-          x: Math.max(padL, cx - stepW / 2).toFixed(1),
+          x: hitLeft.toFixed(1),
           y: padT,
-          width: stepW.toFixed(1),
+          width: Math.max(1, hitRight - hitLeft).toFixed(1),
           height: plotH,
           fill: "transparent"
         }));
@@ -2100,7 +2282,7 @@
           const xl = svgEl("text", {
             x: cx.toFixed(1),
             y: H - 4,
-            "text-anchor": i === 0 ? "start" : i === series.length - 1 ? "end" : "middle",
+            "text-anchor": series.length === 1 ? "middle" : i === 0 ? "start" : i === series.length - 1 ? "end" : "middle",
             class: "chart-axis"
           });
           xl.textContent = pt.label;
@@ -2130,7 +2312,7 @@
           class: "chart-pt-col",
           tabindex: "0",
           role: "button",
-          "aria-label": `${pt.label}: ${numFmt.format(pt.total)} points`
+          "aria-label": colAriaLabel(pt)
         });
         col.appendChild(svgEl("rect", {
           class: "chart-bar-hit",
@@ -2155,16 +2337,34 @@
           const gap = idx > 0 ? 1 : 0;
           const drawH = Math.max(1.5, h - gap);
           const yTop = yCursor - h;
-          col.appendChild(svgEl("rect", {
+          const segAttrs = {
             x: bx.toFixed(1),
             y: yTop.toFixed(1),
             width: barW.toFixed(1),
             height: drawH.toFixed(1),
             rx: idx === segs.length - 1 ? "2" : "0",
             fill: seg.fill
-          }));
+          };
+          if (pt.inProgress) segAttrs.opacity = "0.65";
+          col.appendChild(svgEl("rect", segAttrs));
           yCursor = yTop;
         });
+
+        if (pt.inProgress) {
+          const outlineH = segs.length > 0 ? Math.max(6, baseY - yCursor) : 6;
+          col.appendChild(svgEl("rect", {
+            x: bx.toFixed(1),
+            y: (baseY - outlineH).toFixed(1),
+            width: barW.toFixed(1),
+            height: outlineH.toFixed(1),
+            rx: "2",
+            fill: "none",
+            stroke: "var(--border-strong)",
+            "stroke-width": "1.2",
+            "stroke-dasharray": "3 2",
+            class: "chart-bar-partial"
+          }));
+        }
 
         if (shouldShowLabel(i, series.length, stride)) {
           const xl = svgEl("text", {
@@ -2194,6 +2394,11 @@
         crosshair.classList.remove("is-on");
         setReadout(-1);
       });
+      if (state.activeIdx >= 0 && state.activeIdx < series.length) {
+        const activeCx = padL + state.activeIdx * step + step / 2;
+        crosshair.style.transform = `translate3d(${activeCx.toFixed(1)}px, 0, 0)`;
+        crosshair.classList.add("is-on");
+      }
     }
 
     well.appendChild(svg);
@@ -2536,19 +2741,105 @@
     }
   }
 
+  function channelStateRank(c, slots) {
+    const idx = slots.findIndex((s) => s.active && s.login === c.login);
+    if (idx === 0) return 0;
+    if (idx === 1) return 1;
+    if (c.live) return 2;
+    return 3;
+  }
+
+  function compareChannels(a, b, key, dir, slots) {
+    const dirSign = dir === "asc" ? 1 : -1;
+    if (key === "login") {
+      return a.login.toLowerCase().localeCompare(b.login.toLowerCase()) * dirSign;
+    }
+    if (key === "state") {
+      return (channelStateRank(a, slots) - channelStateRank(b, slots)) * dirSign;
+    }
+    if (key === "game") {
+      const ga = (a.game || "").trim();
+      const gb = (b.game || "").trim();
+      if (!ga && !gb) return 0;
+      if (!ga) return 1;
+      if (!gb) return -1;
+      return ga.toLowerCase().localeCompare(gb.toLowerCase()) * dirSign;
+    }
+    if (key === "drop") {
+      const ha = Boolean(a.dropActive) && typeof a.dropPct === "number" && Number.isFinite(a.dropPct);
+      const hb = Boolean(b.dropActive) && typeof b.dropPct === "number" && Number.isFinite(b.dropPct);
+      if (!ha && !hb) return 0;
+      if (!ha) return 1;
+      if (!hb) return -1;
+      return (a.dropPct - b.dropPct) * dirSign;
+    }
+    if (key === "pts24h") {
+      const va = Number.isFinite(a.pts24h) ? a.pts24h : 0;
+      const vb = Number.isFinite(b.pts24h) ? b.pts24h : 0;
+      return (va - vb) * dirSign;
+    }
+    if (key === "balance") {
+      const va = Number.isFinite(a.balance) ? a.balance : 0;
+      const vb = Number.isFinite(b.balance) ? b.balance : 0;
+      return (va - vb) * dirSign;
+    }
+    return 0;
+  }
+
+  function sortChannels(list, slots) {
+    const { key, dir } = state.chSort;
+    if (!key || !dir) return list;
+    return list
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => compareChannels(a.item, b.item, key, dir, slots) || (a.idx - b.idx))
+      .map((entry) => entry.item);
+  }
+
+  function syncChannelSortHeaders() {
+    const { key, dir } = state.chSort;
+    document.querySelectorAll("[data-ch-sort]").forEach((btn) => {
+      const th = btn.closest("th");
+      if (!th) return;
+      if (key && btn.dataset.chSort === key) {
+        th.setAttribute("aria-sort", dir === "asc" ? "ascending" : "descending");
+      } else {
+        th.setAttribute("aria-sort", "none");
+      }
+    });
+  }
+
+  function cycleChannelSort(key) {
+    if (typeof key !== "string" || !Object.prototype.hasOwnProperty.call(CH_SORT_DEFAULTS, key)) return;
+    const defaultDir = CH_SORT_DEFAULTS[key];
+    if (state.chSort.key !== key) {
+      state.chSort = { key, dir: defaultDir };
+    } else if (state.chSort.dir === defaultDir) {
+      state.chSort = { key, dir: defaultDir === "asc" ? "desc" : "asc" };
+    } else {
+      state.chSort = { key: null, dir: null };
+    }
+    saveChannelSort(state.chSort);
+    syncChannelSortHeaders();
+    renderOverviewChannels();
+    renderChannelsTab();
+  }
+
   function renderOverviewChannels() {
-    const channels = getChannels();
+    const rawChannels = getChannels();
     if (state.dashboardLoading) {
       if (state.sig.overviewChannels === "loading") return;
       state.sig.overviewChannels = "loading";
       $("overview-ch-meta").textContent = "Syncing";
-      renderChannelRows($("overview-channels-body"), channels, false);
+      renderChannelRows($("overview-channels-body"), rawChannels, false);
       return;
     }
     const slots = resolveWatchSlots();
+    const channels = sortChannels(rawChannels, slots);
     const live = channels.filter((c) => c.live).length;
     const sig = JSON.stringify([
       live,
+      state.chSort.key,
+      state.chSort.dir,
       channels.map((c) => [c.login, c.live, c.game, c.dropActive, c.dropPct, c.pts24h, c.balance, c.status]),
       slots.map((s) => [s.active, s.login, s.stalled])
     ]);
@@ -2567,7 +2858,7 @@
 
     const channels = getChannels();
     const q = state.chSearch.trim().toLowerCase();
-    const list = channels.filter((c) => {
+    const filtered = channels.filter((c) => {
       if (state.chFilter === "live" && !c.live) return false;
       if (state.chFilter === "drops" && !c.dropActive) return false;
       if (state.chFilter === "offline" && c.live) return false;
@@ -2578,12 +2869,13 @@
     if (state.dashboardLoading) {
       if (state.sig.channels === "loading") return;
       state.sig.channels = "loading";
-      $("channels-summary").textContent = `${list.length} of ${plural(channels.length, "channel", "channels")}`;
-      renderChannelRows($("channels-table-body"), list, true);
+      $("channels-summary").textContent = `${filtered.length} of ${plural(channels.length, "channel", "channels")}`;
+      renderChannelRows($("channels-table-body"), filtered, true);
       return;
     }
 
     const slots = resolveWatchSlots();
+    const list = sortChannels(filtered, slots);
     const pins = getSlotPins();
     const cfg = state.config || {};
     const expandedOv = state.expandedChannel
@@ -2602,6 +2894,8 @@
       state.configUnavailable,
       state.chFilter,
       state.chSearch,
+      state.chSort.key,
+      state.chSort.dir,
       state.expandedChannel,
       pins,
       slots.map((s) => [s.active, s.login, s.stalled]),
@@ -3640,6 +3934,7 @@
     state.selectedAccount = nextId;
     saveStoredAccount(nextId);
     state.expandedChannel = null;
+    state.activeIdx = -1;
     state.pendingRemovedLogins.clear();
     state.events = [];
     state.receivedDashboardEvent = false;
@@ -4120,6 +4415,7 @@
     }
     state.setupRequired = false;
     state.expandedChannel = null;
+    state.activeIdx = -1;
     state.pendingRemovedLogins.clear();
     state.events = [];
     state.receivedDashboardEvent = false;
@@ -4906,6 +5202,13 @@
       renderChannelsTab();
     });
   });
+
+  document.querySelectorAll("[data-ch-sort]").forEach((b) => {
+    b.addEventListener("click", () => {
+      cycleChannelSort(b.dataset.chSort);
+    });
+  });
+  syncChannelSortHeaders();
 
   $("channel-search").addEventListener("input", (e) => {
     state.chSearch = e.target.value;

@@ -411,6 +411,7 @@ pub(crate) struct EarningsBucket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct EarningsSeries {
     pub(crate) range: String,
+    pub(crate) bucket_seconds: u64,
     pub(crate) from_unix: u64,
     pub(crate) to_unix: u64,
     pub(crate) total_points: i64,
@@ -546,6 +547,7 @@ pub(crate) fn earnings_series(
 
     Ok(EarningsSeries {
         range: range.to_string(),
+        bucket_seconds: bucket_secs,
         from_unix,
         to_unix,
         total_points,
