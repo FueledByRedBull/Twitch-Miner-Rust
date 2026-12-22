@@ -896,6 +896,49 @@ mod tests {
     }
 
     #[test]
+    fn config_fallback_handles_io_operation_permission_denied() {
+        let requested_dir = unique_temp_dir();
+        let fallback_dir = unique_temp_dir();
+        fs::create_dir_all(&requested_dir).unwrap();
+
+        let requested_paths = AppPaths {
+            work_dir: requested_dir.clone(),
+            config_path: requested_dir.join("config.json"),
+        };
+        let loaded = load_config_with_fallback_using(
+            &requested_paths,
+            false,
+            || Some(fallback_dir.clone()),
+            |path| {
+                if path == requested_paths.config_path {
+                    return Err(ConfigError::io_operation(
+                        "setting private permissions (0600) on config file",
+                        path,
+                        io::Error::new(io::ErrorKind::PermissionDenied, "operation not permitted"),
+                    ));
+                }
+                if path == fallback_dir.join("config.json") {
+                    return Ok(ConfigFile {
+                        username: String::from("tester"),
+                        ..ConfigFile::default()
+                    });
+                }
+                panic!("unexpected config path: {}", path.display());
+            },
+        )
+        .unwrap();
+
+        assert_eq!(loaded.active_paths.work_dir, fallback_dir);
+        assert_eq!(
+            loaded.active_paths.config_path,
+            fallback_dir.join("config.json")
+        );
+
+        fs::remove_dir_all(&requested_dir).unwrap();
+        fs::remove_dir_all(&fallback_dir).unwrap();
+    }
+
+    #[test]
     fn canary_config_preview_does_not_persist_migration() {
         let requested_dir = unique_temp_dir();
         fs::create_dir_all(&requested_dir).unwrap();

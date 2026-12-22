@@ -44,14 +44,57 @@ pub use web_edit::{
     SecretFlags,
 };
 
+const SET_PRIVATE_PERMISSIONS_OP: &str = "setting private permissions (0600) on config file";
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("invalid config: {0}")]
     InvalidConfig(#[from] serde_json::Error),
     #[error("config io error: {0}")]
     Io(#[from] io::Error),
+    #[error("{}", format_config_io_error(.operation, .path, .source))]
+    IoOperation {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("config validation failed: {0}")]
     Validation(String),
+}
+
+impl ConfigError {
+    /// Attaches the failing operation and path to an underlying I/O error.
+    #[must_use]
+    pub fn io_operation(operation: &'static str, path: &Path, source: io::Error) -> Self {
+        Self::IoOperation {
+            operation,
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
+    /// Returns the underlying [`io::Error`] for I/O config failures.
+    #[must_use]
+    pub fn io_error(&self) -> Option<&io::Error> {
+        match self {
+            Self::Io(error) | Self::IoOperation { source: error, .. } => Some(error),
+            Self::InvalidConfig(_) | Self::Validation(_) => None,
+        }
+    }
+}
+
+fn format_config_io_error(operation: &str, path: &Path, source: &io::Error) -> String {
+    if operation == SET_PRIVATE_PERMISSIONS_OP && source.kind() == io::ErrorKind::PermissionDenied {
+        return format!(
+            "config io error while {operation} {}: {source} (check that the process or container user owns this file, e.g. UID 65532 in the default Docker image or the UID configured in Compose, and that the filesystem supports POSIX permissions)",
+            path.display()
+        );
+    }
+    format!(
+        "config io error while {operation} {}: {source}",
+        path.display()
+    )
 }
 
 pub const CONFIG_SCHEMA_VERSION: u64 = 1;
@@ -532,7 +575,13 @@ fn load_config(path: &Path, write_back: bool) -> Result<ConfigPreview, ConfigErr
             changed = true;
             Value::Object(Map::new())
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(ConfigError::io_operation(
+                "reading config file",
+                path,
+                error,
+            ))
+        }
     };
 
     if !value.is_object() {
@@ -584,7 +633,8 @@ fn load_config(path: &Path, write_back: bool) -> Result<ConfigPreview, ConfigErr
         ensure_streamer_override_defaults(&mut value, &bet_defaults, &filter_condition_defaults);
 
     if write_back && existed {
-        set_private_config_permissions(path)?;
+        set_private_config_permissions(path)
+            .map_err(|error| ConfigError::io_operation(SET_PRIVATE_PERMISSIONS_OP, path, error))?;
     }
     if changed && write_back {
         write_config_with_backup(path, &serde_json::to_vec_pretty(&value)?)?;
@@ -1453,18 +1503,25 @@ pub(crate) fn validate_raw_config_value(value: &Value) -> Result<(), ConfigError
     Ok(())
 }
 
-pub(crate) fn write_config_with_backup(path: &Path, payload: &[u8]) -> io::Result<()> {
+pub(crate) fn write_config_with_backup(path: &Path, payload: &[u8]) -> Result<(), ConfigError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|error| {
+            ConfigError::io_operation("creating config directory", parent, error)
+        })?;
     }
     if path.is_file() {
         let backup = config_backup_path(path);
-        tm_fs::write_private_atomic(&backup, &fs::read(path)?, tm_fs::Durability::File)?;
+        let existing = fs::read(path).map_err(|error| {
+            ConfigError::io_operation("reading config file for backup", path, error)
+        })?;
+        tm_fs::write_private_atomic(&backup, &existing, tm_fs::Durability::File)
+            .map_err(|error| ConfigError::io_operation("writing config backup", &backup, error))?;
     }
     atomic_write(path, payload)
+        .map_err(|error| ConfigError::io_operation("writing config file", path, error))
 }
 
 fn config_backup_path(path: &Path) -> PathBuf {

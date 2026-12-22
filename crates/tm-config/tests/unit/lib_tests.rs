@@ -2850,3 +2850,57 @@ fn apply_redacted_config_update_enforces_ssrf_on_changes_and_preserves_existing_
         ProxySetting::from_setting("socks5h://proxy.example.com:1080")
     );
 }
+
+#[test]
+fn config_io_operation_includes_path_operation_and_permission_hint() {
+    let path = PathBuf::from("/data/config.json");
+    let eperm = io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Operation not permitted (os error 1)",
+    );
+    let chmod_err = ConfigError::io_operation(SET_PRIVATE_PERMISSIONS_OP, &path, eperm);
+    let rendered = chmod_err.to_string();
+    assert!(rendered.contains(SET_PRIVATE_PERMISSIONS_OP), "{rendered}");
+    assert!(rendered.contains("/data/config.json"), "{rendered}");
+    assert!(rendered.contains("UID 65532"), "{rendered}");
+    assert!(rendered.contains("POSIX permissions"), "{rendered}");
+    assert_eq!(
+        chmod_err.io_error().map(io::Error::kind),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+
+    let read_err = ConfigError::io_operation(
+        "reading config file",
+        &path,
+        io::Error::new(io::ErrorKind::NotFound, "missing"),
+    );
+    let read_rendered = read_err.to_string();
+    assert!(
+        read_rendered.contains("reading config file"),
+        "{read_rendered}"
+    );
+    assert!(
+        read_rendered.contains("/data/config.json"),
+        "{read_rendered}"
+    );
+    assert!(!read_rendered.contains("UID 65532"), "{read_rendered}");
+    assert_eq!(
+        read_err.io_error().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound)
+    );
+}
+
+#[test]
+fn load_or_create_config_reports_operation_and_path_on_read_io_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err =
+        load_or_create_config(dir.path()).expect_err("reading a directory as config must fail");
+    assert!(matches!(err, ConfigError::IoOperation { .. }), "{err:?}");
+    let rendered = err.to_string();
+    assert!(rendered.contains("reading config file"), "{rendered}");
+    assert!(
+        rendered.contains(&dir.path().display().to_string()),
+        "{rendered}"
+    );
+    assert!(err.io_error().is_some());
+}

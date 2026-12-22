@@ -54,12 +54,20 @@ Compose. `docker exec ... sh` or `bash` cannot work, so use logs, the mounted
 
 ### Permissions on Linux
 
-The Compose files run the container as a non-root UID/GID (`1000:1000` by
-default in `docker-compose.yml`; the published bind-mount example pins the host
-user). The mounted data directory and any existing cookie and log files must be
-writable by that user. When moving from an older image that ran as root, a
-one-time `chown` of the existing `config.json`, `cookies/`, and `log/` is
-usually needed before the container can reuse saved cookies.
+The raw image defaults to non-root user `65532:65532` (for bare `docker run`),
+while the shipped Compose files override `user` to `${UID:-1000}:${GID:-1000}`
+with `cap_drop: [ALL]`. The mounted `/data` directory and any existing
+`config.json`, `cookies/`, and `log/` files must be owned by and writable by
+whichever UID the container runs as.
+
+On startup, the miner enforces `0600` permissions on `/data/config.json`. If
+the container logs `Operation not permitted (os error 1)` while setting private
+permissions, the file is usually owned by a different UID than the container
+process (or sits on a filesystem such as FAT32, exFAT, NTFS, or SMB/CIFS that
+rejects `chmod`). Match the UID by either passing `--user "$(id -u):$(id -g)"`
+(or setting `user:` in Compose) or running a one-time `chown` on the data
+directory (`65532:65532` for bare `docker run`, or `1000:1000` for the shipped
+Compose files).
 
 ### Stopping and restarting
 

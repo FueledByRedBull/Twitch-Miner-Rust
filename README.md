@@ -66,6 +66,11 @@ You need Docker with Compose and a Twitch account.
    docker compose up --build
    ```
 
+   On Linux, the shipped Compose files run as `${UID:-1000}:${GID:-1000}` while
+   bare `docker run` defaults to `65532:65532`. Make sure `./data` is owned by
+   the container UID; see
+   [Permissions on Linux](docs/operations.md#permissions-on-linux).
+
 4. On first start the log shows a device code. Open
    <https://www.twitch.tv/activate>, enter the code, and the miner saves your
    session to `data/cookies/<username>.json`. Later starts reuse it. If you

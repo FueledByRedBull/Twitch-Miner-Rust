@@ -94,7 +94,9 @@ where
                 active_paths: paths.clone(),
             })
         }
-        Err(ConfigError::Io(error)) if !has_override && should_fallback_to_user_config(&error) => {
+        Err(error)
+            if !has_override && error.io_error().is_some_and(should_fallback_to_user_config) =>
+        {
             let fallback_dir = fallback_dir().ok_or(error)?;
             std::fs::create_dir_all(&fallback_dir)?;
             let fallback_path = fallback_dir.join("config.json");
