@@ -1128,7 +1128,9 @@ fn describe_config_error(error: &tm_config::ConfigError, anonymize: bool) -> Str
             error.line(),
             error.column()
         ),
-        tm_config::ConfigError::Io(_) => String::from("the file could not be read"),
+        tm_config::ConfigError::Io(_) | tm_config::ConfigError::IoOperation { .. } => {
+            String::from("the file could not be read")
+        }
     }
 }
 

@@ -979,11 +979,15 @@ pub(crate) fn update_channel_override_for_target(
 fn load_disk_or_running_config(target: &AccountWebTarget<'_>) -> Result<ConfigFile, WebApiError> {
     match preview_config(target.config_path) {
         Ok(preview) => Ok(preview.config),
-        Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err)
+            if err
+                .io_error()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
+        {
             if let Some(running) = target.running_config {
                 Ok(running.clone())
             } else {
-                Err(map_config_error(ConfigError::Io(err)))
+                Err(map_config_error(err))
             }
         }
         Err(err) => Err(map_config_error(err)),
@@ -1018,7 +1022,7 @@ pub(crate) fn map_config_error(error: ConfigError) -> WebApiError {
     match error {
         ConfigError::InvalidConfig(err) => WebApiError::BadRequest(err.to_string()),
         ConfigError::Validation(msg) => WebApiError::BadRequest(msg),
-        ConfigError::Io(err) => {
+        ConfigError::Io(err) | ConfigError::IoOperation { source: err, .. } => {
             tracing::warn!(operation = "web-config", %err, "config storage I/O error");
             WebApiError::Internal(String::from("internal storage error"))
         }

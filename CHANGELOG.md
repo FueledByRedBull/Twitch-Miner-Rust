@@ -12,6 +12,11 @@
   default directions, empty values pinned to the bottom, a third-click reset to
   configured order, `aria-sort` accessibility attributes, cross-tab sync, and
   `localStorage` persistence.
+- Config I/O errors now include the failing operation and path, with an
+  ownership and POSIX permissions hint when `chmod 0600` fails with `EPERM`;
+  Unix permission checks skip no-op `chmod` calls when a file or directory
+  already has mode `0600`/`0700`, and the Docker docs now call out the image's
+  `65532:65532` default user versus Compose's `1000:1000`.
 - Dependency updates: `tokio` 1.54.2, `hyper-util` 0.1.22, `http` 1.6.0,
   `tracing` 0.1.45, and `tracing-subscriber` 0.3.24 (plus matching `/fuzz`
   updates and `taiki-e/install-action` 2.91.1).

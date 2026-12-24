@@ -100,3 +100,33 @@ fn private_open_append_and_permissions_work() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn set_private_permissions_tightens_mode_and_reports_missing_file() {
+    let dir = temp_dir("perms");
+    let file = dir.join("config.json");
+    fs::write(&file, b"{}").expect("write file");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("widen mode");
+    }
+
+    set_private_permissions(&file).expect("tighten permissions");
+    // Second call hits the already-0o600 fast path on Unix.
+    set_private_permissions(&file).expect("keep private permissions");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let missing = dir.join("does-not-exist.json");
+    let err = set_private_permissions(&missing).expect_err("missing file must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+    let _ = fs::remove_dir_all(&dir);
+}
