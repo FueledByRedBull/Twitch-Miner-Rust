@@ -635,6 +635,8 @@ pub(crate) struct InventoryCampaign {
     pub(crate) name: Option<String>,
     #[serde(rename = "displayName", default)]
     pub(crate) display_name: Option<String>,
+    #[serde(default)]
+    pub(crate) game: Option<DropCatalogGame>,
     #[serde(rename = "timeBasedDrops", default)]
     pub(crate) drops: Vec<InventoryTimeDrop>,
     #[serde(rename = "self", default)]
@@ -774,6 +776,24 @@ pub(crate) struct DropCatalogUser {
 pub struct DropCatalogGame {
     #[serde(rename = "displayName", default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl DropCatalogGame {
+    #[must_use]
+    pub fn resolved_name(&self) -> Option<&str> {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -978,6 +998,7 @@ pub struct InventoryDrop {
     pub drop_instance_id: String,
     pub reward_name: String,
     pub campaign_name: String,
+    pub game_name: String,
     pub current_minutes_watched: i64,
     pub required_minutes_watched: i64,
     pub is_claimed: bool,

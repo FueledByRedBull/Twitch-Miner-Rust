@@ -415,6 +415,42 @@ fn drop_progress_keeps_confirmed_increase_timestamp() {
 }
 
 #[test]
+fn drop_progress_records_optional_game_name() -> anyhow::Result<()> {
+    let health = HealthTracker::default();
+    health.record_drop_progress(&InventoryDrop {
+        drop_instance_id: String::from("drop-with-game"),
+        reward_name: String::from("Drop 1"),
+        campaign_name: String::from("Festive Token Store"),
+        game_name: String::from("World of Tanks"),
+        current_minutes_watched: 45,
+        required_minutes_watched: 180,
+        is_claimed: false,
+        ..InventoryDrop::default()
+    });
+    health.record_drop_progress(&InventoryDrop {
+        drop_instance_id: String::from("drop-no-game"),
+        reward_name: String::from("Drop 2"),
+        campaign_name: String::from("Legacy Campaign"),
+        current_minutes_watched: 10,
+        required_minutes_watched: 60,
+        is_claimed: false,
+        ..InventoryDrop::default()
+    });
+
+    let serialized = serde_json::to_value(health.counters_snapshot().drop_progress)?;
+    let entries = serialized
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("drop_progress did not serialize as a JSON array"))?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["game_name"], "World of Tanks");
+    assert!(
+        entries[1].get("game_name").is_none(),
+        "empty game_name should be omitted for backward compatibility"
+    );
+    Ok(())
+}
+
+#[test]
 fn status_counters_are_bounded_and_redacted() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let health = HealthTracker::default();

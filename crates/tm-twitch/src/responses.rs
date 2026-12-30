@@ -719,6 +719,12 @@ fn inventory_campaign_drops(
         .filter_map(|drop| drop.id.clone())
         .collect();
     let campaign_name = campaign.name.or(campaign.display_name).unwrap_or_default();
+    let game_name = campaign
+        .game
+        .as_ref()
+        .and_then(crate::types::DropCatalogGame::resolved_name)
+        .unwrap_or_default()
+        .to_string();
     for drop in campaign.drops {
         let Some(self_data) = drop.self_data else {
             continue;
@@ -782,6 +788,7 @@ fn inventory_campaign_drops(
                 .or_else(|| drop.benefit.and_then(|benefit| benefit.name))
                 .unwrap_or_default(),
             campaign_name: campaign_name.clone(),
+            game_name: game_name.clone(),
             current_minutes_watched: self_data
                 .current_minutes_watched
                 .or(self_data.current_progress)
