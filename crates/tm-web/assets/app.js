@@ -238,13 +238,27 @@
       s.appendChild(svgEl("line", { x1: 5, y1: 12, x2: 19, y2: 12 }));
     } else if (kind === "chevron") {
       s.appendChild(svgEl("polyline", { points: "6 9 12 15 18 9" }));
+    } else if (kind === "points") {
+      s.appendChild(svgEl("polygon", { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }));
+    } else if (kind === "claims") {
+      s.appendChild(svgEl("circle", { cx: 12, cy: 8, r: 5 }));
+      s.appendChild(svgEl("path", { d: "M8.21 13.89 7 23l5-3 5 3-1.21-9.12" }));
+    } else if (kind === "gift") {
+      s.appendChild(svgEl("polyline", { points: "20 12 20 22 4 22 4 12" }));
+      s.appendChild(svgEl("rect", { x: 2, y: 7, width: 20, height: 5, rx: 1 }));
+      s.appendChild(svgEl("line", { x1: 12, y1: 22, x2: 12, y2: 7 }));
+    } else if (kind === "signal") {
+      s.appendChild(svgEl("path", { d: "M4.9 19.1C1 15.2 1 8.8 4.9 4.9" }));
+      s.appendChild(svgEl("circle", { cx: 12, cy: 12, r: 2 }));
+      s.appendChild(svgEl("path", { d: "M19.1 4.9C23 8.8 23 15.1 19.1 19" }));
     }
     return s;
   }
 
-  function statusPill(cls, iconKind, label, withLiveDot) {
+  function statusPill(cls, iconKind, label, withLiveDot, withOfflineDot) {
     const p = el("span", cls ? `pill ${cls}` : "pill");
     if (withLiveDot) p.appendChild(el("span", "live-dot"));
+    if (withOfflineDot) p.appendChild(el("span", "offline-dot"));
     if (iconKind) p.appendChild(svgIcon(iconKind));
     p.appendChild(el("span", "", label));
     return p;
@@ -257,21 +271,58 @@
     return sp;
   }
 
+  function syncThemeIcons(isLight) {
+    ["theme-btn", "auth-theme-btn"].forEach((id) => {
+      const btn = $(id);
+      if (!btn) return;
+      const s = svgEl("svg", {
+        width: 14,
+        height: 14,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.9",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "aria-hidden": "true"
+      });
+      if (isLight) {
+        s.appendChild(svgEl("path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }));
+      } else {
+        s.appendChild(svgEl("circle", { cx: 12, cy: 12, r: 4 }));
+        s.appendChild(svgEl("path", { d: "M12 2v2" }));
+        s.appendChild(svgEl("path", { d: "M12 20v2" }));
+        s.appendChild(svgEl("path", { d: "m4.93 4.93 1.41 1.41" }));
+        s.appendChild(svgEl("path", { d: "m17.66 17.66 1.41 1.41" }));
+        s.appendChild(svgEl("path", { d: "M2 12h2" }));
+        s.appendChild(svgEl("path", { d: "M20 12h2" }));
+        s.appendChild(svgEl("path", { d: "m6.34 17.66-1.41 1.41" }));
+        s.appendChild(svgEl("path", { d: "m19.07 4.93-1.41 1.41" }));
+      }
+      btn.replaceChildren(s);
+    });
+  }
+
   function applyTheme(theme) {
     const root = document.documentElement;
     if (theme === "dark" || theme === "light") {
       root.setAttribute("data-theme", theme);
       document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
-        m.setAttribute("content", theme === "light" ? "#ffffff" : "#0b0c0e");
+        m.setAttribute("content", theme === "light" ? "#f2f4f8" : "#06070a");
       });
+      syncThemeIcons(theme === "light");
     }
   }
 
   function initTheme() {
     try {
       const saved = window.localStorage.getItem("tm-theme");
-      if (saved === "dark" || saved === "light") applyTheme(saved);
+      if (saved === "dark" || saved === "light") {
+        applyTheme(saved);
+        return;
+      }
     } catch (_) {}
+    syncThemeIcons(window.matchMedia("(prefers-color-scheme: light)").matches);
   }
 
   function toggleTheme() {
@@ -396,40 +447,86 @@
     t.addEventListener("pointerenter", pauseTimer);
     t.addEventListener("pointerleave", startTimer);
     document.addEventListener("visibilitychange", onVis);
+
+    // Pointer-capture horizontal swipe-to-dismiss with hysteresis, release velocity & rubber-band
+    let dragging = false;
+    let committed = false;
+    let dragPointerId = -1;
+    let startX = 0;
+    let startY = 0;
+    let currentDx = 0;
+    let samples = [];
+    const rubberband = (overshoot, dim = 140) =>
+      (overshoot * dim * 0.45) / (dim + 0.45 * Math.abs(overshoot));
+
+    t.addEventListener("pointerdown", (e) => {
+      if (gone || dragging || e.button > 0 || e.target.closest("button")) return;
+      dragging = true;
+      committed = false;
+      dragPointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      currentDx = 0;
+      samples = [{ x: e.clientX, t: performance.now() }];
+      pauseTimer();
+      if (typeof t.setPointerCapture === "function") {
+        try { t.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+    });
+    t.addEventListener("pointermove", (e) => {
+      if (!dragging || e.pointerId !== dragPointerId || gone) return;
+      const rawDx = e.clientX - startX;
+      const rawDy = e.clientY - startY;
+      if (!committed) {
+        if (Math.abs(rawDx) < 10) return;
+        if (Math.abs(rawDy) > Math.abs(rawDx)) {
+          dragging = false;
+          startTimer();
+          return;
+        }
+        committed = true;
+        t.classList.add("is-dragging");
+      }
+      const now = performance.now();
+      samples.push({ x: e.clientX, t: now });
+      if (samples.length > 5) samples.shift();
+      currentDx = rawDx < 0 ? rubberband(rawDx) : rawDx;
+      t.style.transform = `translate3d(${currentDx.toFixed(1)}px, 0, 0)`;
+      if (rawDx > 0) {
+        t.style.opacity = String(Math.max(0.25, 1 - rawDx / 220));
+      }
+    });
+    const finishSwipe = (e) => {
+      if (!dragging || e.pointerId !== dragPointerId) return;
+      dragging = false;
+      t.classList.remove("is-dragging");
+      if (!committed) {
+        startTimer();
+        return;
+      }
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      const dt = Math.max(16, last.t - first.t);
+      const rawDx = last.x - startX;
+      const velocityPxPerMs = (last.x - first.x) / dt;
+      const projected = rawDx + (velocityPxPerMs * 0.992) / (1 - 0.992);
+      if (rawDx >= 68 || velocityPxPerMs > 0.14 || projected >= 130) {
+        t.style.transform = "";
+        t.style.opacity = "";
+        dismiss();
+      } else {
+        t.style.transform = "";
+        t.style.opacity = "";
+        startTimer();
+      }
+    };
+    t.addEventListener("pointerup", finishSwipe);
+    t.addEventListener("pointercancel", finishSwipe);
     startTimer();
   }
 
-  // Spring-damped mouse tilt for Watch Slot cards
-  function attachSpringTilt(card) {
-    let curX = 0, curY = 0, velX = 0, velY = 0, tgtX = 0, tgtY = 0, raf = 0;
-    const step = () => {
-      const ax = (tgtX - curX) * 0.16;
-      const ay = (tgtY - curY) * 0.16;
-      velX = (velX + ax) * 0.74;
-      velY = (velY + ay) * 0.74;
-      curX += velX;
-      curY += velY;
-      if (Math.abs(tgtX - curX) < 0.01 && Math.abs(tgtY - curY) < 0.01 && Math.abs(velX) < 0.01 && Math.abs(velY) < 0.01) {
-        curX = tgtX; curY = tgtY; velX = 0; velY = 0; raf = 0;
-        card.style.transform = (curX === 0 && curY === 0) ? "" : `rotateX(${curX.toFixed(2)}deg) rotateY(${curY.toFixed(2)}deg)`;
-        return;
-      }
-      card.style.transform = `rotateX(${curX.toFixed(2)}deg) rotateY(${curY.toFixed(2)}deg)`;
-      raf = window.requestAnimationFrame(step);
-    };
-    const kick = () => { if (!raf) raf = window.requestAnimationFrame(step); };
-    card.addEventListener("pointermove", (e) => {
-      if (e.pointerType !== "mouse" || reducedMotion() || activeMenu) return;
-      const r = card.getBoundingClientRect();
-      tgtX = ((e.clientY - r.top) / r.height - 0.5) * -3.0;
-      tgtY = ((e.clientX - r.left) / r.width - 0.5) * 3.0;
-      kick();
-    });
-    card.addEventListener("pointerleave", () => {
-      tgtX = 0; tgtY = 0;
-      if (curX !== 0 || curY !== 0) kick();
-    });
-  }
+  // Functional telemetry cards stay grounded without decorative mouse-tilt
+  function attachSpringTilt(_card) {}
 
   // Custom Monochrome Tactile Dropdown (Portal popover, zero native <select>)
   let activeMenu = null;
@@ -501,17 +598,21 @@
     const left = Math.max(8, Math.min(rect.left, vw - menuW - 8));
     const below = vh - rect.bottom - 12;
     const above = rect.top - 12;
+    const triggerCenterX = rect.left + rect.width / 2;
+    const originX = Math.max(16, Math.min(menuW - 16, Math.round(triggerCenterX - left)));
 
     menu.style.width = `${Math.round(menuW)}px`;
     menu.style.left = `${Math.round(left)}px`;
     if (below < 176 && above > below) {
       menu.dataset.side = "top";
+      menu.style.transformOrigin = `${originX}px 100%`;
       menu.style.maxHeight = `${Math.max(110, Math.min(320, Math.floor(above)))}px`;
-      menu.style.bottom = `${Math.round(vh - rect.top + 5)}px`;
+      menu.style.bottom = `${Math.round(vh - rect.top + 6)}px`;
     } else {
       menu.dataset.side = "bottom";
+      menu.style.transformOrigin = `${originX}px 0%`;
       menu.style.maxHeight = `${Math.max(110, Math.min(320, Math.floor(below)))}px`;
-      menu.style.top = `${Math.round(rect.bottom + 5)}px`;
+      menu.style.top = `${Math.round(rect.bottom + 6)}px`;
     }
   }
 
@@ -857,6 +958,7 @@
     clearAuthTimers();
     state.modal.open = null;
     state.modal.lastFocus = null;
+    document.documentElement.classList.remove("has-modal");
     const am = $("auth-modal");
     const acm = $("accounts-modal");
     if (am) am.hidden = true;
@@ -1438,7 +1540,7 @@
       pill.appendChild(el("span", "status-dot is-muted"));
       pill.appendChild(el("span", "", "Paused"));
     } else if (stState === "ready") {
-      pill.className = "status-inline is-live";
+      pill.className = "pill pill-live header-live-pill";
       pill.appendChild(el("span", "status-dot is-ready"));
       const sseTag = state.sseConnected ? "Online" : "Ready";
       pill.appendChild(el("span", "", sseTag));
@@ -1525,6 +1627,10 @@
       chip.setAttribute("aria-pressed", String(acc.selected));
       const top = el("div", "slot-top");
       const idWrap = el("div", "acct-chip-id");
+      const initial = String(acc.username || acc.id || "?").replace(/^@/, "").charAt(0).toUpperCase() || "?";
+      const av = el("span", `acct-avatar${acc.selected ? " is-selected" : ""}`, initial);
+      av.setAttribute("aria-hidden", "true");
+      idWrap.appendChild(av);
       idWrap.appendChild(el("span", "account-id", `@${acc.username}`));
       top.appendChild(idWrap);
       top.appendChild(renderAccountStateIndicator(acc.metaInfo));
@@ -1609,7 +1715,8 @@
     for (let i = 0; i < 2; i++) {
       const sl = slots[i];
       const isIdle = !sl.active && !sl.pinnedChannel;
-      const card = el("div", `slot-card${isIdle ? " is-idle" : ""}${sl.stalled ? " is-stalled" : ""}`);
+      const isLiveActive = Boolean(sl.active && !sl.stalled);
+      const card = el("div", `slot-card${isIdle ? " is-idle" : ""}${isLiveActive ? " is-active" : ""}${sl.stalled ? " is-stalled" : ""}`);
       attachSpringTilt(card);
 
       const top = el("div", "slot-top");
@@ -1634,11 +1741,11 @@
       } else if (sl.active && sl.pinnedChannel && !sl.pinnedActive) {
         top.appendChild(statusPill("pill-live", null, "Auto Fallback", true));
       } else if (sl.progress === "awaiting_first_credit") {
-        top.appendChild(statusInline("status-dot is-ready", "Awaiting", ""));
+        top.appendChild(statusPill("pill-live-soft", null, "Awaiting", true));
       } else if (sl.progress === "earning") {
-        top.appendChild(statusInline("status-dot is-ready", "Earning", "is-live"));
+        top.appendChild(statusPill("pill-live", null, "Earning", true));
       } else {
-        top.appendChild(statusInline("status-dot is-ready", sl.progress.replace(/_/g, " "), "is-live"));
+        top.appendChild(statusPill("pill-live-soft", null, sl.progress.replace(/_/g, " "), true));
       }
       card.appendChild(top);
 
@@ -1822,21 +1929,29 @@
     const dropsSub = benched > 0 ? `${claimedDrops} claimed / ${benched} benched` : `${claimedDrops} claimed`;
 
     const items = [
-      [ptsTitle, ptsVal, ptsSub],
-      ["Bonus Claims", claimsVal, claimsSub],
-      ["Active Drops", numFmt.format(drops.length), dropsSub],
-      ["Transports", `${esA + psA}/${esT + psT}`, `ES ${esA}/${esT} / PS ${psA}/${psT}`]
+      [ptsTitle, ptsVal, ptsSub, "points", "points"],
+      ["Bonus Claims", claimsVal, claimsSub, "claims", "claims"],
+      ["Active Drops", numFmt.format(drops.length), dropsSub, "drops", "gift"],
+      ["Transports", `${esA + psA}/${esT + psT}`, `ES ${esA}/${esT} / PS ${psA}/${psT}`, esA + psA > 0 && esA + psA === esT + psT ? "live" : "neutral", "signal"]
     ];
     const sig = JSON.stringify(items);
     if (state.sig.metrics === sig) return;
     state.sig.metrics = sig;
 
     strip.replaceChildren();
-    for (const [k, v, sub] of items) {
-      const cell = el("div", "kpi-cell");
-      cell.appendChild(el("span", "kpi-k", k));
+    for (const [k, v, sub, tone, icon] of items) {
+      const cell = el("div", `kpi-cell is-tone-${tone}`);
+      const head = el("div", "kpi-head");
+      head.appendChild(el("span", "kpi-k", k));
+      const badge = el("span", `kpi-badge is-tone-${tone}`);
+      badge.setAttribute("aria-hidden", "true");
+      badge.appendChild(svgIcon(icon));
+      head.appendChild(badge);
+      cell.appendChild(head);
       cell.appendChild(el("span", "kpi-v", v));
-      cell.appendChild(el("span", "kpi-s", sub));
+      const foot = el("div", "kpi-foot");
+      foot.appendChild(el("span", "kpi-s", sub));
+      cell.appendChild(foot);
       strip.appendChild(cell);
     }
   }
@@ -2115,13 +2230,14 @@
 
     const defs = svgEl("defs");
     const gTotal = svgEl("linearGradient", { id: "areaGradTotal", x1: 0, y1: 0, x2: 0, y2: 1 });
-    gTotal.appendChild(svgEl("stop", { offset: "0%", "stop-color": "var(--ch-watch)", "stop-opacity": "0.22" }));
-    gTotal.appendChild(svgEl("stop", { offset: "100%", "stop-color": "var(--ch-watch)", "stop-opacity": "0.01" }));
+    gTotal.appendChild(svgEl("stop", { offset: "0%", "stop-color": "var(--ch-total)", "stop-opacity": "0.34" }));
+    gTotal.appendChild(svgEl("stop", { offset: "58%", "stop-color": "var(--ch-total)", "stop-opacity": "0.09" }));
+    gTotal.appendChild(svgEl("stop", { offset: "100%", "stop-color": "var(--ch-total)", "stop-opacity": "0" }));
     defs.appendChild(gTotal);
 
     const gStreak = svgEl("linearGradient", { id: "areaGradStreak", x1: 0, y1: 0, x2: 0, y2: 1 });
-    gStreak.appendChild(svgEl("stop", { offset: "0%", "stop-color": "var(--ch-streak)", "stop-opacity": "0.28" }));
-    gStreak.appendChild(svgEl("stop", { offset: "100%", "stop-color": "var(--ch-streak)", "stop-opacity": "0.02" }));
+    gStreak.appendChild(svgEl("stop", { offset: "0%", "stop-color": "var(--ch-streak)", "stop-opacity": "0.30" }));
+    gStreak.appendChild(svgEl("stop", { offset: "100%", "stop-color": "var(--ch-streak)", "stop-opacity": "0" }));
     defs.appendChild(gStreak);
     svg.appendChild(defs);
 
@@ -2197,7 +2313,10 @@
         }
 
         dataLayer.appendChild(svgEl("path", {
-          d: lineD, fill: "none", stroke: "var(--ch-total)", "stroke-width": "1.9", "stroke-linecap": "round"
+          d: lineD, fill: "none", stroke: "var(--ch-total)", "stroke-width": "7", "stroke-linecap": "round", opacity: "0.14"
+        }));
+        dataLayer.appendChild(svgEl("path", {
+          d: lineD, fill: "none", stroke: "var(--ch-total)", "stroke-width": "2.2", "stroke-linecap": "round"
         }));
       } else if (completedCount === 1) {
         dataLayer.appendChild(svgEl("circle", {
@@ -2342,7 +2461,7 @@
             y: yTop.toFixed(1),
             width: barW.toFixed(1),
             height: drawH.toFixed(1),
-            rx: idx === segs.length - 1 ? "2" : "0",
+            rx: idx === segs.length - 1 ? "4" : "1",
             fill: seg.fill
           };
           if (pt.inProgress) segAttrs.opacity = "0.65";
@@ -2546,10 +2665,10 @@
     const idx = slots.findIndex((s) => s.active && s.login === c.login);
     if (idx === 0 || idx === 1) {
       if (slots[idx].stalled || c.status === "stalled") return statusPill("pill-warn", "warn", `Slot ${idx + 1}`, false);
-      return statusInline("status-dot is-ready", `Slot ${idx + 1}`, "is-live");
+      return statusPill("pill-live", null, `Slot ${idx + 1}`, true);
     }
-    if (c.live) return statusInline("status-dot is-ready", "Live", "is-live");
-    return statusInline("status-dot is-muted", "Offline", "is-muted");
+    if (c.live) return statusPill("pill-live-soft", null, "Live", true);
+    return statusPill("pill-muted", null, "Offline", false, true);
   }
 
   function renderChannelRows(tbody, list, interactiveOverrides) {
@@ -2612,10 +2731,17 @@
       });
 
       const tdName = document.createElement("td");
+      const nameWrap = el("div", "cell-chan-wrap");
+      const chAv = el("span", `chan-avatar${c.live ? " is-live" : ""}`, String(c.login || "?").charAt(0).toUpperCase());
+      chAv.setAttribute("aria-hidden", "true");
+      nameWrap.appendChild(chAv);
+      const nameText = el("div", "cell-chan-text");
       const nm = el("div", "cell-name", c.login);
       nm.title = c.login;
-      tdName.appendChild(nm);
-      if (c.game) tdName.appendChild(el("div", "cell-sub-xs", c.game));
+      nameText.appendChild(nm);
+      if (c.game) nameText.appendChild(el("div", "cell-sub-xs", c.game));
+      nameWrap.appendChild(nameText);
+      tdName.appendChild(nameWrap);
       tr.appendChild(tdName);
 
       const tdSt = document.createElement("td");
@@ -2692,8 +2818,13 @@
         boolKeys.forEach(([k, label]) => {
           const fallbackVal = k === "watch_streak" ? true : (k === "make_predictions" ? Boolean(cfg["betting(make_predictions)"]) : Boolean(cfg[k]));
           const val = k in ov && ov[k] !== null && ov[k] !== undefined ? Boolean(ov[k]) : fallbackVal;
-          const b = el("button", `key3d key3d-sm${val ? " key3d-active" : ""}`, `${label}: ${val ? "On" : "Off"}`);
+          const b = el("button", `key3d key3d-sm ov-toggle${val ? " key3d-active" : ""}`);
           b.type = "button";
+          b.setAttribute("aria-pressed", String(val));
+          const dot = el("span", `ov-dot${val ? " is-on" : ""}`);
+          dot.setAttribute("aria-hidden", "true");
+          b.appendChild(dot);
+          b.appendChild(el("span", "", `${label}: ${val ? "On" : "Off"}`));
           b.disabled = setupLocked || state.configUnavailable;
           b.addEventListener("click", async (e) => {
             e.stopPropagation();
@@ -2703,7 +2834,7 @@
           ogrid.appendChild(b);
         });
 
-        const plWrap = el("div", "");
+        const plWrap = el("div", "pl-field");
         const plLbl = el("label", "cfg-desc", "Points Limit (optional)");
         plLbl.htmlFor = `pl-${c.login}`;
         const plIn = el("input", "field-input pl-input");
@@ -2936,7 +3067,7 @@
       list.appendChild(emp);
     } else {
       for (const dr of drops) {
-        const row = el("div", `drop-row${dr.status === "blocked" ? " is-hatch" : ""}`);
+        const row = el("div", `drop-row${dr.claimed ? " is-claimed" : ""}${dr.status === "blocked" ? " is-hatch" : ""}`);
         const top = el("div", "drop-top");
         const left = el("div", "cfg-copy");
         left.appendChild(el("div", "drop-name", dr.name));
@@ -2944,14 +3075,17 @@
         top.appendChild(left);
 
         const pct = dr.claimed ? 100 : Math.max(0, Math.min(100, Math.round((dr.cur / Math.max(1, dr.req)) * 100)));
-        const right = el("div", "slot-rate-group");
-        right.appendChild(
-          dr.claimed ? statusInline("status-dot is-ready", "Claimed", "is-live")
-            : dr.status === "blocked" ? statusPill("pill-err", "error", "Blocked", false)
-            : dr.status === "warn" ? statusPill("pill-warn", "warn", "Skipped", false)
-            : el("span", "meta-text", `${pct}%`)
-        );
-        right.appendChild(el("span", "meta-text", `${numFmt.format(dr.cur)}/${numFmt.format(dr.req)}m`));
+        const right = el("div", "drop-metrics");
+        if (dr.claimed) {
+          right.appendChild(statusPill("pill-live", null, "Claimed", true));
+        } else if (dr.status === "blocked") {
+          right.appendChild(statusPill("pill-err", "error", "Blocked", false));
+        } else if (dr.status === "warn") {
+          right.appendChild(statusPill("pill-warn", "warn", "Skipped", false));
+        } else {
+          right.appendChild(el("span", "drop-pct", `${pct}%`));
+        }
+        right.appendChild(el("span", "drop-mins mono", `${numFmt.format(dr.cur)}/${numFmt.format(dr.req)}m`));
         top.appendChild(right);
         row.appendChild(top);
 
@@ -3731,6 +3865,7 @@
       state.modal.lastFocus = returnFocusEl || document.activeElement;
     }
     state.modal.open = modalId;
+    document.documentElement.classList.add("has-modal");
     const modal = $(modalId);
     modal.hidden = false;
     window.requestAnimationFrame(() => {
@@ -3752,6 +3887,7 @@
     if (modal) modal.hidden = true;
     if (state.modal.open === modalId) {
       state.modal.open = null;
+      document.documentElement.classList.remove("has-modal");
       const rf = state.modal.lastFocus;
       state.modal.lastFocus = null;
       if (restoreFocus) {

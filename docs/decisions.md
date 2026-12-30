@@ -141,16 +141,18 @@ the updated root `config.json` is saved.
   chosen because it breaks path compatibility for single-account setups that
   never add a second account.
 
-## Web UI typography: embedded Latin-subset Inter Variable WOFF2
+## Web UI typography: embedded Latin-subset Geist and Geist Mono Variable WOFF2
 
-`tm-web` embeds a single Latin-only `Inter Variable` WOFF2 font
-(`crates/tm-web/assets/inter-latin-var.woff2`, 47.1 KiB, SIL OFL 1.1) and serves
-it same-origin at `/fonts/inter-latin-var.woff2` with `ETag` and long-lived
-private caching.
+`tm-web` embeds Latin-only `Geist` (`crates/tm-web/assets/geist-latin-var.woff2`,
+29.1 KiB) and `Geist Mono` (`crates/tm-web/assets/geist-mono-latin-var.woff2`,
+22.8 KiB) variable WOFF2 fonts under SIL OFL 1.1 (`GEIST-OFL.txt`) and serves
+them same-origin at `/fonts/geist-latin-var.woff2` and
+`/fonts/geist-mono-latin-var.woff2` with `ETag` and long-lived private caching.
 
-- Why: consistent rendering across Windows, Linux, and macOS without external
-  CDN requests, keeping the existing `default-src 'self'` CSP intact and
-  working offline on a Raspberry Pi.
-- Runner-up: unbundled system font stack (`Segoe UI` / `Consolas` on Windows).
-  Not chosen because static system weights snapped inconsistently and lacked
-  the clean tabular sans proportions needed for dense telemetry.
+- Why: gives both UI prose and tabular numeric telemetry, IDs, and logs matched
+  optical metrics across Windows, Linux, and macOS in ~52.0 KiB total with zero
+  external CDN requests, keeping `default-src 'self'` CSP intact and working
+  offline on a Raspberry Pi.
+- Runner-up: `Inter Variable` alone (47.1 KiB) paired with system monospace
+  fallbacks (`Consolas` / `SF Mono` / `Liberation Mono`), which left monospace
+  metrics mismatched across platforms.
