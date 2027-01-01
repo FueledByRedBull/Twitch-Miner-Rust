@@ -949,6 +949,67 @@ fn static_assets_satisfy_strict_csp_and_hygiene_invariants() {
 }
 
 #[tokio::test]
+async fn login_and_sidebar_html_stamp_package_version() {
+    let (addr, _backend, stop_tx, handle) = start_test_server().await;
+    let client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let origin = format!("http://{addr}");
+    let version = env!("CARGO_PKG_VERSION");
+
+    let html = client
+        .get(format!("{origin}/"))
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains(&format!(
+            "<title>Twitch Miner v{version} Admin Console</title>"
+        )),
+        "expected stamped document title for v{version}"
+    );
+    assert!(
+        html.contains(&format!(
+            "<span id=\"auth-version\" class=\"ver-tag\">v{version}</span>"
+        )),
+        "expected stamped login version badge for v{version}"
+    );
+    assert!(
+        html.contains(&format!(
+            "<span id=\"side-version\" class=\"ver-tag\">v{version}</span>"
+        )),
+        "expected stamped sidebar version badge for v{version}"
+    );
+    assert!(
+        !html.contains("__TM_VERSION__"),
+        "index.html still contains unreplaced version placeholder"
+    );
+
+    let js = client
+        .get(format!("{origin}/app.js"))
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        js.contains(&format!("\"v{version}\"")),
+        "expected stamped fallback version in app.js for v{version}"
+    );
+    assert!(
+        !js.contains("__TM_VERSION__"),
+        "app.js still contains unreplaced version placeholder"
+    );
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
 async fn static_assets_gzip_etag_and_304_not_modified() {
     let (addr, _backend, stop_tx, handle) = start_test_server().await;
     let raw_client = reqwest::Client::builder().no_gzip().build().unwrap();
@@ -959,7 +1020,9 @@ async fn static_assets_gzip_etag_and_304_not_modified() {
         ("/app.css", APP_CSS, APP_CSS_GZ),
         ("/app.js", APP_JS, APP_JS_GZ),
     ] {
-        let normalized_source = source.replace("\r\n", "\n");
+        let normalized_source = source
+            .replace("\r\n", "\n")
+            .replace("__TM_VERSION__", env!("CARGO_PKG_VERSION"));
 
         // Plaintext response when Accept-Encoding omits gzip
         let plain_resp = raw_client

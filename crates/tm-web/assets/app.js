@@ -1374,7 +1374,7 @@
   function renderHeader() {
     const st = getStatus();
     const host = getHost();
-    const ver = st.version ? `v${st.version}` : "v0.5";
+    const ver = st.version ? `v${st.version}` : "v__TM_VERSION__";
     const stState = state.setupRequired
       ? "setup"
       : String(st.state || (state.dashboardLoading ? "syncing" : "unknown"));
@@ -1418,6 +1418,7 @@
     state.sig.header = sig;
 
     $("side-version").textContent = ver;
+    if ($("auth-version")) $("auth-version").textContent = ver;
 
     const pill = $("status-pill");
     pill.replaceChildren();
