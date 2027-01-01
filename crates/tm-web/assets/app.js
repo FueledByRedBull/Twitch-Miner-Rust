@@ -145,6 +145,7 @@
     chFilter: "all",
     chSearch: "",
     chSort: loadChannelSort(),
+    dropsGameFilter: "",
     expandedChannel: null,
     cfgSub: "drops",
     showConfigKeys: false,
@@ -164,6 +165,7 @@
       overviewChannels: "",
       channels: "",
       drops: "",
+      dropsFilter: "",
       activity: "",
       chart: ""
     },
@@ -1132,9 +1134,11 @@
       const status = dr.status || (claimed ? "claimed" : "active");
       const expires = dr.expires || (claimed ? `Observed ${fmtAge(dr.observed_at_unix)}` : (dr.last_progress_increase_unix ? `Progress ${fmtAge(dr.last_progress_increase_unix)}` : `Observed ${fmtAge(dr.observed_at_unix)}`));
       const prereq = dr.prereq || (dr.drop_key ? `Key ${dr.drop_key}` : "Active campaign");
+      const game = String(dr.game_name || dr.game || "").trim();
       return {
         name: dr.reward_name || dr.name || dr.drop_key || "Drop",
         campaign: dr.campaign_name || dr.campaign || "",
+        game,
         cur: curMin,
         req: reqMin,
         claimed,
@@ -1143,6 +1147,10 @@
         prereq
       };
     });
+  }
+
+  function dropGameBucket(dr) {
+    return dr.game || dr.campaign || "Other";
   }
 
   function classifyEvent(name) {
@@ -2910,14 +2918,70 @@
     renderChannelRows($("channels-table-body"), list, true);
   }
 
-  function renderDropsTab() {
+  function renderDropsGameFilter(drops) {
+    const wrap = $("drops-game-filter-wrap");
+    if (!wrap) return;
+    if (drops.length === 0) {
+      state.dropsGameFilter = "";
+      if (state.sig.dropsFilter !== "empty") {
+        state.sig.dropsFilter = "empty";
+        wrap.replaceChildren();
+        wrap.hidden = true;
+      }
+      return;
+    }
+
+    const counts = new Map();
+    for (const dr of drops) {
+      const bucket = dropGameBucket(dr);
+      counts.set(bucket, (counts.get(bucket) || 0) + 1);
+    }
+    const games = Array.from(counts.keys()).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: "base" })
+    );
+    if (state.dropsGameFilter && !counts.has(state.dropsGameFilter)) {
+      state.dropsGameFilter = "";
+    }
+
+    const filterSig = JSON.stringify([
+      state.dropsGameFilter,
+      drops.length,
+      games.map((g) => [g, counts.get(g)])
+    ]);
+    wrap.hidden = false;
+    if (state.sig.dropsFilter === filterSig) return;
+    state.sig.dropsFilter = filterSig;
+
+    const items = [
+      { value: "", label: "All games", triggerText: "All games", meta: String(drops.length) },
+      ...games.map((g) => ({ value: g, label: g, triggerText: g, meta: String(counts.get(g)) }))
+    ];
+    wrap.replaceChildren(
+      createSelect({
+        id: "drops-game-filter",
+        variant: "compact",
+        ariaLabel: "Filter drops by game",
+        items,
+        value: state.dropsGameFilter,
+        minWidth: 168,
+        onChange: (val) => {
+          state.dropsGameFilter = val || "";
+          renderDropsTab();
+        }
+      })
+    );
+  }
+
+  function renderDropsTab(preserveMenu = false) {
     $("drops-claim-btn").disabled = isAccountWatchBlocked();
     const st = getStatus();
     const drops = getDrops();
+    if (!preserveMenu) renderDropsGameFilter(drops);
     const diag = st.drop_diagnostics || {};
     const benched = Array.isArray(st.drops_benched) ? st.drops_benched : [];
     const q = st.rewards;
     const sig = JSON.stringify([
+      state.dropsGameFilter,
       drops,
       diag,
       benched.map((b) => [b.channel, b.strikes, b.until_unix ? fmtClock(b.until_unix) : ""]),
@@ -2926,22 +2990,40 @@
     if (state.sig.drops === sig) return;
     state.sig.drops = sig;
 
+    const visibleDrops = state.dropsGameFilter
+      ? drops.filter((dr) => dropGameBucket(dr) === state.dropsGameFilter)
+      : drops;
+
     const list = $("drops-list");
     list.replaceChildren();
-    $("drops-meta").textContent = plural(drops.length, "drop", "drops");
+    $("drops-meta").textContent = state.dropsGameFilter
+      ? `${visibleDrops.length} of ${plural(drops.length, "drop", "drops")}`
+      : plural(drops.length, "drop", "drops");
 
     if (drops.length === 0) {
       const emp = el("div", "empty-state");
       emp.appendChild(el("strong", "", "No active Drop campaigns"));
       emp.appendChild(el("span", "cfg-desc", "Slot 1 automatically prioritizes Drops whenever an eligible streamer goes live."));
       list.appendChild(emp);
+    } else if (visibleDrops.length === 0) {
+      const emp = el("div", "empty-state");
+      emp.appendChild(el("strong", "", "No matching Drop campaigns"));
+      emp.appendChild(el("span", "cfg-desc", "Select All games to view every active campaign."));
+      list.appendChild(emp);
     } else {
-      for (const dr of drops) {
+      for (const dr of visibleDrops) {
         const row = el("div", `drop-row${dr.status === "blocked" ? " is-hatch" : ""}`);
         const top = el("div", "drop-top");
         const left = el("div", "cfg-copy");
         left.appendChild(el("div", "drop-name", dr.name));
-        left.appendChild(el("div", "cfg-desc", dr.campaign));
+        if (dr.game && dr.game !== dr.campaign) {
+          const sub = el("div", "drop-sub");
+          sub.appendChild(el("span", "drop-game-tag", dr.game));
+          if (dr.campaign) sub.appendChild(el("span", "cfg-desc", dr.campaign));
+          left.appendChild(sub);
+        } else {
+          left.appendChild(el("div", "cfg-desc", dr.campaign || dr.game));
+        }
         top.appendChild(left);
 
         const pct = dr.claimed ? 100 : Math.max(0, Math.min(100, Math.round((dr.cur / Math.max(1, dr.req)) * 100)));
@@ -3680,7 +3762,7 @@
         renderChannelsTab();
       }
     } else if (tab === "drops") {
-      renderDropsTab();
+      renderDropsTab(preserveMenu);
     } else if (tab === "config") {
       if (!fromSse && !options.skipConfig) {
         renderConfigTab();
@@ -3935,6 +4017,7 @@
     state.selectedAccount = nextId;
     saveStoredAccount(nextId);
     state.expandedChannel = null;
+    state.dropsGameFilter = "";
     state.activeIdx = -1;
     state.pendingRemovedLogins.clear();
     state.events = [];
@@ -4416,6 +4499,7 @@
     }
     state.setupRequired = false;
     state.expandedChannel = null;
+    state.dropsGameFilter = "";
     state.activeIdx = -1;
     state.pendingRemovedLogins.clear();
     state.events = [];

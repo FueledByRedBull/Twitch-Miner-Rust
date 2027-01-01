@@ -1994,6 +1994,55 @@ fn parses_inventory_drop_listing() {
     assert_eq!(drops[0].current_minutes_watched, 30);
     assert_eq!(drops[0].required_minutes_watched, 60);
     assert!(!drops[0].is_claimed);
+    assert_eq!(drops[0].game_name, "");
+}
+
+#[test]
+fn parses_inventory_drop_game_name_display_and_fallback() {
+    let payload = serde_json::json!({
+        "data": {
+            "currentUser": {
+                "inventory": {
+                    "dropCampaignsInProgress": [
+                        {
+                            "id": "camp-a",
+                            "name": "Festive Token Store #12",
+                            "game": { "displayName": "World of Tanks", "name": "wot" },
+                            "timeBasedDrops": [{
+                                "id": "d1",
+                                "name": "Drop 1",
+                                "requiredMinutesWatched": 180,
+                                "self": {
+                                    "dropInstanceID": "inst-1",
+                                    "currentMinutesWatched": 45,
+                                    "isClaimed": false
+                                }
+                            }]
+                        },
+                        {
+                            "id": "camp-b",
+                            "name": "Seasonal Drops",
+                            "game": { "displayName": "   ", "name": "Enshrouded" },
+                            "timeBasedDrops": [{
+                                "id": "d2",
+                                "name": "Drop 2",
+                                "requiredMinutesWatched": 60,
+                                "self": {
+                                    "dropInstanceID": "inst-2",
+                                    "currentMinutesWatched": 3,
+                                    "isClaimed": false
+                                }
+                            }]
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let drops = parse_inventory_drops(&payload);
+    assert_eq!(drops.len(), 2);
+    assert_eq!(drops[0].game_name, "World of Tanks");
+    assert_eq!(drops[1].game_name, "Enshrouded");
 }
 
 fn protocol_fixture(name: &str) -> serde_json::Value {
@@ -2123,6 +2172,13 @@ fn typed_inventory_fixtures() {
         .campaigns
         .unwrap();
     assert_eq!(campaigns[0].drops.len(), 1);
+    assert_eq!(
+        campaigns[0]
+            .game
+            .as_ref()
+            .and_then(types::DropCatalogGame::resolved_name),
+        Some("Test Game")
+    );
     assert_eq!(
         campaigns[0].drops[0]
             .self_data

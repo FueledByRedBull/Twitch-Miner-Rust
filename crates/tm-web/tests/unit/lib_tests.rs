@@ -946,6 +946,8 @@ fn static_assets_satisfy_strict_csp_and_hygiene_invariants() {
     assert!(!CSP_HEADER.contains("unsafe-inline"));
     assert!(INDEX_HTML.contains("class=\"mobile-tabs\" role=\"tablist\""));
     assert!(INDEX_HTML.contains("class=\"m-tab\" role=\"tab\""));
+    assert!(INDEX_HTML.contains("id=\"drops-game-filter-wrap\""));
+    assert!(APP_JS.contains("id: \"drops-game-filter\""));
 }
 
 #[tokio::test]
