@@ -4,43 +4,54 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0c0e">
-  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#06070a">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f2f4f8">
   <title>Twitch Miner v__TM_VERSION__ Admin Console</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="preload" href="/fonts/inter-latin-var.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/geist-latin-var.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/geist-mono-latin-var.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
   <div id="auth-gate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-ambient" aria-hidden="true"></div>
+    <button id="auth-theme-btn" type="button" class="key3d key3d-sm key3d-icon auth-theme-corner" aria-label="Toggle dark and light theme">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+    </button>
     <form id="login-form" class="auth-sheet" autocomplete="off">
       <div class="auth-head">
         <div class="brand-lockup">
-          <span class="brand-mark" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span class="brand-mark brand-mark-lg" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
           </span>
-          <span id="auth-title" class="brand-name">Twitch Miner</span>
-          <span id="auth-version" class="ver-tag">v__TM_VERSION__</span>
+          <div class="auth-brand-meta">
+            <span id="auth-title" class="brand-name ts-title">Twitch Miner</span>
+            <span id="auth-version" class="ver-tag">v__TM_VERSION__</span>
+          </div>
         </div>
-        <button id="auth-theme-btn" type="button" class="key3d key3d-sm key3d-icon" aria-label="Toggle dark and light theme">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-        </button>
       </div>
-      <p class="auth-subtitle">Sign in with your Web UI password to monitor live telemetry and manage channels, drops, and configuration.</p>
+      <div class="auth-copy-block">
+        <h1 class="auth-heading ts-title">Welcome back</h1>
+        <p class="auth-subtitle">Enter your console password to monitor watch slots, Drops, and active sessions.</p>
+      </div>
       <div class="auth-field-group">
         <label class="field-label" for="password-input">Password</label>
         <input
           id="password-input"
           name="password"
           type="password"
-          class="field-input"
+          class="field-input field-input-lg"
           autocomplete="current-password"
           placeholder="Enter Web UI password"
           required
         >
       </div>
       <p id="auth-error" class="field-error" role="alert" aria-live="assertive" hidden></p>
-      <button id="login-btn" type="submit" class="key3d key3d-primary key3d-full">Sign In</button>
+      <button id="login-btn" type="submit" class="key3d key3d-primary key3d-full key3d-lg ts-button">Sign In</button>
+      <div class="auth-foot-note">
+        <span class="status-dot is-ready" aria-hidden="true"></span>
+        <span>Local encrypted session</span>
+      </div>
     </form>
   </div>
 
@@ -53,9 +64,9 @@
           <div class="side-brand">
             <div class="brand-lockup">
               <span class="brand-mark" aria-hidden="true">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
               </span>
-              <span class="brand-name">Twitch Miner</span>
+              <span class="brand-name ts-title">Twitch Miner</span>
             </div>
             <span id="side-version" class="ver-tag">v__TM_VERSION__</span>
           </div>
@@ -76,7 +87,7 @@
               <span class="acct-switch-right">
                 <span id="side-acct-count" class="nav-count" hidden>0</span>
                 <span class="k-select-chev" aria-hidden="true">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                 </span>
               </span>
             </button>
@@ -85,33 +96,33 @@
           <nav class="side-nav" role="tablist" aria-label="Dashboard views">
             <button type="button" class="side-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
               <span class="side-btn-left">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
                 <span>Overview</span>
               </span>
             </button>
             <button type="button" class="side-btn" role="tab" id="tab-channels" aria-selected="false" aria-controls="panel-channels" data-tab="channels" tabindex="-1">
               <span class="side-btn-left">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><circle cx="12" cy="12" r="2"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><circle cx="12" cy="12" r="2"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
                 <span>Channels</span>
               </span>
               <span id="nav-count-channels" class="nav-count">0</span>
             </button>
             <button type="button" class="side-btn" role="tab" id="tab-drops" aria-selected="false" aria-controls="panel-drops" data-tab="drops" tabindex="-1">
               <span class="side-btn-left">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5" rx="1"/><line x1="12" y1="22" x2="12" y2="7"/></svg>
                 <span>Drops</span>
               </span>
               <span id="nav-count-drops" class="nav-count">0</span>
             </button>
             <button type="button" class="side-btn" role="tab" id="tab-config" aria-selected="false" aria-controls="panel-config" data-tab="config" tabindex="-1">
               <span class="side-btn-left">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>
                 <span>Config</span>
               </span>
             </button>
             <button type="button" class="side-btn" role="tab" id="tab-activity" aria-selected="false" aria-controls="panel-activity" data-tab="activity" tabindex="-1">
               <span class="side-btn-left">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
                 <span>Activity</span>
               </span>
               <span id="nav-count-activity" class="nav-count">0</span>
@@ -125,53 +136,57 @@
         </aside>
 
         <div class="main-pane">
-          <header class="pane-header">
-            <div class="header-left">
-              <span class="mobile-brand">Twitch Miner</span>
-              <button
-                id="account-switcher-mobile-btn"
-                type="button"
-                class="account-pill-mobile"
-                aria-haspopup="listbox"
-                aria-expanded="false"
-                aria-label="Switch Twitch account"
-              >
-                <span id="mob-acct-dot" class="status-dot is-muted" aria-hidden="true"></span>
-                <span id="mob-acct-label" class="acct-switch-label">Connecting</span>
-                <span id="mob-acct-count" class="nav-count" hidden>0</span>
-                <span class="k-select-chev" aria-hidden="true">
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-                </span>
-              </button>
-              <h1 id="view-heading" class="view-title desktop-view-title">Overview</h1>
-              <span class="v-div" aria-hidden="true"></span>
-              <span id="status-pill" class="status-inline is-muted" aria-live="polite">
-                <span class="status-dot is-muted" aria-hidden="true"></span>
-                <span>Connecting</span>
-              </span>
-            </div>
+          <div class="sticky-chrome">
+            <header class="pane-header">
+              <div class="pane-header-inner">
+                <div class="header-left">
+                  <span class="mobile-brand ts-title">Twitch Miner</span>
+                  <button
+                    id="account-switcher-mobile-btn"
+                    type="button"
+                    class="account-pill-mobile"
+                    aria-haspopup="listbox"
+                    aria-expanded="false"
+                    aria-label="Switch Twitch account"
+                  >
+                    <span id="mob-acct-dot" class="status-dot is-muted" aria-hidden="true"></span>
+                    <span id="mob-acct-label" class="acct-switch-label">Connecting</span>
+                    <span id="mob-acct-count" class="nav-count" hidden>0</span>
+                    <span class="k-select-chev" aria-hidden="true">
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    </span>
+                  </button>
+                  <h1 id="view-heading" class="view-title desktop-view-title ts-title">Overview</h1>
+                  <span class="v-div" aria-hidden="true"></span>
+                  <span id="status-pill" class="status-inline is-muted" aria-live="polite">
+                    <span class="status-dot is-muted" aria-hidden="true"></span>
+                    <span>Connecting</span>
+                  </span>
+                </div>
 
-            <div class="header-actions">
-              <button id="claim-btn" type="button" class="key3d key3d-primary">Claim Drops</button>
-              <button id="sync-btn" type="button" class="key3d" aria-label="Sync live status">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-                <span class="hide-xs">Sync</span>
-              </button>
-              <button id="theme-btn" type="button" class="key3d key3d-icon" aria-label="Toggle dark and light theme">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-              </button>
-            </div>
-          </header>
+                <div class="header-actions">
+                  <button id="claim-btn" type="button" class="key3d key3d-primary ts-button">Claim Drops</button>
+                  <button id="sync-btn" type="button" class="key3d" aria-label="Sync live status">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                    <span class="hide-xs">Sync</span>
+                  </button>
+                  <button id="theme-btn" type="button" class="key3d key3d-icon" aria-label="Toggle dark and light theme">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                  </button>
+                </div>
+              </div>
+            </header>
 
-          <nav class="mobile-nav" aria-label="Mobile dashboard navigation">
-            <div class="mobile-tabs" role="tablist">
-              <button type="button" class="m-tab" role="tab" data-mtab="overview" aria-selected="true">Overview</button>
-              <button type="button" class="m-tab" role="tab" data-mtab="channels" aria-selected="false">Channels</button>
-              <button type="button" class="m-tab" role="tab" data-mtab="drops" aria-selected="false">Drops</button>
-              <button type="button" class="m-tab" role="tab" data-mtab="config" aria-selected="false">Config</button>
-              <button type="button" class="m-tab" role="tab" data-mtab="activity" aria-selected="false">Activity</button>
-            </div>
-          </nav>
+            <nav class="mobile-nav" aria-label="Mobile dashboard navigation">
+              <div class="mobile-tabs" role="tablist">
+                <button type="button" class="m-tab" role="tab" data-mtab="overview" aria-selected="true">Overview</button>
+                <button type="button" class="m-tab" role="tab" data-mtab="channels" aria-selected="false">Channels</button>
+                <button type="button" class="m-tab" role="tab" data-mtab="drops" aria-selected="false">Drops</button>
+                <button type="button" class="m-tab" role="tab" data-mtab="config" aria-selected="false">Config</button>
+                <button type="button" class="m-tab" role="tab" data-mtab="activity" aria-selected="false">Activity</button>
+              </div>
+            </nav>
+          </div>
 
           <main id="main-content" class="workspace">
             <div id="auth-alert-banner" class="alert-banner is-warn" role="alert" hidden>
@@ -181,7 +196,7 @@
                 <span id="auth-alert-detail" class="meta-text" hidden></span>
               </div>
               <div class="btn-row">
-                <button type="button" class="key3d key3d-sm key3d-primary" id="auth-alert-btn">Reconnect Twitch</button>
+                <button type="button" class="key3d key3d-sm key3d-primary ts-button" id="auth-alert-btn">Reconnect Twitch</button>
               </div>
             </div>
 
@@ -191,7 +206,7 @@
                 <span id="paused-alert-msg" class="alert-banner-msg"></span>
               </div>
               <div class="btn-row">
-                <button type="button" class="key3d key3d-sm key3d-primary" id="paused-resume-btn">Resume Account</button>
+                <button type="button" class="key3d key3d-sm key3d-primary ts-button" id="paused-resume-btn">Resume Account</button>
               </div>
             </div>
 
@@ -199,7 +214,7 @@
               <span id="save-banner-msg" class="save-banner-msg">Unsaved configuration changes</span>
               <div class="btn-row">
                 <button type="button" class="key3d key3d-sm" id="discard-btn">Discard</button>
-                <button type="button" class="key3d key3d-sm key3d-primary" id="save-btn">Save Changes</button>
+                <button type="button" class="key3d key3d-sm key3d-primary ts-button" id="save-btn">Save Changes</button>
               </div>
             </div>
 
@@ -208,20 +223,20 @@
                 <div class="panel onboarding-card">
                   <div class="onboarding-head">
                     <span class="brand-mark" aria-hidden="true">
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
                     </span>
                     <div class="onboarding-titles">
-                      <h2 class="onboarding-title">Connect your Twitch account</h2>
+                      <h2 class="onboarding-title ts-title">Connect your Twitch account</h2>
                       <span class="meta-text">First-time setup</span>
                     </div>
                   </div>
                   <div class="onboarding-copy">
-                    <p>Sign in with official Twitch Device Login to auto-detect your Twitch username and start mining Watch Points and Drops immediately.</p>
-                    <p>Your session is saved locally with AES-256-GCM encryption and refreshes automatically.</p>
+                    <p>Sign in with official Twitch Device Login to detect your username and start mining Watch Points and Drops right away.</p>
+                    <p>Your session stays encrypted locally with AES-256-GCM and refreshes automatically.</p>
                   </div>
                   <div class="onboarding-actions">
-                    <button id="onboarding-connect-btn" type="button" class="key3d key3d-primary">Connect Twitch Account</button>
-                    <button id="onboarding-token-btn" type="button" class="key3d">Paste OAuth Token instead</button>
+                    <button id="onboarding-connect-btn" type="button" class="key3d key3d-primary ts-button">Connect Twitch Account</button>
+                    <button id="onboarding-token-btn" type="button" class="key3d">Paste OAuth Token</button>
                   </div>
                 </div>
               </div>
@@ -230,28 +245,30 @@
                 <section id="accounts-section" class="panel" aria-labelledby="accounts-heading" hidden>
                   <div class="panel-head">
                     <div class="panel-title-row">
-                      <h2 id="accounts-heading" class="panel-title">Supervised Accounts</h2>
+                      <h2 id="accounts-heading" class="panel-title ts-title">Supervised Accounts</h2>
                       <span id="accounts-count" class="meta-text"></span>
                     </div>
                     <div class="btn-row-tight">
                       <button type="button" class="key3d key3d-sm" id="overview-manage-accounts-btn">Manage Accounts</button>
-                      <button type="button" class="key3d key3d-sm key3d-primary" id="overview-add-account-btn">+ Add Account</button>
+                      <button type="button" class="key3d key3d-sm key3d-primary ts-button" id="overview-add-account-btn">+ Add Account</button>
                     </div>
                   </div>
                   <div id="accounts-list" class="accounts-strip"></div>
                 </section>
 
-                <div class="section-bar">
-                  <div class="panel-title-row">
-                    <h2 class="panel-title">Watch Slots</h2>
-                    <span id="slots-summary" class="meta-text">0/2 active</span>
+                <div class="work-section">
+                  <div class="section-bar">
+                    <div class="panel-title-row">
+                      <h2 class="section-heading ts-title">Watch Slots</h2>
+                      <span id="slots-summary" class="meta-text">0/2 active</span>
+                    </div>
+                    <div class="btn-row">
+                      <button type="button" class="key3d key3d-sm" id="swap-slots-btn">Swap Slots</button>
+                      <button type="button" class="key3d key3d-sm" id="auto-slots-btn">Auto Priority</button>
+                    </div>
                   </div>
-                  <div class="btn-row">
-                    <button type="button" class="key3d key3d-sm" id="swap-slots-btn">Swap</button>
-                    <button type="button" class="key3d key3d-sm" id="auto-slots-btn">Auto Priority</button>
-                  </div>
+                  <div id="slots-grid" class="slots-grid"></div>
                 </div>
-                <div id="slots-grid" class="slots-grid"></div>
 
                 <div id="kpi-strip" class="kpi-strip" aria-label="Session telemetry"></div>
 
@@ -259,7 +276,7 @@
                   <div class="panel">
                     <div class="panel-head">
                       <div class="panel-title-row">
-                        <h2 class="panel-title">Earnings Telemetry</h2>
+                        <h2 class="panel-title ts-title">Earnings Telemetry</h2>
                         <span id="chart-total" class="meta-text">0 pts</span>
                       </div>
                       <div class="btn-row-tight">
@@ -292,7 +309,7 @@
 
                   <div class="panel">
                     <div class="panel-head">
-                      <h2 class="panel-title">Node Vitals</h2>
+                      <h2 class="panel-title ts-title">Node Vitals</h2>
                       <span id="vitals-host-label" class="meta-text">local</span>
                     </div>
                     <div id="vitals-list" class="vitals-list"></div>
@@ -302,10 +319,10 @@
                 <div class="panel">
                   <div class="panel-head">
                     <div class="panel-title-row">
-                      <h2 class="panel-title">Channels</h2>
+                      <h2 class="panel-title ts-title">Channels</h2>
                       <span id="overview-ch-meta" class="meta-text"></span>
                     </div>
-                    <button type="button" class="key3d key3d-sm" id="goto-channels-btn">Add or Manage</button>
+                    <button type="button" class="key3d key3d-sm" id="goto-channels-btn">Manage Channels</button>
                   </div>
                   <div class="scroll-x">
                     <table class="data-table">
@@ -332,7 +349,7 @@
                 <div class="panel">
                   <div class="panel-head">
                     <div class="panel-title-row">
-                      <h2 class="panel-title">Monitored Channels</h2>
+                      <h2 class="panel-title ts-title">Monitored Channels</h2>
                       <span id="channels-summary" class="meta-text"></span>
                     </div>
                     <div class="segmented" role="group" aria-label="Filter channels by status">
@@ -344,12 +361,12 @@
                   </div>
 
                   <form id="add-streamer-form" class="url-bar" novalidate>
-                    <label for="streamer-url-input" class="url-bar-label">Add streamer by Twitch link or username</label>
+                    <label for="streamer-url-input" class="url-bar-label">Add channel by Twitch link or username</label>
                     <div class="url-bar-row">
                       <div class="url-bar-input-wrap">
                         <input id="streamer-url-input" type="text" class="field-input" placeholder="Paste https://www.twitch.tv/channel or type a username" autocapitalize="none" autocorrect="off" enterkeyhint="done">
                       </div>
-                      <button id="add-streamer-btn" type="submit" class="key3d key3d-primary">Add Streamer</button>
+                      <button id="add-streamer-btn" type="submit" class="key3d key3d-primary ts-button">Add Streamer</button>
                     </div>
                     <div id="url-parse-preview" class="url-preview"></div>
                     <p id="url-parse-error" class="field-error" role="alert" hidden></p>
@@ -360,7 +377,7 @@
                       <label for="channel-search" class="sr-only">Filter channels</label>
                       <input id="channel-search" type="search" class="field-input" placeholder="Filter by login or game" enterkeyhint="search" autocapitalize="none" autocorrect="off">
                     </div>
-                    <span class="meta-text">Select a row to pin a slot or customize channel overrides</span>
+                    <span class="meta-text">Select a channel row to pin a slot or edit overrides</span>
                   </div>
 
                   <div class="scroll-x">
@@ -387,12 +404,12 @@
                 <div class="panel">
                   <div class="panel-head">
                     <div class="panel-title-row">
-                      <h2 class="panel-title">Active Drop Campaigns</h2>
+                      <h2 class="panel-title ts-title">Active Drop Campaigns</h2>
                       <span id="drops-meta" class="meta-text"></span>
                     </div>
                     <div class="drops-head-actions">
                       <div id="drops-game-filter-wrap" class="drops-filter-wrap" hidden></div>
-                      <button type="button" class="key3d key3d-sm key3d-primary" id="drops-claim-btn">Check &amp; Claim</button>
+                      <button type="button" class="key3d key3d-sm key3d-primary ts-button" id="drops-claim-btn">Check &amp; Claim</button>
                     </div>
                   </div>
                   <div id="drops-list"></div>
@@ -400,12 +417,12 @@
 
                 <div class="cfg-grid">
                   <div class="panel">
-                    <div class="panel-head"><h2 class="panel-title">Drop Diagnostics &amp; Benches</h2></div>
+                    <div class="panel-head"><h2 class="panel-title ts-title">Drop Diagnostics &amp; Benches</h2></div>
                     <div id="drops-diag" class="panel-body"></div>
                   </div>
                   <div class="panel">
                     <div class="panel-head">
-                      <h2 class="panel-title">Global Quests &amp; Badges</h2>
+                      <h2 class="panel-title ts-title">Global Quests &amp; Badges</h2>
                       <span id="quests-meta" class="meta-text"></span>
                     </div>
                     <div id="quests-body" class="panel-body"></div>
@@ -440,7 +457,7 @@
               <div class="cfg-grid">
                 <div class="panel">
                   <div class="panel-head">
-                    <h2 class="panel-title">Live Event Feed</h2>
+                    <h2 class="panel-title ts-title">Live Event Feed</h2>
                     <div class="segmented" role="group" aria-label="Filter feed events">
                       <button type="button" class="seg-btn" data-feed-filter="all" aria-pressed="true">All</button>
                       <button type="button" class="seg-btn" data-feed-filter="drops" aria-pressed="false">Drops</button>
@@ -453,7 +470,7 @@
 
                 <div class="panel">
                   <div class="panel-head">
-                    <h2 class="panel-title">Background Tasks</h2>
+                    <h2 class="panel-title ts-title">Background Tasks</h2>
                     <span id="tasks-meta" class="meta-text"></span>
                   </div>
                   <div class="scroll-x">
@@ -487,7 +504,7 @@
     <div class="modal-dialog modal-auth">
       <div class="modal-head">
         <div class="panel-title-row">
-          <h2 id="auth-modal-title" class="modal-title">Connect Twitch Account</h2>
+          <h2 id="auth-modal-title" class="modal-title ts-title">Connect Twitch Account</h2>
           <span id="auth-modal-badge" class="pill pill-mono" hidden></span>
         </div>
         <button id="auth-modal-close" type="button" class="key3d key3d-sm key3d-icon" aria-label="Close Twitch connection dialog">
@@ -533,7 +550,7 @@
             <p id="auth-device-options-error" class="field-error" role="alert" hidden></p>
 
             <div class="modal-actions">
-              <button id="auth-generate-btn" type="button" class="key3d key3d-primary">Generate Activation Code</button>
+              <button id="auth-generate-btn" type="button" class="key3d key3d-primary ts-button">Generate Activation Code</button>
             </div>
           </div>
 
@@ -544,7 +561,7 @@
               <button id="auth-copy-code-btn" type="button" class="key3d key3d-sm">Copy Code</button>
             </div>
             <div class="device-activate-row">
-              <a id="auth-activate-link" href="https://www.twitch.tv/activate" target="_blank" rel="noopener noreferrer" class="key3d key3d-primary key3d-full">Open twitch.tv/activate</a>
+              <a id="auth-activate-link" href="https://www.twitch.tv/activate" target="_blank" rel="noopener noreferrer" class="key3d key3d-primary key3d-full ts-button">Open twitch.tv/activate</a>
             </div>
             <div class="auth-progress-track" aria-hidden="true">
               <div id="auth-progress-fill" class="auth-progress-fill"></div>
@@ -564,7 +581,7 @@
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
                 <span>Connected</span>
               </span>
-              <span id="auth-complete-msg" class="drop-name">Connected — starting miner...</span>
+              <span id="auth-complete-msg" class="drop-name">Connected, starting miner...</span>
             </div>
           </div>
 
@@ -576,7 +593,7 @@
               </div>
             </div>
             <div class="modal-actions">
-              <button id="auth-retry-btn" type="button" class="key3d key3d-primary">Generate New Code</button>
+              <button id="auth-retry-btn" type="button" class="key3d key3d-primary ts-button">Generate New Code</button>
               <button id="auth-fail-back-btn" type="button" class="key3d">Back</button>
             </div>
           </div>
@@ -623,7 +640,7 @@
           <p id="auth-token-error" class="field-error" role="alert" hidden></p>
 
           <div class="modal-actions">
-            <button id="auth-import-btn" type="submit" class="key3d key3d-primary">Validate &amp; Connect</button>
+            <button id="auth-import-btn" type="submit" class="key3d key3d-primary ts-button">Validate &amp; Connect</button>
           </div>
         </form>
       </div>
@@ -634,11 +651,11 @@
     <div class="modal-dialog modal-accounts">
       <div class="modal-head">
         <div class="panel-title-row">
-          <h2 id="accounts-modal-title" class="modal-title">Manage Twitch Accounts</h2>
+          <h2 id="accounts-modal-title" class="modal-title ts-title">Manage Twitch Accounts</h2>
           <span id="accounts-modal-counter" class="meta-text">0 / 8 accounts</span>
         </div>
         <div class="btn-row-tight">
-          <button id="accounts-modal-add-btn" type="button" class="key3d key3d-sm key3d-primary">+ Add Twitch Account</button>
+          <button id="accounts-modal-add-btn" type="button" class="key3d key3d-sm key3d-primary ts-button">+ Add Twitch Account</button>
           <button id="accounts-modal-close" type="button" class="key3d key3d-sm key3d-icon" aria-label="Close account manager">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
