@@ -35,7 +35,7 @@ impl WebBackend for MockBackend {
         serde_json::json!({
             "schema_version": 6,
             "state": "ready",
-            "version": "0.5.1",
+            "version": "0.5.2",
             "tasks": []
         })
     }
@@ -413,7 +413,7 @@ impl WebBackend for RichMockBackend {
         serde_json::json!({
             "schema_version": 6,
             "state": "ready",
-            "version": "0.5.1",
+            "version": "0.5.2",
             "tasks": []
         })
     }
@@ -594,7 +594,7 @@ async fn v05_endpoints_origin_csrf_body_limits_and_validation() {
     assert_eq!(dash.status(), reqwest::StatusCode::OK);
     let dash_json: serde_json::Value = dash.json().await.unwrap();
     assert_eq!(dash_json["dashboard"]["host"]["hostname"], "pi-test");
-    assert_eq!(dash_json["dashboard"]["status"]["version"], "0.5.1");
+    assert_eq!(dash_json["dashboard"]["status"]["version"], "0.5.2");
 
     // GET /api/earnings?range=7d
     let earn = client
@@ -946,6 +946,69 @@ fn static_assets_satisfy_strict_csp_and_hygiene_invariants() {
     assert!(!CSP_HEADER.contains("unsafe-inline"));
     assert!(INDEX_HTML.contains("class=\"mobile-tabs\" role=\"tablist\""));
     assert!(INDEX_HTML.contains("class=\"m-tab\" role=\"tab\""));
+    assert!(INDEX_HTML.contains("id=\"drops-game-filter-wrap\""));
+    assert!(APP_JS.contains("id: \"drops-game-filter\""));
+}
+
+#[tokio::test]
+async fn login_and_sidebar_html_stamp_package_version() {
+    let (addr, _backend, stop_tx, handle) = start_test_server().await;
+    let client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let origin = format!("http://{addr}");
+    let version = env!("CARGO_PKG_VERSION");
+
+    let html = client
+        .get(format!("{origin}/"))
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains(&format!(
+            "<title>Twitch Miner v{version} Admin Console</title>"
+        )),
+        "expected stamped document title for v{version}"
+    );
+    assert!(
+        html.contains(&format!(
+            "<span id=\"auth-version\" class=\"ver-tag\">v{version}</span>"
+        )),
+        "expected stamped login version badge for v{version}"
+    );
+    assert!(
+        html.contains(&format!(
+            "<span id=\"side-version\" class=\"ver-tag\">v{version}</span>"
+        )),
+        "expected stamped sidebar version badge for v{version}"
+    );
+    assert!(
+        !html.contains("__TM_VERSION__"),
+        "index.html still contains unreplaced version placeholder"
+    );
+
+    let js = client
+        .get(format!("{origin}/app.js"))
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        js.contains(&format!("\"v{version}\"")),
+        "expected stamped fallback version in app.js for v{version}"
+    );
+    assert!(
+        !js.contains("__TM_VERSION__"),
+        "app.js still contains unreplaced version placeholder"
+    );
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
 }
 
 #[tokio::test]
@@ -959,7 +1022,9 @@ async fn static_assets_gzip_etag_and_304_not_modified() {
         ("/app.css", APP_CSS, APP_CSS_GZ),
         ("/app.js", APP_JS, APP_JS_GZ),
     ] {
-        let normalized_source = source.replace("\r\n", "\n");
+        let normalized_source = source
+            .replace("\r\n", "\n")
+            .replace("__TM_VERSION__", env!("CARGO_PKG_VERSION"));
 
         // Plaintext response when Accept-Encoding omits gzip
         let plain_resp = raw_client
@@ -2388,81 +2453,90 @@ async fn handle_fuzz_bytes_covers_account_and_auth_routes() {
 }
 
 #[tokio::test]
-async fn inter_font_woff2_is_served_with_immutable_cache_etag_304_and_security_headers() {
+async fn embedded_geist_fonts_woff2_are_served_with_immutable_cache_etag_304_and_security_headers()
+{
     let (addr, _backend, stop_tx, handle) = start_test_server().await;
     let client = reqwest::Client::new();
     let origin = format!("http://{addr}");
 
-    let resp = client
-        .get(format!("{origin}/fonts/inter-latin-var.woff2"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "font/woff2");
-    assert!(resp.headers().contains_key(CONTENT_SECURITY_POLICY));
-    assert_eq!(
-        resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
-        "nosniff"
-    );
-    assert_eq!(resp.headers().get(REFERRER_POLICY).unwrap(), "no-referrer");
-    let cache_ctrl = resp.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap();
-    assert!(cache_ctrl.contains("immutable"), "{cache_ctrl}");
-    assert_eq!(cache_ctrl, "private, max-age=31536000, immutable");
-    let etag = resp
-        .headers()
-        .get(ETAG)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert!(!etag.is_empty());
+    for (path, expected_bytes) in [
+        ("/fonts/geist-latin-var.woff2", GEIST_FONT_WOFF2),
+        ("/fonts/geist-mono-latin-var.woff2", GEIST_MONO_FONT_WOFF2),
+    ] {
+        assert!(
+            INDEX_HTML.contains(&format!(
+                r#"<link rel="preload" href="{path}" as="font" type="font/woff2" crossorigin>"#
+            )),
+            "index.html must preload {path}"
+        );
 
-    let body = resp.bytes().await.unwrap();
-    assert!(body.starts_with(b"wOF2"));
-    assert_eq!(body.as_ref(), INTER_FONT_WOFF2);
+        let resp = client.get(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "font/woff2");
+        assert!(resp.headers().contains_key(CONTENT_SECURITY_POLICY));
+        assert_eq!(
+            resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(resp.headers().get(REFERRER_POLICY).unwrap(), "no-referrer");
+        let cache_ctrl = resp.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap();
+        assert!(cache_ctrl.contains("immutable"), "{cache_ctrl}");
+        assert_eq!(cache_ctrl, "private, max-age=31536000, immutable");
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(!etag.is_empty());
 
-    // Matching If-None-Match returns 304 Not Modified with security headers & Cache-Control.
-    let not_mod = client
-        .get(format!("{origin}/fonts/inter-latin-var.woff2"))
-        .header(IF_NONE_MATCH, &etag)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
-    assert!(not_mod.headers().contains_key(CONTENT_SECURITY_POLICY));
-    assert_eq!(
-        not_mod.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
-        "nosniff"
-    );
-    assert_eq!(
-        not_mod.headers().get(REFERRER_POLICY).unwrap(),
-        "no-referrer"
-    );
-    assert_eq!(
-        not_mod.headers().get(CACHE_CONTROL).unwrap(),
-        "private, max-age=31536000, immutable"
-    );
-    assert_eq!(not_mod.headers().get(ETAG).unwrap(), etag.as_str());
-    assert!(not_mod.bytes().await.unwrap().is_empty());
+        let body = resp.bytes().await.unwrap();
+        assert!(body.starts_with(b"wOF2"));
+        assert_eq!(body.as_ref(), expected_bytes);
 
-    // Non-GET methods return 405 Method Not Allowed.
-    let post_resp = client
-        .post(format!("{origin}/fonts/inter-latin-var.woff2"))
-        .header(ORIGIN, &origin)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(post_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        // Matching If-None-Match returns 304 Not Modified with security headers & Cache-Control.
+        let not_mod = client
+            .get(format!("{origin}{path}"))
+            .header(IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
+        assert!(not_mod.headers().contains_key(CONTENT_SECURITY_POLICY));
+        assert_eq!(
+            not_mod.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            not_mod.headers().get(REFERRER_POLICY).unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            not_mod.headers().get(CACHE_CONTROL).unwrap(),
+            "private, max-age=31536000, immutable"
+        );
+        assert_eq!(not_mod.headers().get(ETAG).unwrap(), etag.as_str());
+        assert!(not_mod.bytes().await.unwrap().is_empty());
 
-    // Disallowed Host is rejected with 421.
-    let rebind = client
-        .get(format!("{origin}/fonts/inter-latin-var.woff2"))
-        .header(HOST, "evil.example:8787")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rebind.status(), reqwest::StatusCode::MISDIRECTED_REQUEST);
+        // Non-GET methods return 405 Method Not Allowed.
+        let post_resp = client
+            .post(format!("{origin}{path}"))
+            .header(ORIGIN, &origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+        // Disallowed Host is rejected with 421.
+        let rebind = client
+            .get(format!("{origin}{path}"))
+            .header(HOST, "evil.example:8787")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), reqwest::StatusCode::MISDIRECTED_REQUEST);
+    }
 
     let _ = stop_tx.send(true);
     handle.await.unwrap();

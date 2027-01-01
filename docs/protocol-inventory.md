@@ -364,7 +364,8 @@ prevent ordinary channel-points watching.
 
 ### Reward-level inventory selection
 
-`Inventory` retains `timeBasedDrops.id`, campaign ID, `startAt`/`endAt`,
+`Inventory` retains `timeBasedDrops.id`, campaign ID, `game.displayName`
+(falling back to `game.name`), `startAt`/`endAt`,
 `requiredMinutesWatched`, `requiredSubs`, and the viewer's partial progress even
 when `self.dropInstanceID` is null. Claim requests still require a nonempty
 instance ID, complete progress, and an unclaimed reward. Prerequisites use

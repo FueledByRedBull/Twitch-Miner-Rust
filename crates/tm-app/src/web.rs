@@ -1390,6 +1390,7 @@ pub(crate) fn resolve_watch_slots(
 #[derive(Clone, Copy)]
 pub(crate) struct DropProgressEntry<'a> {
     campaign_name: &'a str,
+    game_name: &'a str,
     current_minutes: i64,
     required_minutes: i64,
     is_claimed: bool,
@@ -1408,6 +1409,7 @@ pub(crate) fn extract_drop_progress(status_val: &Value) -> Vec<DropProgressEntry
         .filter_map(|item| {
             Some(DropProgressEntry {
                 campaign_name: item.get("campaign_name")?.as_str().unwrap_or(""),
+                game_name: item.get("game_name").and_then(Value::as_str).unwrap_or(""),
                 current_minutes: item.get("current_minutes_watched")?.as_i64()?,
                 required_minutes: item.get("required_minutes_watched")?.as_i64()?,
                 is_claimed: item
@@ -1445,6 +1447,11 @@ fn compute_drop_pct(
             })
             .collect();
         if !game.is_empty() {
+            if let Some(matched) = matches.iter().copied().find(|entry| {
+                !entry.game_name.is_empty() && entry.game_name.eq_ignore_ascii_case(game)
+            }) {
+                return calc(matched);
+            }
             let game_lower = game.to_ascii_lowercase();
             if let Some(matched) = matches.iter().copied().find(|entry| {
                 entry
@@ -1461,6 +1468,14 @@ fn compute_drop_pct(
     }
 
     if !game.is_empty() {
+        if let Some(matched) = drop_progress.iter().find(|entry| {
+            !entry.is_claimed
+                && entry.required_minutes > 0
+                && !entry.game_name.is_empty()
+                && entry.game_name.eq_ignore_ascii_case(game)
+        }) {
+            return calc(matched);
+        }
         let game_lower = game.to_ascii_lowercase();
         if let Some(matched) = drop_progress.iter().find(|entry| {
             if entry.is_claimed || entry.required_minutes <= 0 {

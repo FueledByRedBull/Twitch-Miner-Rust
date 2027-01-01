@@ -1,6 +1,20 @@
 # Changelog
 
-## 0.5.1 - Unreleased
+## 0.5.2 - Unreleased
+
+- Redesigned the embedded Web UI for dark and light themes with translucent
+  chrome, separated KPI tiles, updated watch-slot and Drop campaign cards,
+  squircle containers paired with capsule controls, swipe-to-dismiss toasts,
+  and self-hosted `Geist` and `Geist Mono` variable fonts.
+- Added a per-game filter and game tags to the Web UI Drops panel, populated
+  from Twitch campaign metadata so campaigns can be narrowed by game.
+- Fixed the Web UI login page, browser title, and fallback sidebar version
+  label to stamp the running package version at build time instead of showing
+  a hardcoded `v0.5`.
+- Dependency updates: `tokio` 1.55.0 (workspace and `/fuzz`) and
+  `taiki-e/install-action` 2.91.6.
+
+## 0.5.1 - 2027-01-01
 
 - Web UI earnings chart timestamps now render in the browser's local time zone
   using `ts_unix`, and `EarningsSeries` exposes `bucket_seconds` so the

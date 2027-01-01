@@ -241,7 +241,7 @@ impl SingleHarness {
                 "state": "ready",
                 "started_at_unix": now_unix.saturating_sub(3600),
                 "heartbeat_at_unix": now_unix,
-                "version": "0.5.1",
+                "version": "0.5.2",
                 "tasks": [],
                 "counters": {
                     "claims": 2,
@@ -2565,5 +2565,47 @@ mod wave2_supervisor_tests {
 
         let _ = stop_tx.send(true);
         server_handle.await.unwrap();
+    }
+
+    #[test]
+    fn compute_drop_pct_matches_by_game_name_when_campaign_differs() {
+        let status_val = json!({
+            "counters": {
+                "drop_progress": [
+                    {
+                        "drop_key": "drop-wot-1",
+                        "reward_name": "Drop 1",
+                        "campaign_name": "Festive Token Store #12",
+                        "game_name": "World of Tanks",
+                        "current_minutes_watched": 90,
+                        "required_minutes_watched": 180,
+                        "is_claimed": false,
+                        "observed_at_unix": 1_700_000_000_u64
+                    }
+                ]
+            }
+        });
+        let progress = super::super::extract_drop_progress(&status_val);
+        let streamers = vec![super::super::WebStreamerView {
+            username: String::from("tanker"),
+            channel_id: String::from("42"),
+            channel_points: 1000,
+            is_online: true,
+            discovered: false,
+            game_name: String::from("World of Tanks"),
+            has_active_drop_campaign: true,
+            drop_watch_target: None,
+            watch_streak_missing: false,
+            last_server_confirmed_points_at: None,
+            last_context_observed_at: None,
+        }];
+        let channels = super::super::build_channels(
+            &streamers,
+            &[],
+            &std::collections::BTreeMap::new(),
+            &progress,
+        );
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].drop_pct, Some(50));
     }
 }

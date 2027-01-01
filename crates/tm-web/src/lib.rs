@@ -56,7 +56,8 @@ const SSE_SNAPSHOT_COALESCE_WINDOW: Duration = Duration::from_secs(2);
 const INDEX_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"));
 const APP_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css.gz"));
 const APP_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"));
-const INTER_FONT_WOFF2: &[u8] = include_bytes!("../assets/inter-latin-var.woff2");
+const GEIST_FONT_WOFF2: &[u8] = include_bytes!("../assets/geist-latin-var.woff2");
+const GEIST_MONO_FONT_WOFF2: &[u8] = include_bytes!("../assets/geist-mono-latin-var.woff2");
 const FAVICON_SVG: &[u8] = include_bytes!("../assets/favicon.svg");
 
 struct StaticAsset {
@@ -137,9 +138,15 @@ impl RawStaticAsset {
     }
 }
 
-static INTER_FONT_ASSET: RawStaticAsset = RawStaticAsset::new(
+static GEIST_FONT_ASSET: RawStaticAsset = RawStaticAsset::new(
     "font/woff2",
-    INTER_FONT_WOFF2,
+    GEIST_FONT_WOFF2,
+    "private, max-age=31536000, immutable",
+);
+
+static GEIST_MONO_FONT_ASSET: RawStaticAsset = RawStaticAsset::new(
+    "font/woff2",
+    GEIST_MONO_FONT_WOFF2,
     "private, max-age=31536000, immutable",
 );
 
@@ -816,8 +823,11 @@ fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, St
         (&Method::GET, "/") => Ok(Endpoint::Static(&INDEX_ASSET)),
         (&Method::GET, "/app.css") => Ok(Endpoint::Static(&CSS_ASSET)),
         (&Method::GET, "/app.js") => Ok(Endpoint::Static(&JS_ASSET)),
-        (&Method::GET, "/fonts/inter-latin-var.woff2") => {
-            Ok(Endpoint::StaticRaw(&INTER_FONT_ASSET))
+        (&Method::GET, "/fonts/geist-latin-var.woff2") => {
+            Ok(Endpoint::StaticRaw(&GEIST_FONT_ASSET))
+        }
+        (&Method::GET, "/fonts/geist-mono-latin-var.woff2") => {
+            Ok(Endpoint::StaticRaw(&GEIST_MONO_FONT_ASSET))
         }
         (&Method::GET, "/favicon.svg") => Ok(Endpoint::StaticRaw(&FAVICON_ASSET)),
         (&Method::POST, "/api/login") => Ok(Endpoint::Login),
@@ -844,7 +854,8 @@ fn match_endpoint<'a>(method: &Method, path: &'a str) -> Result<Endpoint<'a>, St
             "/"
             | "/app.css"
             | "/app.js"
-            | "/fonts/inter-latin-var.woff2"
+            | "/fonts/geist-latin-var.woff2"
+            | "/fonts/geist-mono-latin-var.woff2"
             | "/favicon.svg"
             | "/api/login"
             | "/api/logout"

@@ -212,6 +212,8 @@ pub(crate) struct DropProgressSnapshot {
     pub(crate) drop_key: String,
     pub(crate) reward_name: String,
     pub(crate) campaign_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) game_name: String,
     pub(crate) current_minutes_watched: i64,
     pub(crate) required_minutes_watched: i64,
     pub(crate) is_claimed: bool,
@@ -554,6 +556,7 @@ impl HealthTracker {
             drop_key,
             reward_name: drop.reward_name.clone(),
             campaign_name: drop.campaign_name.clone(),
+            game_name: drop.game_name.clone(),
             current_minutes_watched: drop.current_minutes_watched.max(0),
             required_minutes_watched: drop.required_minutes_watched.max(0),
             is_claimed: drop.is_claimed,

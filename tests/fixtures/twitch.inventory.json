@@ -6,6 +6,10 @@
           {
             "id": "campaign-1",
             "name": "Campaign",
+            "game": {
+              "displayName": "Test Game",
+              "name": "Test Game"
+            },
             "timeBasedDrops": [
               {
                 "name": "Reward",
