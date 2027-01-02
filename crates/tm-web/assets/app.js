@@ -475,6 +475,15 @@
         try { t.setPointerCapture(e.pointerId); } catch (_) {}
       }
     });
+    let dragRaf = 0;
+    let pendingDx = 0;
+    let pendingRawDx = 0;
+    const cancelDragRaf = () => {
+      if (dragRaf) {
+        window.cancelAnimationFrame(dragRaf);
+        dragRaf = 0;
+      }
+    };
     t.addEventListener("pointermove", (e) => {
       if (!dragging || e.pointerId !== dragPointerId || gone) return;
       const rawDx = e.clientX - startX;
@@ -491,16 +500,27 @@
       }
       const now = performance.now();
       samples.push({ x: e.clientX, t: now });
-      if (samples.length > 5) samples.shift();
+      while (samples.length > 2 && now - samples[0].t > 80) samples.shift();
       currentDx = rawDx < 0 ? rubberband(rawDx) : rawDx;
-      t.style.transform = `translate3d(${currentDx.toFixed(1)}px, 0, 0)`;
-      if (rawDx > 0) {
-        t.style.opacity = String(Math.max(0.25, 1 - rawDx / 220));
+      pendingDx = currentDx;
+      pendingRawDx = rawDx;
+      if (!dragRaf) {
+        dragRaf = window.requestAnimationFrame(() => {
+          dragRaf = 0;
+          if (!dragging || gone) return;
+          t.style.transform = `translate3d(${pendingDx.toFixed(1)}px, 0, 0)`;
+          if (pendingRawDx > 0) {
+            t.style.opacity = String(Math.max(0.25, 1 - pendingRawDx / 220));
+          } else {
+            t.style.opacity = "";
+          }
+        });
       }
     });
     const finishSwipe = (e) => {
       if (!dragging || e.pointerId !== dragPointerId) return;
       dragging = false;
+      cancelDragRaf();
       t.classList.remove("is-dragging");
       if (!committed) {
         startTimer();
@@ -508,9 +528,9 @@
       }
       const first = samples[0];
       const last = samples[samples.length - 1];
-      const dt = Math.max(16, last.t - first.t);
+      const dt = Math.max(4, last.t - first.t);
       const rawDx = last.x - startX;
-      const velocityPxPerMs = (last.x - first.x) / dt;
+      const velocityPxPerMs = samples.length >= 2 ? (last.x - first.x) / dt : 0;
       const projected = rawDx + (velocityPxPerMs * 0.992) / (1 - 0.992);
       if (rawDx >= 68 || velocityPxPerMs > 0.14 || projected >= 130) {
         t.style.transform = "";
@@ -2201,22 +2221,26 @@
     $("chart-total").textContent = `${numFmt.format(grand)} pts (${state.range})`;
     $("chart-peak").textContent = `Peak ${numFmt.format(peak)} pts`;
 
+    const readoutHead = el("span", "chart-readout-head", "");
+    const readoutDetail = el("span", "chart-readout-detail", "");
+    readoutEl.replaceChildren(readoutHead, readoutDetail);
     const setReadout = (idx) => {
-      const out = $("chart-readout");
-      out.replaceChildren();
       if (idx < 0 || idx >= series.length) {
-        out.appendChild(el("span", "chart-readout-detail", "Hover or tab across points to inspect breakdown"));
+        readoutHead.hidden = true;
+        readoutHead.textContent = "";
+        readoutDetail.textContent = "Hover or tab across points to inspect breakdown";
         return;
       }
       const p = series[idx];
       const prog = p.inProgress ? fmtBucketProgress(p.elapsedSecs, p.bucketSecs) : "";
       const headSuffix = p.inProgress ? (prog ? ` (in progress \u00b7 ${prog})` : " (in progress)") : "";
-      out.appendChild(el("span", "chart-readout-head", `${p.label}${headSuffix}  ${numFmt.format(p.total)} pts`));
+      readoutHead.hidden = false;
+      readoutHead.textContent = `${p.label}${headSuffix}  ${numFmt.format(p.total)} pts`;
       const parts = [`Watch ${numFmt.format(p.watch)}`, `Claims ${numFmt.format(p.claim)}`];
       if (p.streak) parts.push(`Streaks ${numFmt.format(p.streak)}`);
       if (p.raid) parts.push(`Raids ${numFmt.format(p.raid)}`);
       if (p.other) parts.push(`Other ${numFmt.format(p.other)}`);
-      out.appendChild(el("span", "chart-readout-detail", parts.join(", ")));
+      readoutDetail.textContent = parts.join(", ");
     };
     setReadout(state.activeIdx);
 
@@ -2373,7 +2397,9 @@
       const stepW = plotW / Math.max(1, series.length);
       const stride = W < 420 && series.length > 8 ? 3 : series.length > 8 ? 2 : 1;
 
-      const updateHover = (idx) => {
+      let hoverRaf = 0;
+      let pendingHoverIdx = -1;
+      const applyHover = (idx) => {
         state.activeIdx = idx;
         if (idx >= 0 && idx < totalPts.length) {
           const pt = totalPts[idx];
@@ -2386,6 +2412,15 @@
           dotOuter.classList.remove("is-on");
         }
         setReadout(idx);
+      };
+      const updateHover = (idx) => {
+        pendingHoverIdx = idx;
+        if (!hoverRaf) {
+          hoverRaf = window.requestAnimationFrame(() => {
+            hoverRaf = 0;
+            applyHover(pendingHoverIdx);
+          });
+        }
       };
 
       series.forEach((pt, i) => {
@@ -2423,7 +2458,7 @@
       });
 
       svg.addEventListener("pointerleave", () => updateHover(-1));
-      if (state.activeIdx >= 0 && state.activeIdx < totalPts.length) updateHover(state.activeIdx);
+      if (state.activeIdx >= 0 && state.activeIdx < totalPts.length) applyHover(state.activeIdx);
     } else {
       const step = plotW / series.length;
       const barW = Math.min(30, Math.max(10, step * 0.56));
@@ -2431,6 +2466,30 @@
 
       svg.appendChild(crosshair);
       svg.appendChild(dataLayer);
+
+      let barHoverRaf = 0;
+      let pendingBarIdx = -1;
+      let pendingBarCx = 0;
+      const applyBarHover = (idx, cxVal) => {
+        state.activeIdx = idx;
+        if (idx >= 0 && idx < series.length) {
+          crosshair.style.transform = `translate3d(${cxVal.toFixed(1)}px, 0, 0)`;
+          crosshair.classList.add("is-on");
+        } else {
+          crosshair.classList.remove("is-on");
+        }
+        setReadout(idx);
+      };
+      const scheduleBarHover = (idx, cxVal) => {
+        pendingBarIdx = idx;
+        pendingBarCx = cxVal;
+        if (!barHoverRaf) {
+          barHoverRaf = window.requestAnimationFrame(() => {
+            barHoverRaf = 0;
+            applyBarHover(pendingBarIdx, pendingBarCx);
+          });
+        }
+      };
 
       series.forEach((pt, i) => {
         const gx = padL + i * step;
@@ -2505,23 +2564,14 @@
           col.appendChild(xl);
         }
 
-        const activate = () => {
-          state.activeIdx = i;
-          crosshair.style.transform = `translate3d(${cx.toFixed(1)}px, 0, 0)`;
-          crosshair.classList.add("is-on");
-          setReadout(i);
-        };
+        const activate = () => scheduleBarHover(i, cx);
         col.addEventListener("pointerenter", activate);
         col.addEventListener("focus", activate);
         col.addEventListener("click", activate);
         dataLayer.appendChild(col);
       });
 
-      svg.addEventListener("pointerleave", () => {
-        state.activeIdx = -1;
-        crosshair.classList.remove("is-on");
-        setReadout(-1);
-      });
+      svg.addEventListener("pointerleave", () => scheduleBarHover(-1, 0));
       if (state.activeIdx >= 0 && state.activeIdx < series.length) {
         const activeCx = padL + state.activeIdx * step + step / 2;
         crosshair.style.transform = `translate3d(${activeCx.toFixed(1)}px, 0, 0)`;
@@ -4870,11 +4920,15 @@
   function playSyncSettle() {
     if (reducedMotion()) return;
     const targets = [$("slots-grid"), $("kpi-strip"), document.querySelector(".overview-mid"), $("overview-channels-body")?.closest(".panel")].filter(Boolean);
-    targets.forEach((node, i) => {
+    targets.forEach((node) => {
       node.classList.remove("is-settling", "is-settling-1", "is-settling-2", "is-settling-3", "is-settling-4");
-      void node.offsetWidth;
-      node.classList.add("is-settling", `is-settling-${Math.min(4, i + 1)}`);
-      window.setTimeout(() => node.classList.remove("is-settling", `is-settling-${Math.min(4, i + 1)}`), 420);
+    });
+    window.requestAnimationFrame(() => {
+      targets.forEach((node, i) => {
+        const cls = `is-settling-${Math.min(4, i + 1)}`;
+        node.classList.add("is-settling", cls);
+        window.setTimeout(() => node.classList.remove("is-settling", cls), 420);
+      });
     });
   }
 
