@@ -342,8 +342,6 @@ html, body {
   padding: 0;
   min-height: 100%;
   background: var(--bg);
-  background-image: var(--bg-glow);
-  background-attachment: fixed;
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 14px;
@@ -353,7 +351,19 @@ html, body {
   font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1, "cv11" 1, "ss03" 1;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
+  text-rendering: auto;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image: var(--bg-glow);
+  background-repeat: no-repeat;
+  contain: strict;
+  transform: translateZ(0);
 }
 
 .ts-title {
@@ -440,6 +450,7 @@ button, [role="tab"], [role="switch"] {
    ======================================================================== */
 .auth-gate {
   position: relative;
+  z-index: 1;
   min-height: 100dvh;
   display: grid;
   place-items: center;
@@ -481,8 +492,8 @@ button, [role="tab"], [role="switch"] {
   max-width: 416px;
   background: var(--modal-bg);
   background-image: var(--surface-grad);
-  backdrop-filter: blur(36px) saturate(210%);
-  -webkit-backdrop-filter: blur(36px) saturate(210%);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
   border: 1px solid var(--chrome-border);
   border-radius: var(--r-xl);
   box-shadow: inset 0 1px 0 var(--rim-strong), var(--menu-shadow);
@@ -593,6 +604,8 @@ button, [role="tab"], [role="switch"] {
    Full-Bleed Worktop Shell & Modal Depth Recession
    ======================================================================== */
 .stage-root {
+  position: relative;
+  z-index: 1;
   min-height: 100dvh;
   padding: 0;
 }
@@ -631,20 +644,20 @@ html.has-modal .app-shell {
   .ver-tag { display: none; }
 }
 
-/* Frosted Liquid Glass Left Rail */
+/* Frosted Liquid Glass Left Rail (static column — no scrolling backdrop behind it) */
 .sidebar {
   position: sticky;
   top: 0;
   height: 100dvh;
   background: var(--rail-glass);
-  backdrop-filter: blur(32px) saturate(200%);
-  -webkit-backdrop-filter: blur(32px) saturate(200%);
+  background-image: var(--surface-grad);
   border-right: 1px solid var(--border);
   padding: 20px 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 16px;
   overflow-y: auto;
+  contain: layout style;
   z-index: 20;
 }
 
@@ -870,7 +883,7 @@ html.has-modal .app-shell {
   letter-spacing: -0.005em;
   cursor: pointer;
   text-align: left;
-  transition: transform 110ms var(--ease-out), background 140ms ease, color 120ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  transition: transform 110ms var(--ease-out), background-color 140ms ease, color 120ms ease, border-color 140ms ease;
 }
 
 .side-btn:active {
@@ -993,7 +1006,7 @@ html.has-modal .app-shell {
   font-weight: 520;
   cursor: pointer;
   white-space: nowrap;
-  transition: transform 110ms var(--ease-out), color 120ms ease, background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  transition: transform 110ms var(--ease-out), color 120ms ease, background-color 140ms ease, border-color 140ms ease;
 }
 
 .m-tab:active {
@@ -1068,7 +1081,7 @@ html.has-modal .app-shell {
   border-radius: inherit;
   background: var(--ctrl-bg);
   box-shadow: var(--ctrl-shadow);
-  transition: transform 180ms var(--ease-out), background 140ms ease, box-shadow 180ms ease;
+  transition: transform 180ms var(--ease-out), opacity 140ms ease;
 }
 
 .key3d:active:not(:disabled) {
@@ -1242,14 +1255,16 @@ html.has-modal .app-shell {
   position: sticky;
   top: 12px;
   z-index: 30;
+  isolation: isolate;
+  contain: layout style;
   width: calc(100% - 60px);
   max-width: 1280px;
   margin: 14px auto 0;
   border-radius: var(--r-pill);
   background: var(--chrome-glass);
   background-image: var(--surface-grad);
-  backdrop-filter: blur(28px) saturate(210%);
-  -webkit-backdrop-filter: blur(28px) saturate(210%);
+  backdrop-filter: blur(14px) saturate(165%);
+  -webkit-backdrop-filter: blur(14px) saturate(165%);
   border: 1px solid var(--chrome-border);
   box-shadow: inset 0 1px 0 var(--rim-strong), var(--shadow-chrome);
 }
@@ -1852,7 +1867,7 @@ html.has-modal .app-shell {
   font-weight: 520;
   cursor: pointer;
   white-space: nowrap;
-  transition: transform 110ms var(--ease-out), color 120ms ease, background 150ms var(--ease-out), border-color 150ms ease, box-shadow 150ms ease;
+  transition: transform 110ms var(--ease-out), color 120ms ease, background-color 150ms var(--ease-out), border-color 150ms ease;
 }
 
 .seg-btn:active {
@@ -1881,7 +1896,7 @@ html.has-modal .app-shell {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  contain: layout style;
+  contain: layout style paint;
 }
 
 .panel-head {
@@ -1959,7 +1974,7 @@ html.has-modal .app-shell {
   gap: 16px;
   overflow: hidden;
   transition: border-color 180ms ease;
-  contain: layout style;
+  contain: layout style paint;
 }
 
 .slot-card.is-active {
@@ -2094,13 +2109,12 @@ html.has-modal .app-shell {
   stroke-width: 1.9;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-dasharray: 22 68;
-  animation: pulseSlide 2.6s linear infinite;
+  animation: pulseBeat 2.4s var(--ease-in-out) infinite;
 }
 
-@keyframes pulseSlide {
-  from { stroke-dashoffset: 90; }
-  to { stroke-dashoffset: 0; }
+@keyframes pulseBeat {
+  0%, 100% { opacity: 0.36; }
+  50% { opacity: 1; }
 }
 
 .slot-controls {
@@ -2224,8 +2238,8 @@ html.has-modal .app-shell {
   position: fixed;
   pointer-events: auto;
   background: var(--menu-bg);
-  backdrop-filter: blur(28px) saturate(210%);
-  -webkit-backdrop-filter: blur(28px) saturate(210%);
+  backdrop-filter: blur(16px) saturate(165%);
+  -webkit-backdrop-filter: blur(16px) saturate(165%);
   color: var(--ink);
   border: 1px solid var(--chrome-border);
   border-radius: 16px;
@@ -2406,6 +2420,7 @@ html.has-modal .app-shell {
   gap: 10px;
   min-width: 0;
   overflow: hidden;
+  contain: layout style paint;
   transition: border-color 160ms ease;
 }
 
@@ -3010,7 +3025,7 @@ html.has-modal .app-shell {
   color: var(--ink);
   font-size: 13px;
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
-  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .field-input::placeholder,
@@ -3199,7 +3214,7 @@ html.has-modal .app-shell {
   box-shadow: inset 0 1px 3px var(--shadow-switch);
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 180ms var(--ease-out), border-color 180ms ease, box-shadow 180ms ease;
+  transition: background-color 180ms var(--ease-out), border-color 180ms ease;
 }
 
 .switch3d:disabled {
@@ -3222,21 +3237,23 @@ html.has-modal .app-shell {
   border-radius: var(--r-pill);
   background: linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.34), inset 0 1px 0 #ffffff;
-  transform: translateX(0);
-  transition: transform 200ms var(--ease-spring), width 140ms var(--ease-out);
+  transform-origin: left center;
+  transform: translate3d(0, 0, 0) scaleX(1);
+  transition: transform 200ms var(--ease-spring);
 }
 
 .switch3d:active:not(:disabled) .switch3d-knob {
-  width: 24px;
+  transform: translate3d(0, 0, 0) scaleX(1.18);
 }
 
 .switch3d[aria-checked="true"] .switch3d-knob {
-  transform: translateX(20px);
+  transform-origin: right center;
+  transform: translate3d(20px, 0, 0) scaleX(1);
 }
 
 .switch3d[aria-checked="true"]:active:not(:disabled) .switch3d-knob {
-  transform: translateX(16px);
-  width: 24px;
+  transform-origin: right center;
+  transform: translate3d(20px, 0, 0) scaleX(1.18);
 }
 
 /* Priority Reorder Rail */
@@ -3476,8 +3493,8 @@ html.has-modal .app-shell {
   inset: 0;
   z-index: 110;
   background: var(--modal-scrim);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   display: grid;
   place-items: center;
   padding: 20px;
@@ -3497,8 +3514,8 @@ html.has-modal .app-shell {
   flex-direction: column;
   background: var(--modal-bg);
   background-image: var(--surface-grad);
-  backdrop-filter: blur(34px) saturate(210%);
-  -webkit-backdrop-filter: blur(34px) saturate(210%);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
   color: var(--ink);
   border: 1px solid var(--chrome-border);
   border-radius: var(--r-xl);
@@ -3779,8 +3796,8 @@ html.has-modal .app-shell {
   padding: 12px 16px;
   border-radius: 16px;
   background: var(--menu-bg);
-  backdrop-filter: blur(28px) saturate(210%);
-  -webkit-backdrop-filter: blur(28px) saturate(210%);
+  backdrop-filter: blur(16px) saturate(165%);
+  -webkit-backdrop-filter: blur(16px) saturate(165%);
   color: var(--ink);
   border: 1px solid var(--chrome-border);
   box-shadow: inset 0 1px 0 var(--rim-strong), var(--menu-shadow);

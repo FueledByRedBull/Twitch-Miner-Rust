@@ -948,6 +948,18 @@ fn static_assets_satisfy_strict_csp_and_hygiene_invariants() {
     assert!(INDEX_HTML.contains("class=\"m-tab\" role=\"tab\""));
     assert!(INDEX_HTML.contains("id=\"drops-game-filter-wrap\""));
     assert!(APP_JS.contains("id: \"drops-game-filter\""));
+    assert!(
+        !APP_CSS.contains("background-attachment: fixed"),
+        "background-attachment: fixed disables compositor-thread scrolling"
+    );
+    assert!(
+        !APP_CSS.contains("stroke-dashoffset"),
+        "non-composited stroke-dashoffset animation forces per-frame main-thread SVG paint"
+    );
+    assert!(
+        !APP_CSS.contains("text-rendering: optimizeLegibility"),
+        "optimizeLegibility disables the fast text layout path on live updates"
+    );
 }
 
 #[tokio::test]
